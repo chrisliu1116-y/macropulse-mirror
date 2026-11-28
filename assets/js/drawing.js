@@ -34,20 +34,25 @@
   function saveAll(o) {
     try { localStorage.setItem(LS_DRAW, JSON.stringify(o)); } catch (e) {}
   }
-  /* v167：画线改为**按个股**保存（原来按「个股+周期」，切到周K就看不见日K画的线）。
-   * 老库里的 '2330:d' / '2330:w' 这类键一次性合并到 '2330'，按 id 去重。 */
+  /* v632【用户口径：每个级别单独存在】撤销 v167 的「跨周期共享」：
+   * v167 曾把「代码:周期」合并成「代码」，导致日K画的线周K也能看到（用户明确否定）。
+   * 现在改回按「代码:周期」保存——日K/周K/月K 各自独立，切换周期互不可见。
+   * 老库里纯代码的线无法判断原本属于哪个周期，一次性归到日K（绝大多数线画在日线），
+   * 其它周期从空白开始。幂等：迁完纯代码键即删除，重复执行无副作用。 */
   function migrateKeys() {
     var all = loadAll(), changed = false;
     Object.keys(all).forEach(function (k) {
-      var m = /^(.+):(d|w|m)$/.exec(k);
-      if (!m) return;
-      var base = m[1], arr = all[base] || [], ids = {};
-      for (var i = 0; i < arr.length; i++) ids[arr[i].id] = 1;
-      var old = all[k] || [];
-      for (var j = 0; j < old.length; j++) {
-        if (!ids[old[j].id]) { arr.push(old[j]); ids[old[j].id] = 1; }
+      if (/^(.+):(d|w|m|min)$/.test(k)) return;      // 已是「代码:周期」，跳过
+      var arr = all[k];
+      if (!Array.isArray(arr) || !arr.length) { delete all[k]; changed = true; return; }
+      var dk = k + ':d';
+      var base = Array.isArray(all[dk]) ? all[dk] : [];
+      var ids = {};
+      for (var i = 0; i < base.length; i++) ids[base[i].id] = 1;
+      for (var j = 0; j < arr.length; j++) {
+        if (!ids[arr[j].id]) { base.push(arr[j]); ids[arr[j].id] = 1; }
       }
-      all[base] = arr;
+      all[dk] = base;
       delete all[k];
       changed = true;
     });
@@ -373,8 +378,9 @@
       this.save([]); this.redraw();
       if (this.onSelect) this.onSelect(null);
     },
-    /* 存储维度＝个股（不再拼周期）：日K 画的线在周K/月K 也看得到，符合「跟着个股走」 */
-    _dk: function () { return String(this.key); },
+    /* v632：存储维度＝个股 + 周期。日K/周K/月K 的线各自独立，
+     * 用户口径：「我在每个级别里面画的线，它是单独存在的」。 */
+    _dk: function () { return String(this.key) + ':' + String(this.mode || 'd'); },
 
     /* 数据的时间序列（升序）。整线拖动必须按**索引**平移：
      * 交易日之间夹着周末/停牌，直接给 time 加 86400 会落到不存在的日子。 */
