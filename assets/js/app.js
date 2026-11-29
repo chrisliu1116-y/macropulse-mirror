@@ -8002,6 +8002,24 @@
     }
     return '更新于 ' + evNarrativeHTML(ev);
   }
+  /* v633：把 model_channel 转成简短可读标签。
+   * 数据实例：gemini/gemini-3-flash-preview(deep)(deep-primary) → Gemini 3 Flash；
+   * local-rule(all-llm-failed) → 本地规则。未知值取「/」后首段去括号兜底。 */
+  function evModelLabel(ev) {
+    const raw = String((ev && ev.modelChannel) || '');
+    if (!raw) return '';
+    if (/local-rule/i.test(raw)) return '本地规则';
+    if (/gemini/i.test(raw)) {
+      /* 取 gemini-X[-flash|-pro][-preview] 的主型号，去掉 preview/deep 等后缀 */
+      const m = /gemini-([\d.]+(?:-[a-z]+)?)(?:-[a-z]+)*/i.exec(raw);
+      if (m) return 'Gemini ' + m[1].replace(/-/g, ' ').replace(/\bpreview\b/i, '').trim();
+      return 'Gemini';
+    }
+    if (/groq/i.test(raw)) return 'Groq';
+    if (/zhipu|glm/i.test(raw)) return '智谱';
+    let tail = raw.split('/').slice(-1)[0].replace(/\(.*/, '').trim();
+    return tail || '';
+  }
   let _evLastCheck = 0;
   function evTouch() { _evLastCheck = Date.now(); }
   function evStageAt(id) {
@@ -8406,7 +8424,7 @@
         <div class="ev-icon">${esc(ev.icon || '◉')}</div>
         <div class="ev-hdt">
           <div class="ev-tit">${esc(view.title)}<span class="ev-st ${esc(view.statusCls || 'watch')}">${esc(view.status || '')}</span></div>
-          <div class="ev-cat">${esc(view.cat || '')} · ${evUpdatedLabel(ev)}<span class="ev-hint-inline">最近检查 <span data-rel-ts="${_evLastCheck || Date.now()}">${relTime(_evLastCheck || Date.now())}</span></span>${view.hot ? ' · 热度 ' + '★'.repeat(view.hot) : ''}</div>
+          <div class="ev-cat">${esc(view.cat || '')} · ${evUpdatedLabel(ev)}${evModelLabel(ev) ? ' · 由 ' + esc(evModelLabel(ev)) + ' 更新' : ''}</div>
         </div>
         ${ev.id && !ev._archived && !ev._dormant
           ? `<button class="ev-refresh" data-evrefresh="${esc(ev.id)}" type="button" title="立即触发云端单卡更新（约1-3分钟）"><i class="ev-rf-ic">⟳</i><span>更新</span></button>`
@@ -10184,6 +10202,8 @@
                 scope: c.scope || null, _cloud: true };
               _evs.push(ev);
             }
+            /* v633：透传本卡实际更新所用的 LLM 通道，供详情页「由 X 更新」显示 */
+            if (c.model_channel) ev.modelChannel = String(c.model_channel);
             if (c.summary) ev.summary = c.summary;
             if (c.status) ev.status = c.status;
             if (c.statusCls) ev.statusCls = c.statusCls;
