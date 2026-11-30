@@ -3510,13 +3510,18 @@
         total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sk) : 0;
       }
       if (!total || n < 2) return n;
-      /* v631【LYTE缩略图只画一半】数据缺段多时 gran「最常见间隔」会判小
-       * （缺段里总有连续的 1 分钟对）→ fullN=total/gran 被放大 → 线只画
-       * n/fullN 宽。与详情页 _minBars 的 covered 口径（v375）对齐：
-       * 数据首尾跨度 ≥ total×60% 说明本场已走完 → 按实际点数铺满。
-       * 休市日回看昨天整场（LYTE 338 点、reg 段 170 点）由此铺满。 */
-      const _spanMin = (pts[n - 1].time - pts[0].time) / 60;
-      if (_spanMin >= total * 0.6) return n;
+      /* v637【修 v631 误伤 A股进度铺满】v631 的跨度兜底只看首尾跨度，
+       * 但 A股首尾跨度含午休（13:10 时 09:30→13:10 = 220min），美股含盘前段，
+       * 都远超 total×0.6 → 盘中也被误判「本场走完」→ 缩略图直接铺满。
+       * 修：跨度兜底只在「非 regular」生效——休市日回看昨天整场（LYTE、
+       * 周五盘后回看）仍铺满；盘中(regular)一律走 gran 逻辑按交易进度铺。
+       * 午休虽 phase=closed，但末点 11:30、跨度 120min<144 也不会误铺。 */
+      let _phase = '';
+      try { _phase = (w.Session.state(k) || {}).phase || ''; } catch (ePhase) {}
+      if (_phase !== 'regular') {
+        const _spanMin = (pts[n - 1].time - pts[0].time) / 60;
+        if (_spanMin >= total * 0.6) return n;
+      }
       const c = {};
       for (let i = 1; i < n; i++) {
         const d = Math.round((pts[i].time - pts[i - 1].time) / 60);
