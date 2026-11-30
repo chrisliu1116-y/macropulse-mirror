@@ -7040,7 +7040,28 @@
             if (r.high != null) w.Alert.daily[sk] = r;
           } catch (e) {}
         }
-        w.Alert.check(QuoteHub.cache);
+        /* v634【盘前误触发】预警原先直接吃 QuoteHub.cache，冷启动首屏快照
+         * （loadQuoteSnap 的 12h 内旧价，q.snapped=true）会被当成现价参与比较：
+         * A股 08:50 未开盘，昨收价触达用户设的「股价跌到 X」→ 一堆假预警。
+         * 修：实时价类预警（above/below/涨跌幅/5分钟）只在「品种开盘 + 报价非快照
+         * + TTL 内」才传进 check；留空即不判断，不误报。新高新低用日K算，
+         * 收盘后仍可检查，保持原行为。 */
+        const _aq = {};
+        const _nowT = Date.now();
+        const _priceTypes = { above: 1, below: 1, pctUp: 1, pctDown: 1, m5Up: 1, m5Down: 1 };
+        try {
+          (w.Alert.all() || []).forEach(it => {
+            if (!it || !it.k || !_priceTypes[it.type]) return;
+            const q = QuoteHub.cache[it.k];
+            if (!q || q.snapped || q.price == null || !isFinite(q.price)) return;
+            if (q.at && _nowT - q.at > 60000) return;      // 超过 1 分钟的旧报价不判
+            let sess = null;
+            try { sess = sessionOf(it.k); } catch (e) {}
+            if (!sess || !sess.open) return;               // 休市/盘前不判价格预警
+            _aq[it.k] = q;
+          });
+        } catch (e) {}
+        w.Alert.check(_aq);
         syncAlertBadge();
       } catch (e) {}
     };
