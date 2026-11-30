@@ -7432,15 +7432,18 @@
      * 重算结果用 _enrich（判 C 返回 null 表示出清）+ v626 假 S 出清逻辑就地更新
      * S.news 对应条目。首屏早已可交互，这里是纯后台校正，卡顿感归零。 */
     if (pending.length) {
-      /* v631【分片参数实测修正】v630 的 CHUNK=12 在移动端单片高达 ~700ms
-       * （单条 _enrich 581 正则 ~50-60ms × 12），167 片 × 700ms ≈ 117 秒
-       * 连续占轴——用户体感仍是「点啥都没反应等一两分钟」。修正：
-       * 每片 3 条 + 循环内每条后查时间（单片硬上限 25ms）+ 片间让出 40ms
-       * 给输入事件 + requestIdleCallback 优先（真空闲才跑）。总时长不变，
-       * 但每 40ms 就有响应窗口，交互不再冻结。 */
-      const CHUNK = 3;
-      const SLICE_MS = 25;
-      const GAP_MS = 40;
+      /* v635【慢设备仍占轴→渲染进程被系统杀】OPPO 实测 WEBVIEW_RENDER_GONE
+       * (didCrash=false, rendererPriorityAtExit=2)＝系统按内存压力回收渲染进程，
+       * 用户体感「整个app非常卡」。v631 的「每条后查 25ms」对慢设备无效：
+       * 单条 _enrich(581 正则)在移动端可到 ~200ms，第一条就超预算，
+       * 占轴密度仍 ~83%；且 rIC timeout=1000 强制每秒至少跑一片，页面繁忙也抢线程。
+       * v635 改为「前台让路、稀疏后台」：
+       *   · 单片上限 12ms；片间让出 220ms（可见时）；页面隐藏即暂停重算；
+       *   · rIC 不再设 timeout（纯空闲才跑），setInterval 兜底防饿死；
+       *   · 重算总时长变长（约 6-8 分钟），但全程不与用户抢线程。 */
+      const CHUNK = 2;
+      const SLICE_MS = 12;
+      const GAP_MS = 220;
       let _pi = 0;
       const _byId = new Map();
       try { out.forEach(x => { if (x && x.id) _byId.set(x.id, x); }); } catch (e) {}
@@ -7476,10 +7479,13 @@
         }
       };
       const _idle = (fn, ms) => {
-        try { if (w.requestIdleCallback) { w.requestIdleCallback(fn, { timeout: 1000 }); return; } } catch (e) {}
+        /* v635：不设 timeout——不再强制 deadline，纯空闲才跑；
+         * 外层 setInterval 兜底防某些 WebView rIC 饿死。 */
+        try { if (w.requestIdleCallback) { w.requestIdleCallback(fn); return; } } catch (e) {}
         setTimeout(fn, ms);
       };
       const _step = () => {
+        try { if (d.hidden) { _idle(_step, 1500); return; } } catch (e) {}   // 页面隐藏即暂停
         const t0 = Date.now();
         let n = 0;
         while (_pi < pending.length && n < CHUNK && Date.now() - t0 < SLICE_MS) {
@@ -7488,10 +7494,11 @@
           if (Date.now() - t0 >= SLICE_MS) break;   // 每条后都查，单片硬上限
         }
         if (_pi < pending.length) {
-          setTimeout(_step, GAP_MS);   // 片间让出 40ms 给输入/渲染
+          _idle(_step, GAP_MS);   // 片间让出，且只在空闲时继续
         }
       };
-      _idle(_step, 500);   // 首屏渲染完且真空闲后再开始
+      _idle(_step, 800);   // 首屏渲染完且真空闲后再开始
+      try { setInterval(() => { if (_pi < pending.length && !d.hidden) _idle(_step, 0); }, 10000); } catch (e) {}
     }
     /* 【v56 存量窄合并】只走「地缘同事件」一条判据（同实体 + 同动作 + 6h + 数字不冲突），
      * 用来清掉用户截图里那几对历史重复（也门爆炸声 / 霍尔木兹油轮起火 / 胡塞空袭）。
