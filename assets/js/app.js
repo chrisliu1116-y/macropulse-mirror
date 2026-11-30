@@ -3665,6 +3665,11 @@
    * 后台拉新后覆盖。避免打开时每行都是灰占位块。 */
   const _mkSparkN = new Map();   // 每只票「当天应该有多少格」，缩略图按它定位
   const _mkSparkStale = new Set();  // 来自首屏快照、还没被真实数据替换的 key
+  /* v636：每个缩略图数据「最后一次成功拉取」的时间。用于超龄强制刷新：
+   * 盘前 closed 时段东财返回上一交易日整场（v596 只校验 reg/pre/post，
+   * closed 不校验——收盘后看上一场本就合理），被当可信画上并清掉 stale，
+   * 从此永不重试 → 开盘后缩略图停在昨天。10 分钟强制重拉兜底所有这类死角。 */
+  const _mkSparkAt = new Map();
   const SPARK_SNAP_KEY = 'mm_spark_snap_v1';
   let sparkSnapT = 0;
   function loadSparkSnap() {
@@ -3693,6 +3698,8 @@
          * 快照一填进去就再也不会请求 —— 盘中一直拿昨天的全天曲线，
          * 缩略图自然是「铺满整格」（用户：缩略图还是老样子）。 */
         _mkSparkStale.add(k);
+        /* v636：快照数据也记「数据时间」= 快照保存时刻，10 分钟后照常强制刷新 */
+        if (snap.at) _mkSparkAt.set(k, snap.at);
         n++;
       }
     });
@@ -3730,7 +3737,8 @@
     let vals = _mkSpark.get(k);
     const cooling = sparkFailCool(k);
     const stale = _mkSparkStale.has(k);
-    if (!cooling && (vals === undefined || stale)) {
+    const _aged = Date.now() - (_mkSparkAt.get(k) || 0) > 10 * 60000;   // v636：超 10 分钟强制刷新
+    if (!cooling && (vals === undefined || stale || _aged)) {
       try {
         /* v368：缩略图属「后台预热」，标记后走低优先级串行队列 —— 用户在
          * 详情页点开的请求会插队，不会被这 80 多个预热请求堵住。 */
@@ -3770,6 +3778,7 @@
           _mkSparkFail.delete(k);
           _mkSparkN.set(k, sparkFullN(k, pts));
           _mkSparkStale.delete(k);
+          _mkSparkAt.set(k, Date.now());   // v636
           saveSparkSnap();
         } else if (vals === undefined) {
           /* v242：只记失败，不永久写 null。
