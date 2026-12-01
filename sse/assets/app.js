@@ -334,6 +334,18 @@
       return n;
     }).catch(function () { return 0; });
   }
+  /* v641b【补缺不抢首屏帧】实测：无缺口早退 <0.01ms、有缺口同步开销 ~1.4ms（桌面），
+   * 本就不会卡。但补缺触发的 buildAxis+renderAll 仍在首屏渲染后立刻执行，
+   * 用 rIC 推到浏览器空闲期（timeout 3s 保证一定跑），彻底不碰首帧。 */
+  function idleGapFill() {
+    try {
+      if (window.requestIdleCallback) {
+        window.requestIdleCallback(function () { klineGapFill(); }, { timeout: 3000 });
+        return;
+      }
+    } catch (e) {}
+    setTimeout(klineGapFill, 300);
+  }
   var _gapFilling = false;
   function klineGapFill() {
     if (_gapFilling || !S.B || !S.K || !S.K.dates) return;
@@ -351,8 +363,6 @@
     }).catch(function () { _gapFilling = false; });
   }
 
-  /* v278：上证标的自检 —— 线上曾出现 sse.json 实为平安银行（末收盘 11.71）却标成
-   * 「上证指数」，整条 K 线画错。按点位量级拒收：宁可显示缺失，也不画错数据。 */
   /* v278：上证标的自检 —— 线上曾出现 sse.json 实为平安银行（末收盘 11.71）却标成
    * 「上证指数」，整条 K 线画错。按点位量级拒收：宁可显示缺失，也不画错数据。 */
   function sseOK(k) {
@@ -1707,7 +1717,7 @@
         if (S.K && /compare=1/.test(location.search)) setCompare(true);
         try { parent.postMessage({ mm_compare_state: !!S.compare, mm_ready: 1 }, '*'); } catch (e) {}
         postStatus();
-        klineGapFill();                      // v641：breadth 就绪即尝试补 K 线缺口
+        idleGapFill();                       // v641b：breadth 就绪后空闲补缺
         startRemoteRefresh();
       })
       .catch(function () {
@@ -1722,7 +1732,7 @@
         applySse(k);
         if (S.B) cmp.disabled = false;
         cmp.title = '';
-        klineGapFill();                      // v641：sse 就绪即尝试补缺口
+        idleGapFill();                       // v641b：sse 就绪后空闲补缺
         if (S.B) {
           $('ft').textContent = footText();
           if (/compare=1/.test(location.search)) setCompare(true);
@@ -1735,7 +1745,7 @@
           applySse(k);
           if (S.B) cmp.disabled = false;
           if (S.B) $('ft').textContent = footText();
-          klineGapFill();                    // v641：本地快照路径同样补缺口
+          idleGapFill();                     // v641b：本地快照路径空闲补缺
           renderAll();
         });
       })
