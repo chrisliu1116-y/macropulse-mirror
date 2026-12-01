@@ -3486,6 +3486,29 @@
    * 再由 Session.fullMinutes() 从 SESSIONS.segs 累加得到当日分钟数。
    * 这样以后往 universe 里加任何市场/品种，只要 grp 带 session 就自动正确，
    * 不会再出现「新加的品种缩略图走满格」。 */
+  /* v644【缩略图末尾垂直跳水】用户实测（12-02 00:28）：标普/纳指/道指缩略图
+   * 末尾一条垂直落底直线，详情分时正常。复现确认：points 末尾混入 close=0
+   * 的占位点 → mkSparkSVG 的 lo=min=0 → 整条价格线被压到顶部、末点落到视图底部
+   * （y=28），就是「直线跳水」。详情链在多个分支有 close>0 过滤（api.js 各处），
+   * 缩略图消费端沿用 `p.close != null ? p.close : p.v`，而 0 != null 为真，漏了。
+   * 修：消费端统一清洗——① 剔非正数 ② 相对中位数偏离 >50% 视为污染
+   * （分时内单点不可能腰斩/翻倍；VIX 全日 -9.74% 这类正常波动不受影响）。
+   * 两处使用者：loadMkSpark（列表缩略图）与 notifChartData（通知内嵌图）。 */
+  function sparkValsFromPts(pts) {
+    const raw = [];
+    for (let i = 0; i < (pts ? pts.length : 0); i++) {
+      const p = pts[i] || {};
+      const v = (p.close != null) ? +p.close : +p.v;
+      if (isFinite(v) && v > 0) raw.push(v);   // ① 非正数一律剔除
+    }
+    if (raw.length < 4) return raw;
+    const sorted = raw.slice().sort((a, b) => a - b);
+    const med = sorted[sorted.length >> 1];
+    if (!(med > 0)) return raw;
+    const out = raw.filter(v => v >= med * 0.5 && v <= med * 2);   // ② 离群防护
+    return out.length >= 4 ? out : raw;
+  }
+
   function sparkFullN(k, pts) {
     const n = pts.length;
     /* v616：按数据本场已提前结束 → 缩略图按实际点数铺满，右边不留空 */
@@ -3581,7 +3604,7 @@
             const hasSeg = allPts.some(p => p.seg);
             const regPts = hasSeg ? allPts.filter(p => p.seg === 'reg') : allPts;
             const pts = (regPts.length > 3 ? regPts : allPts);
-            const nv = pts.map(p => p.close != null ? p.close : p.v).filter(v => isFinite(v));
+            const nv = sparkValsFromPts(pts);   // v644：同款清洗
             if (nv.length >= 4) { vals = nv; fullN = sparkFullN(key, pts); }
           }
         } catch (e) { /* 超时/失败都用已有 vals 或 null */ }
@@ -3776,7 +3799,7 @@
         const hasSeg = allPts.some(p => p.seg);
         const regPts = hasSeg ? allPts.filter(p => p.seg === 'reg') : allPts;
         const pts = (regPts.length > 3 ? regPts : allPts);
-        const nv = pts.map(p => p.close != null ? p.close : p.v).filter(v => isFinite(v));
+        const nv = sparkValsFromPts(pts);   // v644：清洗 0 值/离群（末尾垂直跳水根因）
         if (nv.length >= 4) {
           vals = nv;
           _mkSpark.set(k, vals);
