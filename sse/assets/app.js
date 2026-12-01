@@ -202,12 +202,157 @@
     'https://cdn.jsdelivr.net/gh/chrisliu1116-y/insum-cloud@main/breadth/data/sse.json',
     'https://chrisliu1116-y.github.io/insum-cloud/breadth/data/sse.json'
   ];
+  /* v641【并行竞速】原串行 reduce：raw 超时 6s 才试 cdn，sse.json 近 1MB
+   * 在受限网络下 12-18s 才到首个成功源，且中途落到 CDN 旧缓存。改为三源
+   * 并行、谁先成功用谁（loadJSONTimeout 已带超时），超时放宽 10s。 */
   function loadRemoteS() {
     if (typeof fetch !== 'function') return Promise.reject(new Error('offline'));
-    return REMOTE_S.reduce(function (p, url) {
-      return p.catch(function () { return loadJSONTimeout(url, 6000); });
+    var ps = REMOTE_S.map(function (u) { return loadJSONTimeout(u, 10000); });
+    return new Promise(function (resolve, reject) {
+      var n = ps.length, done = false;
+      ps.forEach(function (p) {
+        p.then(function (d) {
+          if (!done && d && d.dates && d.dates.length) { done = true; resolve(d); }
+        }).catch(function () {});
+      });
+      Promise.all(ps.map(function (p) { return p.catch(function () { return null; }); }))
+        .then(function (rs) {
+          if (done) return;
+          for (var i = 0; i < rs.length; i++) {
+            if (rs[i] && rs[i].dates && rs[i].dates.length) { done = true; resolve(rs[i]); return; }
+          }
+          if (!done) reject(new Error('all-fail'));
+        });
+    });
+  }
+  /* ============ v641【K线缺日补齐·用户口径】============
+   * 设计（用户 12-01 拍板）：检测到 breadth(跑批/insum) 末日 > sse 末日时，
+   * 从行情源直接抓缺口根数（缺几根补几根，精确对齐），不重抓历史。
+   * 主源=东财 push2his kline（pages /__px 出口实测可达），兜底=腾讯 fqkline
+   * （与跑批端 write_sse v581b 同款双源；GHA 出口东财被拦时腾讯可用）。
+   * 五道闸（照搬跑批端护栏）：
+   *   ①补根日期必须 ∈ breadth 交易日集合 ②50<close<20000 点位量级
+   *   ③OHLC 合理（h>=l 且 h>=max(o,c) 且 l<=min(o,c)）④失败静默回退旧数据
+   *   ⑤只进内存不落盘——跑批产物仍是唯一真源，次日护栏自动校正。 */
+  function pxJSON(target, ms) {
+    var q = encodeURIComponent(target);
+    var urls = ['https://macropulse-api.pages.dev/__px?u=' + q, '/__proxy?u=' + q];
+    return urls.reduce(function (p, u) {
+      return p.catch(function () { return loadJSONTimeout(u, ms || 8000); });
     }, Promise.reject(new Error('start')));
   }
+  function kSecidOf(obj) {
+    if (!obj) return null;
+    if (obj.secid) return String(obj.secid);
+    if (obj === (S.SH_K || S.K)) return '1.000001';   // 上证本体（跑批 source 同款）
+    return null;
+  }
+  function txCodeOf(secid) {
+    var m = /^([01])\.(\d{6})$/.exec(String(secid || ''));
+    return m ? (m[1] === '1' ? 'sh' : 'sz') + m[2] : null;
+  }
+  function emKlineURL(secid, n) {
+    return 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + encodeURIComponent(secid)
+      + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57'
+      + '&klt=101&fqt=1&end=20500101&lmt=' + n;
+  }
+  function parseEMBars(j, missSet) {
+    var kl = (j && j.data && j.data.klines) || [];
+    var out = [];
+    for (var i = 0; i < kl.length; i++) {
+      var f = String(kl[i]).split(',');
+      if (f.length < 5) continue;
+      var d = f[0], o = +f[1], c = +f[2], h = +f[3], l = +f[4];
+      if (!missSet || !missSet[d]) continue;                       // 闸①
+      if (!(c > 50 && c < 20000)) continue;                        // 闸②
+      if (!(h >= l && h >= (o > c ? o : c) && l <= (o < c ? o : c))) continue;  // 闸③
+      out.push({ d: d, o: o, h: h, l: l, c: c });
+    }
+    return out;
+  }
+  function parseTxBars(j, tx, missSet) {
+    var node = ((j && j.data && j.data[tx]) || {});
+    var arr = node.day || node.qfqday || [];
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var r = arr[i];
+      if (!r || r.length < 5) continue;
+      var d = String(r[0]).slice(0, 10), o = +r[1], c = +r[2], h = +r[3], l = +r[4];
+      if (!missSet || !missSet[d]) continue;                       // 闸①
+      if (!(c > 50 && c < 20000)) continue;                        // 闸②
+      if (!(h >= l && h >= (o > c ? o : c) && l <= (o < c ? o : c))) continue;  // 闸③
+      out.push({ d: d, o: o, h: h, l: l, c: c });
+    }
+    return out;
+  }
+  function mergeBarsInto(obj, bars) {
+    if (!obj || !obj.dates || !obj.dates.length || !bars || !bars.length) return 0;
+    var last = obj.dates[obj.dates.length - 1];
+    var add = bars.filter(function (b) { return b.d > last; });
+    if (!add.length) return 0;
+    obj.dates = obj.dates.concat(add.map(function (b) { return b.d; }));
+    ['o', 'h', 'l', 'c'].forEach(function (f) {
+      obj[f] = obj[f].concat(add.map(function (b) { return b[f]; }));
+    });
+    return add.length;
+  }
+  function fillOneIndex(obj) {
+    var bDates = (S.B && S.B.dates) || [];
+    if (!obj || !obj.dates || !obj.dates.length || !bDates.length) return Promise.resolve(0);
+    var kLast = obj.dates[obj.dates.length - 1];
+    var bLast = bDates[bDates.length - 1];
+    if (kLast >= bLast) return Promise.resolve(0);
+    var missSet = {}, missN = 0;
+    for (var i = 0; i < bDates.length; i++) {
+      if (bDates[i] > kLast) { missSet[bDates[i]] = 1; missN++; }
+    }
+    if (!missN || missN > 40) return Promise.resolve(0);         // 缺口>40天=数据异常，不补
+    var secid = kSecidOf(obj);
+    if (!secid) return Promise.resolve(0);
+    var missHave = 0;
+    return pxJSON(emKlineURL(secid, missN + 1), 8000).then(function (j) {
+      return parseEMBars(j, missSet);
+    }).catch(function () { return []; }).then(function (bars) {
+      missHave = bars.length;
+      if (missHave >= missN) return bars;
+      var tx = txCodeOf(secid);
+      if (!tx) return bars;
+      return pxJSON('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param='
+        + tx + ',day,,,' + missN + ',qfq', 8000)
+        .then(function (j2) { return parseTxBars(j2, tx, missSet); })
+        .catch(function () { return bars; })
+        .then(function (tb) {
+          var seen = {};
+          bars.forEach(function (b) { seen[b.d] = 1; });
+          tb.forEach(function (b) { if (!seen[b.d]) bars.push(b); });
+          bars.sort(function (a, b2) { return a.d < b2.d ? -1 : 1; });
+          return bars;
+        });
+    }).then(function (bars) {
+      var n = mergeBarsInto(obj, bars);
+      if (n) console.log('[v641] ' + ((obj && obj.name) || secid) + ' 补 ' + n + ' 根（缺 ' + missN + '）');
+      return n;
+    }).catch(function () { return 0; });
+  }
+  var _gapFilling = false;
+  function klineGapFill() {
+    if (_gapFilling || !S.B || !S.K || !S.K.dates) return;
+    var kLast = S.K.dates[S.K.dates.length - 1];
+    var bLast = S.B.dates[S.B.dates.length - 1];
+    if (kLast >= bLast) return;
+    _gapFilling = true;
+    var jobs = [];
+    if (S.SH_K && S.SH_K !== S.K) jobs.push(fillOneIndex(S.SH_K));
+    jobs.push(fillOneIndex(S.K));
+    Promise.all(jobs).then(function (ns) {
+      _gapFilling = false;
+      var total = (ns || []).reduce(function (a, b) { return a + b; }, 0);
+      if (total > 0) { buildAxis(); renderAll(); }
+    }).catch(function () { _gapFilling = false; });
+  }
+
+  /* v278：上证标的自检 —— 线上曾出现 sse.json 实为平安银行（末收盘 11.71）却标成
+   * 「上证指数」，整条 K 线画错。按点位量级拒收：宁可显示缺失，也不画错数据。 */
   /* v278：上证标的自检 —— 线上曾出现 sse.json 实为平安银行（末收盘 11.71）却标成
    * 「上证指数」，整条 K 线画错。按点位量级拒收：宁可显示缺失，也不画错数据。 */
   function sseOK(k) {
@@ -1562,6 +1707,7 @@
         if (S.K && /compare=1/.test(location.search)) setCompare(true);
         try { parent.postMessage({ mm_compare_state: !!S.compare, mm_ready: 1 }, '*'); } catch (e) {}
         postStatus();
+        klineGapFill();                      // v641：breadth 就绪即尝试补 K 线缺口
         startRemoteRefresh();
       })
       .catch(function () {
@@ -1576,6 +1722,7 @@
         applySse(k);
         if (S.B) cmp.disabled = false;
         cmp.title = '';
+        klineGapFill();                      // v641：sse 就绪即尝试补缺口
         if (S.B) {
           $('ft').textContent = footText();
           if (/compare=1/.test(location.search)) setCompare(true);
@@ -1588,6 +1735,7 @@
           applySse(k);
           if (S.B) cmp.disabled = false;
           if (S.B) $('ft').textContent = footText();
+          klineGapFill();                    // v641：本地快照路径同样补缺口
           renderAll();
         });
       })
