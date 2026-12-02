@@ -7455,7 +7455,25 @@
       /* 【口径版本写回】normItem 只映射固定字段，会把 gv 丢掉。
        * 这里补回当前口径版本，随后 poolSync() 会把它 merge 回池子 ——
        * 下次启动这条就不再被当成"旧口径"重算，缓存条数才能稳定不缩。 */
-      if (GV) n.gv = GV;
+      /* v646【重算未完先写gv=永久旧级】原逻辑首屏就把 n.gv 写成 GV，
+       * 但级别还是旧级（重算在后台排队未跑），随后 poolSync() 把
+       * 「gv=新/level=旧」写回池子 → 下次重载 it.gv===GV 不再进 pending
+       * → 旧级永久残留（用户实测 5 小时后哥伦比亚 FARC 稿仍标 S）。
+       * 修：首屏保留条目原 gv（pending 条目不洗白），重算完成后再写 GV
+       * 并 poolSync 持久化（见重算器 _step 尾部）。 */
+      if (GV && it.gv === GV) n.gv = GV;   // 已是当前口径才写；pending 条目保留旧 gv
+      /* v646【存量已洗白的自愈】历史版本曾把「旧S级+新gv」写回池子，这些条目
+       * gv 已等于 GV、不会再进 pending，于是旧 S 永久残留（用户实测 5 小时
+       * 前的哥伦比亚 FARC 稿仍标 S）。对 gv 已匹配的 S 条目做一次轻量 _grade
+       * 校验（只跑判级，不跑完整 _enrich 581 正则，S 条数少成本可忽略）：
+       * 当前规则不再判 S → 进 pending 由后台重算更正。 */
+      if (GV && it.gv === GV && String(it.level || '').toUpperCase() === 'S'
+          && w.LiveNews && typeof w.LiveNews._grade === 'function') {
+        try {
+          const _g = w.LiveNews._grade(it.title, it.brief, it.important, it.stocks, it.src);
+          if (_g && _g[0] !== 'S') { pending.push(it); src = it; }
+        } catch (eG) {}
+      }
       out.push(n);
       liveIds.add(it.id);          // 后续轮询遇到同一个 id 不再重复插入
       } catch (e) { /* 单条脏数据只丢这一条，绝不让整池首屏陪葬 */ }
@@ -7530,6 +7548,10 @@
           _pi++; n++;
           if (Date.now() - t0 >= SLICE_MS) break;   // 每条后都查，单片硬上限
         }
+        /* v646：每片重算完立即写回池子——否则更正后的级别只在内存 S.news，
+         * 一旦重载又被池子里的旧级覆盖。写回是本地 localStorage 同步操作，
+         * 单片 2 条、耗时可忽略（远小于 12ms 预算）。 */
+        if (n > 0) { try { poolSync(); } catch (eSync) {} }
         if (_pi < pending.length) {
           _idle(_step, GAP_MS);   // 片间让出，且只在空闲时继续
         }
