@@ -584,21 +584,21 @@
         }
         return;
       }
-      /* v649【fixed轴被库夹住】v647 用 setVisibleLogicalRange({from:-1,to:want})
-       * 钉全天格数，但 lightweight-charts 不允许可视范围超出数据末尾太多：
-       * 只有 ~100 根点时 to=390 被夹到数据末尾 → 轴只剩 10 分钟、曲线看似铺满。
-       * 修：fixed 且非 covered 时改用真实时间范围 setVisibleRange()——
-       * from=首点(开盘)、to=from+want*60(收盘)，库按时间戳定位、不受点数夹限。
-       * 仍需 from-1 让最左刻度贴开盘（避免库把首点顶到轴边）。 */
-      if (m.fixed && !m.covered && pts.length && pts[0] && pts[0].time > 0) {
+      /* v650【所有 fixed 品种：右侧留白到收盘】v647 用 setVisibleLogicalRange
+       * 钉全天格数被 lightweight-charts 夹到数据末尾；v649 改 setVisibleRange
+       * 仍可能被库按数据范围夹住（真机实测所有交易品种分时仍铺满）。
+       * 正解=库原生 rightOffset：设成「全天格数-已有格数」，右侧强制保留到收盘
+       * 的空白格数，不受数据点数夹限。适用所有 fixed 品种：
+       * 美股指数(us)/美股个股(usstock)/A股(cn)/港股(hk)/日韩/台/商品/美债/外汇。
+       * 必须同时关闭自动 fit（handleScroll/handleScale 已在上面 fixed 分支关）。 */
+      if (m.fixed && !m.covered && pts.length) {
         try {
-          const _t0 = pts[0].time - 60;
-          const _t1 = pts[0].time + Math.max(1, m.want) * 60;
-          this.chart.timeScale().setVisibleRange({ from: _t0, to: _t1 });
-          if (this.volChart) this.volChart.timeScale().setVisibleRange({ from: _t0, to: _t1 });
+          const _ro = Math.max(0, Math.round(m.want - m.n + 1));
+          this.chart.timeScale().applyOptions({ rightOffset: _ro });
+          if (this.volChart) this.volChart.timeScale().applyOptions({ rightOffset: _ro });
           this._pinTo = m.n - 1;
           return;
-        } catch (eTR) { /* 库版本不支持 setVisibleRange → 回落逻辑范围 */ }
+        } catch (eRO) { /* 回落逻辑范围 */ }
       }
       const to = m.fixed ? m.want
         : Math.min(m.want, Math.max(m.n + 8, Math.round(m.n * 2.2)));
