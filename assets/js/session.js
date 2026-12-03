@@ -376,6 +376,14 @@
       const a = (U && U.get) ? U.get(key) : null;
       if (!a || !(lastTime > 0) || !phase) return false;
       const type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
+      /* v651【美股真实Unix时间戳不适用本判定】本函数的时间约定是
+       * 「北京墙上时间装进UTC分量」，所以 tLast 要减 8h 还原真实时刻。
+       * 但美股指数(Nasdaq/Yahoo)与美股个股给的是**真实 Unix 时间戳**
+       * （实测 ^IXIC 1796308200 = 22:30 BJ 真实时刻），再减 8h 会把
+       * 11:47 ET 当成 03:47 ET、stall [failed]误算成 8 小时 ≥35min
+       * → 盘中全判「提前收盘」→ covered=true → 分时铺满。
+       * 美股提前收盘由 Session.phase==='closed' + span 兜底，这里跳过。 */
+      if (type === 'us') return false;
       const c = SESSIONS[type];
       if (!c || !c.segs || !c.segs.length || !c.tz || c.always || c.weekly || c.cme || c.vix24) return false;
       const tNow = now || new Date();
