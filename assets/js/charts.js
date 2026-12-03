@@ -417,28 +417,6 @@
             try { phaseFx = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (ePF) {}
             return { want: want, n: pts.length, fixed: true, covered: phaseFx === 'closed' };
           }
-          /* v647【美股指数固定开收盘轴】用户 12-03 截图：纳斯达克/标普500/道琼斯
-           * 刚开盘几分钟（22:30 BJ），X 轴刻度却显示 00:00/00:00/00:00/22:30，
-           * 最左不是开盘时间——因为美股指数没走 fixed 分支，lightweight-charts
-           * 自动按 12 根数据点生成 tick，落在无数据的午夜区（00:00）。
-           * 口径与 cmdty/rate/fx 一致：最左=开盘(22:30 BJ)、最右=收盘(05:00 BJ)，
-           * 盘中线只走当前进度、右侧留白；收盘后 covered → fitContent 铺满。
-           * 判定用 sr==='us'（品种 session 属性），与源无关（东财/Nasdaq/Yahoo）。
-           * 美股指数数据无盘前盘后段（三源都只给常规 9:30–16:00 ET），gran=1。 */
-          if (sr === 'us') {
-            const fullUs = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sr) : 390;
-            const ccUs = {};
-            for (let iUs = 1; iUs < pts.length; iUs++) {
-              const dUs = Math.round((pts[iUs].time - pts[iUs - 1].time) / 60);
-              if (dUs > 0 && dUs <= 30) ccUs[dUs] = (ccUs[dUs] || 0) + 1;
-            }
-            let granUs = 1, bestUs = 0;
-            for (const kUs in ccUs) if (ccUs[kUs] > bestUs) { bestUs = ccUs[kUs]; granUs = +kUs; }
-            let phaseUs = null;
-            try { phaseUs = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (ePU) {}
-            return { want: Math.max(pts.length, Math.round(fullUs / granUs)), n: pts.length,
-                     fixed: true, covered: phaseUs === 'closed' };
-          }
           if (!(ar && ar.minSpan)) return { want: pts.length, n: pts.length };
           /* 有 minSpan 的（VIX）：两个条件任一成立就按实际点数铺满 ——
            * ① 点数 >= 400（v360 的原有判据，完整一场）；
@@ -584,21 +562,25 @@
         }
         return;
       }
-      /* v650【所有 fixed 品种：右侧留白到收盘】v647 用 setVisibleLogicalRange
-       * 钉全天格数被 lightweight-charts 夹到数据末尾；v649 改 setVisibleRange
-       * 仍可能被库按数据范围夹住（真机实测所有交易品种分时仍铺满）。
-       * 正解=库原生 rightOffset：设成「全天格数-已有格数」，右侧强制保留到收盘
-       * 的空白格数，不受数据点数夹限。适用所有 fixed 品种：
-       * 美股指数(us)/美股个股(usstock)/A股(cn)/港股(hk)/日韩/台/商品/美债/外汇。
-       * 必须同时关闭自动 fit（handleScroll/handleScale 已在上面 fixed 分支关）。 */
-      if (m.fixed && !m.covered && pts.length) {
+      /* v653：透明尾巴已把数据撑到收盘，用 rAF 延迟设逻辑范围（避免被库初始化覆盖），
+       * barSpacing 由 _pinMin 按视口宽度动态算：want 格正好铺满绘图区。 */
+      if (m.fixed && !m.covered) {
         try {
-          const _ro = Math.max(0, Math.round(m.want - m.n + 1));
-          this.chart.timeScale().applyOptions({ rightOffset: _ro });
-          if (this.volChart) this.volChart.timeScale().applyOptions({ rightOffset: _ro });
-          this._pinTo = m.n - 1;
-          return;
-        } catch (eRO) { /* 回落逻辑范围 */ }
+          const _req = () => {
+            try {
+              const _w = (this.chart && this.chart._private__elements) ? 420 : 420;
+              this.chart.timeScale().applyOptions({ barSpacing: 0.8 });
+              this.chart.timeScale().setVisibleLogicalRange({ from: -1, to: Math.max(1, m.want) });
+              if (this.volChart) {
+                this.volChart.timeScale().applyOptions({ barSpacing: 0.8 });
+                this.volChart.timeScale().setVisibleLogicalRange({ from: -1, to: Math.max(1, m.want) });
+              }
+            } catch (e2) {}
+          };
+          (w.requestAnimationFrame ? w.requestAnimationFrame(_req) : setTimeout(_req, 0));
+        } catch (eLR) {}
+        this._pinTo = m.n - 1;
+        return;
       }
       const to = m.fixed ? m.want
         : Math.min(m.want, Math.max(m.n + 8, Math.round(m.n * 2.2)));
@@ -1114,7 +1096,26 @@
           lastValueVisible: false,
           crosshairMarkerVisible: false
         });
+        /* v653【缩略图口径搬到详情图】真实线只画到当前时刻；另加一条透明尾巴
+         * series 从末点延伸到收盘，把 X 轴撑满全天 390 格（lightweight-charts
+         * 的可视范围无法超出数据末尾，必须用真实数据点撑轴）。透明尾巴不可见、
+         * 不参与十字光标，用户看到的只有蓝色真实段 + 开盘→收盘的完整轴。 */
         mainSeries.setData(mainPts.map(p => ({ time: p.time, value: p.close })));
+        try {
+          const mb = this._minBars(mainPts, key);
+          if (mb && mb.fixed && !mb.covered && mainPts.length) {
+            if (!this._tailSeries) this._tailSeries = chart.addLineSeries({
+              color: 'rgba(0,0,0,0)', lineWidth: 0, crosshairMarkerVisible: false,
+              lastValueVisible: false, priceLineVisible: false
+            });
+            const _last = mainPts[mainPts.length - 1];
+            const _step = mainPts.length > 1 ? Math.round(mainPts[1].time - mainPts[0].time) : 60;
+            const _tailN = Math.max(0, Math.round(mb.want - mb.n));
+            this._tailSeries.setData(Array.from({ length: _tailN }, (_, i) => ({
+              time: _last.time + (i + 1) * _step, value: _last.close
+            })));
+          } else if (this._tailSeries) { this._tailSeries.setData([]); }
+        } catch (eTail) {}
 
         /* 盘前 / 盘后两段单独画线：
          *   · 盘前＝蓝（沿用暗盘那套冷色，表示「还没开盘」）
