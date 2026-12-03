@@ -417,6 +417,28 @@
             try { phaseFx = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (ePF) {}
             return { want: want, n: pts.length, fixed: true, covered: phaseFx === 'closed' };
           }
+          /* v647【美股指数固定开收盘轴】用户 12-03 截图：纳斯达克/标普500/道琼斯
+           * 刚开盘几分钟（22:30 BJ），X 轴刻度却显示 00:00/00:00/00:00/22:30，
+           * 最左不是开盘时间——因为美股指数没走 fixed 分支，lightweight-charts
+           * 自动按 12 根数据点生成 tick，落在无数据的午夜区（00:00）。
+           * 口径与 cmdty/rate/fx 一致：最左=开盘(22:30 BJ)、最右=收盘(05:00 BJ)，
+           * 盘中线只走当前进度、右侧留白；收盘后 covered → fitContent 铺满。
+           * 判定用 sr==='us'（品种 session 属性），与源无关（东财/Nasdaq/Yahoo）。
+           * 美股指数数据无盘前盘后段（三源都只给常规 9:30–16:00 ET），gran=1。 */
+          if (sr === 'us') {
+            const fullUs = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sr) : 390;
+            const ccUs = {};
+            for (let iUs = 1; iUs < pts.length; iUs++) {
+              const dUs = Math.round((pts[iUs].time - pts[iUs - 1].time) / 60);
+              if (dUs > 0 && dUs <= 30) ccUs[dUs] = (ccUs[dUs] || 0) + 1;
+            }
+            let granUs = 1, bestUs = 0;
+            for (const kUs in ccUs) if (ccUs[kUs] > bestUs) { bestUs = ccUs[kUs]; granUs = +kUs; }
+            let phaseUs = null;
+            try { phaseUs = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (ePU) {}
+            return { want: Math.max(pts.length, Math.round(fullUs / granUs)), n: pts.length,
+                     fixed: true, covered: phaseUs === 'closed' };
+          }
           if (!(ar && ar.minSpan)) return { want: pts.length, n: pts.length };
           /* 有 minSpan 的（VIX）：两个条件任一成立就按实际点数铺满 ——
            * ① 点数 >= 400（v360 的原有判据，完整一场）；
