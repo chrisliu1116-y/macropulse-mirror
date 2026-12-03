@@ -584,6 +584,22 @@
         }
         return;
       }
+      /* v649【fixed轴被库夹住】v647 用 setVisibleLogicalRange({from:-1,to:want})
+       * 钉全天格数，但 lightweight-charts 不允许可视范围超出数据末尾太多：
+       * 只有 ~100 根点时 to=390 被夹到数据末尾 → 轴只剩 10 分钟、曲线看似铺满。
+       * 修：fixed 且非 covered 时改用真实时间范围 setVisibleRange()——
+       * from=首点(开盘)、to=from+want*60(收盘)，库按时间戳定位、不受点数夹限。
+       * 仍需 from-1 让最左刻度贴开盘（避免库把首点顶到轴边）。 */
+      if (m.fixed && !m.covered && pts.length && pts[0] && pts[0].time > 0) {
+        try {
+          const _t0 = pts[0].time - 60;
+          const _t1 = pts[0].time + Math.max(1, m.want) * 60;
+          this.chart.timeScale().setVisibleRange({ from: _t0, to: _t1 });
+          if (this.volChart) this.volChart.timeScale().setVisibleRange({ from: _t0, to: _t1 });
+          this._pinTo = m.n - 1;
+          return;
+        } catch (eTR) { /* 库版本不支持 setVisibleRange → 回落逻辑范围 */ }
+      }
       const to = m.fixed ? m.want
         : Math.min(m.want, Math.max(m.n + 8, Math.round(m.n * 2.2)));
       try {
