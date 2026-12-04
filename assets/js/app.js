@@ -8358,14 +8358,18 @@
       const cached = (w.Predict && w.Predict.instant) ? w.Predict.instant(h.pred) : null;
       /* v437：实时价未到之前不显示写死的快照 value（如美联储写死 77.5%，
        * 用户实录「刚进去 70 多、几秒后跳 90 多」的跳动感根源）。改成等待占位。 */
-      const cur = cached ? (cached.settled
-        ? ('已结算 · ' + (cached.p >= 50 ? 'Yes' : 'No'))
-        : cached.p.toFixed(1) + '%') : '读取中…';
+      const cur = cached ? (cached.noTrade
+        ? '无成交'
+        : (cached.settled
+          ? ('已结算 · ' + (cached.p >= 50 ? 'Yes' : 'No'))
+          : cached.p.toFixed(1) + '%')) : '读取中…';
       return `<div class="${cls}" data-pred="${esc(h.pred.slug || '')}"
         data-pred-q="${esc(h.pred.q || '')}"
         data-pred-ev="${esc(h.pred.event || '')}"
         data-pred-out="${esc(h.pred.outcome || '')}"
-        data-pred-mk="${esc(h.pred.market || '')}">
+        data-pred-mk="${esc(h.pred.market || '')}"
+        data-pred-mkid="${esc(h.pred.market_id || '')}"
+        data-pred-mkslug="${esc(h.pred.market_slug || '')}">
         <span>${esc(h.label)}</span>
         <b data-pred-v${cached && cached.settled ? ' class="settled"' : ''}>${esc(cur)}${cached ? '' : '<i class="ev-livetag">预测市场</i>'}</b>
         <em data-pred-note>${esc(cached ? ('Polymarket 合约价 · ' + hhmm(cached.at)) : (h.sub || ''))}</em>
@@ -8434,16 +8438,20 @@
       const cached = (w.Predict && w.Predict.instant) ? w.Predict.instant(m.pred) : null;
       /* v437：无缓存时不显示写死的快照 value（用户实录「刚进去 70 多、几秒后跳 90 多」）。
        * 改成读取中占位，实时价一到立即替换，杜绝旧值闪现。 */
-      const cur = cached ? cached.p : null;
+      /* v667：零成交盘口不进首屏数值（否则会先闪一个假的 50.0%） */
+      const cur = (cached && !cached.noTrade) ? cached.p : null;
+      const _noTrade = !!(cached && cached.noTrade);
       const pct0 = cur == null ? 0 : Math.max(0, Math.min(100, (cur / max0) * 100));
       return `<div class="ev-m" data-pred="${esc(m.pred.slug || '')}"
         data-pred-q="${esc(m.pred.q || '')}"
         data-pred-ev="${esc(m.pred.event || '')}"
         data-pred-out="${esc(m.pred.outcome || '')}"
-        data-pred-mk="${esc(m.pred.market || '')}">
-        <div class="ev-mh"><span>${esc(m.name)}</span><b style="color:${m.color}" data-pred-v>${cur == null ? '读取中…' : (cur + (cached ? '%<i class="ev-livetag">预测市场</i>' : (m.unit || '')))}</b></div>
+        data-pred-mk="${esc(m.pred.market || '')}"
+        data-pred-mkid="${esc(m.pred.market_id || '')}"
+        data-pred-mkslug="${esc(m.pred.market_slug || '')}">
+        <div class="ev-mh"><span>${esc(m.name)}</span><b style="color:${m.color}" data-pred-v>${_noTrade ? '<i class="ev-settled">无成交</i>' : (cur == null ? '读取中…' : (cur + (cached ? '%<i class="ev-livetag">预测市场</i>' : (m.unit || ''))))}</b></div>
         <div class="ev-bar"><i data-pred-bar style="width:${pct0.toFixed(1)}%;background:${m.color}"></i></div>
-        <div class="ev-mn" data-pred-note>${esc(cached ? ('Polymarket 实时合约价 · ' + hhmm(cached.at)) : (cur == null ? '正在获取实时概率…' : (m.note || '')))}</div>
+        <div class="ev-mn" data-pred-note>${esc(_noTrade ? ('Polymarket · 该盘口尚无成交 · ' + hhmm(cached.at)) : (cached ? ('Polymarket 实时合约价 · ' + hhmm(cached.at)) : (cur == null ? '正在获取实时概率…' : (m.note || ''))))}</div>
       </div>`;
     }
     /* —— 情形 C：人工快照指标（预测 / 人工指数），无外部数据源 —— */
@@ -8695,7 +8703,10 @@
         q: q,
         event: el.getAttribute('data-pred-ev') || '',
         outcome: el.getAttribute('data-pred-out') || '',
-        market: el.getAttribute('data-pred-mk') || ''
+        market: el.getAttribute('data-pred-mk') || '',
+        /* v667：稳定身份（Gamma market id / slug），后端写入；缺失时自动退回标题匹配 */
+        market_id: el.getAttribute('data-pred-mkid') || '',
+        market_slug: el.getAttribute('data-pred-mkslug') || ''
       }).then(r => {
         if (!el.isConnected) return;
         if (!r) { setPredStale(el); return; }
@@ -8708,6 +8719,13 @@
         /* 已结算盘口：价格是 0/1 定值，**不能**当「实时概率」显示 ——
          * 用户看到「停火延续至年底 0%」会以为抓取坏了，其实那是这个盘口
          * 已经结算为 No（停火没延续到年底）。明写「已结算」才不误导。 */
+        if (r.noTrade) {
+          /* v667：零成交盘口（50/50 默认值）不是概率，别拿它冒充实时 */
+          if (v) v.innerHTML = '<i class="ev-settled">无成交</i>';
+          if (bar) bar.style.width = '0%';
+          if (note) note.textContent = 'Polymarket · 该盘口尚无成交，暂无有效概率 · ' + hhmm(r.at);
+          return;
+        }
         if (v) {
           if (r.settled) {
             v.classList.add('settled');
