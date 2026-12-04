@@ -8447,9 +8447,12 @@
       </div>`;
     }
     /* —— 情形 C：人工快照指标（预测 / 人工指数），无外部数据源 —— */
+    /* v662：负值或没有上限的事实项不画进度条、不显示「/ max」，直接给数值+单位
+     * （例：11月非农 -0.6 万人——旧版会画成 0/100 的空白条，读不出信息）。 */
+    const _noBar = (m.max == null) || !(typeof m.value === 'number' && isFinite(m.value) && m.value >= 0);
     const max = m.max || 100;
-    const pct = Math.max(0, Math.min(100, (m.value / max) * 100));
-    const disp = m.max ? `${m.value}<i>/ ${m.max}</i>` : `${m.value}${m.unit || ''}`;
+    const pct = _noBar ? 0 : Math.max(0, Math.min(100, (m.value / max) * 100));
+    const disp = _noBar ? `${m.value}${m.unit || ''}` : `${m.value}<i>/ ${m.max}</i>`;
     /* v661：静态事实过期判定（asof + ttl_days）→ 淡化并在 note 后标「待更新」 */
     let _stale = false;
     if (m.asof && m.ttl_days) {
@@ -8459,7 +8462,7 @@
     const _note = m.note ? (esc(m.note) + (_stale ? ' · 待更新' : '')) : (_stale ? '待更新' : '');
     return `<div class="ev-m${_stale ? ' ev-m-stale' : ''}">
       <div class="ev-mh"><span>${esc(m.name)}</span><b style="color:${m.color}">${disp}</b></div>
-      <div class="ev-bar"><i style="width:${pct.toFixed(1)}%;background:${m.color}"></i></div>
+      ${_noBar ? '' : `<div class="ev-bar"><i style="width:${pct.toFixed(1)}%;background:${m.color}"></i></div>`}
       ${_note ? `<div class="ev-mn">${_note}</div>` : ''}
     </div>`;
   }
