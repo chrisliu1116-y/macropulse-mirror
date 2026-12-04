@@ -319,6 +319,31 @@
   }
 
   // 给某个资产 key 判定
+  /* v656【真·交易日结束】用户 12-04 口径：休市=一个交易日完整结束，
+   * 不是中午休市。judge() 把午休(A股11:30-13:00/港股12:00-13:00)也标 phase='closed'，
+   * 直接用 phase 判断会把午休当收盘 → 缓存优先画昨天、铺满，严重误导。
+   * 本函数按交易所当地时刻与 segments 判定：
+   *   · 开盘前(m < 第一段开盘) → 上一交易日已结束 → true
+   *   · 最后一段收盘后(m >= 末段收盘) → 今日已结束 → true
+   *   · 午休/盘中(两段之间 或 段内) → false（本场未结束，禁用缓存）
+   *   · 周末/节假日 → true；24h 品种(always/weekly/cme)无「交易日结束」概念 → false
+   * 分时详情(api.js)、缩略图(app.js)共用，确保两边一致。 */
+  function dayEnded(key, now) {
+    try {
+      const U = w.UNIVERSE, a = U && U.get ? U.get(key) : null;
+      if (!a) return false;
+      const type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
+      const cfg = SESSIONS[type];
+      if (!cfg || !cfg.segs || !cfg.tz || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return false;
+      const z = zoned(cfg.tz, now || new Date()), m = z.mins;
+      if (cfg.weekdays && cfg.weekdays.indexOf(z.wd) < 0) return true;  // 周末
+      const first = cfg.segs[0][0];
+      const last = cfg.segs[cfg.segs.length - 1][1];
+      if (m < first || m >= last) return true;   // 开盘前 / 收盘后
+      return false;                             // 盘中或午休 → 本场未结束
+    } catch (e) { return false; }
+  }
+
   function state(key) { return stateWith(key, new Date()); }
   /* 测试入口：用指定时间判定（生产路径不用），便于 16 个时段用例 deterministic 验证。 */
   function stateAt(key, date) { return stateWith(key, date); }
@@ -461,5 +486,5 @@
     return (_usLive.day === key) ? _usLive : null;
   }
 
-  w.Session = { state: state, stateAt: stateAt, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, overByData: overByData };
+  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, overByData: overByData };
 })(window);
