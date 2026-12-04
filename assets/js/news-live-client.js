@@ -841,6 +841,20 @@
     '(高盛|摩根士丹利|摩根大通|大摩|小摩|花旗|瑞银|美银|野村|巴克莱|中金|中信|澳新|德意志|汇丰)' +
     '.{0,20}(上调|下调|预计|预测|预期|展望|警告|看多|看空|目标)');
 
+  /* v665【桶C·误判台账#101】「经济学家料美联储4个月内至少加息两次 无人预测下周上调50个基点」
+   * 是**预测/观点**（应 B/海外央行），但两道既有闸都漏：
+   *   ① INST_FORECAST 只认具名机构（高盛/摩根…），主语「经济学家」不命中；
+   *   ② isOpinion 要求 !ACT_WORD，标题含「加息/上调」→ 直接被挡，isOpinion=false。
+   * 于是穿过到 S_RE[3] 的「≥50bp」数字顶格 S。
+   * 修法（既有 B 级预测通道内的边界条件，不新增 return、不改 S_PAT/Gate）：
+   *   泛专家 + 预测动词 → 视为预测；但一旦出现**落地动作**（宣布/决定/决议/正式/发布…）
+   *   就仍按事实判，防止「美联储宣布加息50bp」被误降。
+   */
+  const EXPERT_FORECAST = new RegExp(
+    '(经济学家|分析师|策略师|专家|学者|研究员|智库|研究机构|投行|机构)' +
+    '.{0,16}(料|预计|预测|预期|展望|研判|认为|警告|看多|看空)');
+  const FACT_ACTION = /宣布|决定|决议|正式|已签署|发布|公布|通过|生效|实施|落地/;
+
   /* 标题里的「真动作」：一旦出现，就说明这条不是观点，是真的发生了。
    * 闸门只拦纯粹的券商预测 —— 「高盛警告：中东风险升级」既有预测词
    * 也有真实升级，不能当观点出清。 */
@@ -3064,6 +3078,7 @@
     const speech = SPEECH.test(head) && !SPEECH_HARD.test(head);
     const instCall = INST_CALL.test(head);
     const instForecast = INST_FORECAST.test(head);
+    const expertForecast = EXPERT_FORECAST.test(head) && !FACT_ACTION.test(head);   // v665 桶C
     const routineData = ROUTINE_DATA.test(head);
 
     /* 3-pre) 重大战争 / 贸易战正式结束（与开打同级 S，严禁未落地词） */
@@ -3146,7 +3161,7 @@
        * 不应被 instForecast/routineData 降 B 后直接 return（那样 A_RE 的政策规则
        * 永远走不到）。在既有降 B 条件内加守卫，不新增早退分支。 */
       const _policyOfficial = POLICY_SUBJ.test(head) && POLICY_ACT.test(head);
-      if ((speech || instCall || instForecast || routineData) && !_policyOfficial) return ['B', c];
+      if ((speech || instCall || instForecast || expertForecast || routineData) && !_policyOfficial) return ['B', c];
       if (c === '地缘' && NEGATIVE_STANCE.test(head)) return ['B', c];
       if (!ACT_WORD.test(head)) {
         if (SPEECH_LIKE.test(head) || HOPE_SPEECH.test(head)) return ['B', c];
@@ -3189,7 +3204,7 @@
       if (c === '中国政策' && /逆回购|公开市场操作|净回笼|净投放/.test(head)
         && !/买断式|首次|创设|降准|降息|MLF|再贷款|专项债|国债买卖/.test(head)) return ['B', c];
       if (c === '中国政策' && REVIEW_HEAD.test(head) && !POLICY_ACT.test(head)) return ['B', c];
-      if (isOpinion || trumpDaily || speech || instCall || instForecast || routineData) return ['B', c];
+      if (isOpinion || trumpDaily || speech || instCall || instForecast || expertForecast || routineData) return ['B', c];
       if (!SUBSTANCE.test(head) && c !== '政治事件') return ['B', c];
       if (c !== '地缘' && c !== '中国政策' && (FIRM_PRODUCT.test(head) || MARKET_DATA.test(head))) {
         return ['B', c];
@@ -3212,7 +3227,7 @@
     // 6) 数据源标红兜底
     if (important) {
       if (COLUMN_ROUNDUP.test(head)) return ['B', '栏目汇总'];
-      if (isOpinion || trumpDaily || speech || instCall || instForecast || routineData || FUND_FLOW.test(head) || FIRM_EARNINGS.test(head) || QUESTION_HEAD.test(head)) return ['B', '重要快讯'];
+      if (isOpinion || trumpDaily || speech || instCall || instForecast || expertForecast || routineData || FUND_FLOW.test(head) || FIRM_EARNINGS.test(head) || QUESTION_HEAD.test(head)) return ['B', '重要快讯'];
       if (FIRM_PRODUCT.test(head) || MARKET_DATA.test(head) || HOPE_SPEECH.test(head)) return ['B', '重要快讯'];
       if (RETAIL_PRICE.test(head) || SECTOR_MOVE.test(head) || INDEX_CLOSE.test(head) || RATE_QUOTE.test(head)) return ['B', '重要快讯'];
       const hasLanding = tagAssets(head, brief).length || geoAssets(head).length || tagCN(head, brief, stocks, '').length;
@@ -3311,7 +3326,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 82;
+  const GRADE_VER = 83;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
