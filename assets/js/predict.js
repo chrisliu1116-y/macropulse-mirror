@@ -61,13 +61,31 @@
   /** 从搜索结果里挑出「当前这一届」事件：
    *  ① 未结算 ② 标题匹配 event 正则 ③ endDate 最晚的那个。
    *  最后一条是关键：Fed Decision in December? 每年一盘，靠它区分 2026 / 2025。 */
+  /* v665【正则注入修复】event/market 是 Gamma 原始标题，含 ? ( ) . 等元字符：
+   * 实测 'US x Iran ... begins by...? (2 week pause)' 会让 new RegExp 抛
+   * "Invalid regular expression" → 整条查询失败 → 卡片永远「读取中」。
+   * 改为：正则能编译就用正则，同时始终保留「字面量」兜底，任一命中即算匹配。 */
+  function rePair(s) {
+    if (!s) return { rx: null, lit: null };
+    var rx = null, lit = null;
+    try { rx = new RegExp(s, 'i'); } catch (e) { rx = null; }
+    try { lit = new RegExp(String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); } catch (e2) { lit = null; }
+    return { rx: rx, lit: lit };
+  }
+  function titleHit(r, t) {
+    if (!r) return false;
+    return !!((r.rx && r.rx.test(t)) || (r.lit && r.lit.test(t)));
+  }
+
+  function normQ(x) { return String(x || '').trim().toLowerCase(); }
+
   function pickEvent(list, eventRe) {
-    var re = eventRe ? new RegExp(eventRe, 'i') : null;
-    var arr = (list || []).filter(function (e) {
-      if (!e || e.closed) return false;
-      if (re && !re.test(e.title || '')) return false;
-      return true;
-    });
+    var rp = rePair(eventRe);
+    var all = (list || []).filter(function (e) { return e && !e.closed; });
+    var arr = eventRe ? all.filter(function (e) { return rp.lit && rp.lit.test(e.title || ''); }) : all;
+    if (eventRe && !arr.length) arr = all.filter(function (e) { return rp.rx && rp.rx.test(e.title || ''); });
+    var exact = eventRe ? arr.filter(function (e) { return normQ(e.title) === normQ(eventRe); }) : [];
+    if (exact.length) arr = exact;
     if (!arr.length) return null;
     arr.sort(function (a, b) {
       return new Date(b.endDate || 0).getTime() - new Date(a.endDate || 0).getTime();
@@ -81,11 +99,24 @@
    *  实际是那个 12-31 盘口已经结算为 No（停火没延续到年底），价格被钉在 0。 */
   function pickMarket(markets, kw) {
     var list = markets || [];
-    var re = kw ? new RegExp(kw, 'i') : null;
-    var byKw = re ? list.filter(function (m) { return re.test(m.question || ''); }) : list.slice();
+    var rp = rePair(kw);
+    /* v665b【必须先字面量】：kw '...2027?' 若先走未转义 regex，'?' 让 '7' 可选，
+     * "…by December 31, 202" 会在 "...2026?" 里命中 → 选错年份（实测 58.5% 被显示成 4.5%）。
+     * 顺序：字面量子串 → 精确同名 → regex 兜底。 */
+    var byKw = kw ? list.filter(function (m) { return rp.lit && rp.lit.test(m.question || ''); }) : list.slice();
+    if (kw && !byKw.length) byKw = list.filter(function (m) { return rp.rx && rp.rx.test(m.question || ''); });
     if (!byKw.length) byKw = list.slice();
+    if (kw) {
+      var exactM = byKw.filter(function (m) { return normQ(m.question) === normQ(kw); });
+      if (exactM.length) byKw = exactM;
+    }
     var open = byKw.filter(function (m) { return !m.closed; });
-    return open[0] || byKw[0] || null;
+    /* v665【空盘口过滤】实测新建未交易的盘口 prices 为 0.5/0.5、volume=0、liquidity=0，
+     * 直接显示 50.0% 会被当成真实概率。优先挑有成交量/深度的盘口。 */
+    var funded = open.filter(function (m) {
+      return Number(m.volume || 0) > 0 || Number(m.liquidity || 0) > 0;
+    });
+    return funded[0] || open[0] || byKw[0] || null;
   }
 
   /* 【v169 关键修复】之前**无条件**走 r.jina.ai 代理取数，而 jina 的免费额度
@@ -244,6 +275,9 @@
   }
 
   w.Predict = {
+    /* v665 测试钩子：导出纯匹配函数，供 tools/test_predict_match.js 断言（无业务调用） */
+    __pickEvent: pickEvent,
+    __pickMarket: pickMarket,
     prob: prob, search: search, instant: instant,
     _priceOf: priceOf, _pickEvent: pickEvent, _pickMarket: pickMarket
   };
