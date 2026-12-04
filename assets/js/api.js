@@ -280,8 +280,18 @@
   function isStaleSessionPts(key, a, pts) {
     try {
       const _st = (w.Session && w.Session.state) ? w.Session.state(key) : null;
-      const _inPlay = _st && (_st.phase === 'reg' || _st.phase === 'regular'
-        || _st.phase === 'pre' || _st.phase === 'post');
+      /* v654【盘前/盘后应显示上一场完整分时】v596 把 pre/post 也算「盘中」，
+       * 导致盘前拿到昨天的完整 391 根时被判 stale(prev day) → failed →
+       * 缩略图落旧缓存、只画一小段（12-04 18:25 用户截图：标普/纳指/SK海力士/
+       * 台积电全都中招）。盘前/盘后允许「上一交易日整场」，但绝不接受未来日期
+       * （CNBC 源实测盘前会吐 12-05 01:00 的错位短序列 82 根 → 缩略图只画一小段）。
+       * regular（真正在交易）仍要求末点=今天（v596 原本要修的场景不变）。 */
+      const _ph = _st && _st.phase;
+      /* v656：用 dayEnded 区分「真收盘」与「午休」——午休 phase 也是 closed，
+       * 但本场未结束，必须要求末点是今天（否则昨天数据冒充午休进度）。 */
+      let _ended = false;
+      try { _ended = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eD) {}
+      const _inPlay = (_ph === 'reg' || _ph === 'regular' || _ph === 'pre' || _ph === 'post') || !_ended;
       if (!_inPlay || !a || !pts || pts.length < 2) return false;
       const _type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
       const _cfg = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[_type] : null;
@@ -290,7 +300,13 @@
       const _today = _fmt.format(new Date());
       const _last = pts[pts.length - 1].time;
       if (!(_last > 0)) return false;
-      return _fmt.format(new Date(_last * 1000 - 8 * 3600e3)) !== _today;
+      const _lastDay = _fmt.format(new Date(_last * 1000 - 8 * 3600e3));
+      if (_ph === 'regular' || _ph === 'reg' || !_ended) return _lastDay !== _today;   // 盘中/午休必须今天
+      /* 盘前/盘后：今天或昨天都可（显示上一场），未来日期一律判 stale */
+      const _todayMs = Date.parse(_today + 'T00:00:00Z');
+      const _lastMs = Date.parse(_lastDay + 'T00:00:00Z');
+      if (_lastMs > _todayMs) return true;      // 未来 → 拒绝
+      return (_todayMs - _lastMs) > 2 * 86400000;  // 超过前天 → 拒绝
     } catch (e) { return false; }
   }
   function tDay(s) {
@@ -5176,6 +5192,10 @@
       const c = JSON.parse(raw);
       if (!c || !c.t || (Date.now() - c.t > MIN_CACHE_MAX_AGE)) return null;
       if (!c.r || !c.r.points || c.r.points.length < 5) return null;
+      /* v656【优先缓存只认完整一场】盘中存的残缺分时（如 12 点只存半场）不能在
+       * 休市优先用——否则缩略图/详情只画一半。记录写入时的点数与全天格数比，
+       * 只有覆盖 >=60% 才算「完整上一场」可供休市优先。 */
+      if (c.full != null && c.full < 0.6) return null;
       return Object.assign({}, c.r, { src: 'cache', cachedAt: c.t });
     } catch (e) { return null; }
   }
@@ -5184,13 +5204,33 @@
       if (!w.localStorage || !r || r.failed || r.synthetic || !r.points || r.points.length < 15) return;
       /* src=cache 自身不回写，避免缓存链无限自我延续 */
       if (r.src === 'cache') return;
+      /* 完整度 = 实际点数 / 全天格数（用 Session.fullMinutes + 点间隔估算） */
+      let _full = 1;
+      try {
+        const a = U.get(key); const sk = a && a.sess;
+        const total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sk) : 0;
+        if (total > 0 && r.points.length > 1) {
+          const gran = Math.max(1, Math.round((r.points[r.points.length-1].time - r.points[0].time) / 60 / (r.points.length-1)));
+          _full = Math.min(1, r.points.length * gran / total);
+        }
+      } catch (eF) {}
       localStorage.setItem(minCacheKey(key), JSON.stringify({
-        t: Date.now(), r: { points: r.points, preClose: r.preClose, regClose: r.regClose,
+        t: Date.now(), full: _full, r: { points: r.points, preClose: r.preClose, regClose: r.regClose,
           src: r.src, ext: r.ext, unit: r.unit }
       }));
     } catch (e) { /* 存储不可用（隐私模式/配额）不影响主链路 */ }
   }
   async function intraday(key) {
+    /* v656【休市优先缓存·秒进】用户 12-04 口径：收盘后有上一交易日完整分时，
+     * 优先用本地缓存（秒进，不用等 1-2 秒网络）；盘中绝不用缓存（看不到最新
+     * →误导），盘中一律走实时。判定集中在 API 层，详情分时与缩略图共用同一份
+     * 结果，两边永远一致。 */
+    /* v656：用 dayEnded() 而非 phase——午休 phase='closed' 但本场未结束，
+     * 不能用缓存画昨天（会误导）；真收盘/盘前/隔夜才允许缓存优先。 */
+    let _resting = false;
+    try { _resting = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eP) {}
+    let _cacheHit = null;
+    if (_resting) { _cacheHit = readMinCache(key); if (_cacheHit) return _cacheHit; }
     let r = finalize(await withLiveTip(key, await intradayRaw(key)), 'intraday');
     /* v596【盘中新鲜度防线】用户 11-25 23:04 截图：美股开盘 34 分钟，道指/纳指/
      * 标普/铠侠ADR 等分时仍是上一交易日整场（图例 05:00=美东昨天16:00收盘，
@@ -5205,11 +5245,8 @@
         r = Object.assign({}, r, { failed: true, error: 'stale session (prev day)' });
       }
     } catch (eStale) { /* 校验异常不拦正常数据 */ }
-    /* 实时全挂 → 读缓存兜底（图例标「缓存」，诚实可见） */
-    if (r && r.failed) {
-      const cached = readMinCache(key);
-      if (cached) r = cached;
-    }
+    /* v656：缓存已在函数开头「休市优先」处理；此处不再兜底——
+     * 盘中 failed 保持 failed（禁用缓存，避免误导），休市无缓存时才走到这里实时取。 */
     /* v346【源末尾孤立坏点清洗】外盘分钟线偶发在最后一根塞一个跨合约 /
      * 跨结算的孤立价（实测同一接口会返回 786 点与 1306 点两种长度，长的那份
      * 末尾约有 1.5% 单点跳变），图上就是一根 90° 竖线。只处理两种极保守
