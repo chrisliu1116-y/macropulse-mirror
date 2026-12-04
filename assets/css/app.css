@@ -3788,3 +3788,7 @@ body.light .acct-cloud-toast{background:#fff;color:#1c2733;border-color:#d6dde8}
 .acct-sync-row.ok b{color:#2ea98a}
 .acct-sync-row.bad b{color:#ff6b6b}
 
+
+/* v661：静态事实超过 ttl_days 未更新 → 淡化提示「待更新」 */
+.ev-m-stale { opacity: .55; }
+.ev-m-stale .ev-bar i { filter: grayscale(.45); }
