@@ -8450,10 +8450,17 @@
     const max = m.max || 100;
     const pct = Math.max(0, Math.min(100, (m.value / max) * 100));
     const disp = m.max ? `${m.value}<i>/ ${m.max}</i>` : `${m.value}${m.unit || ''}`;
-    return `<div class="ev-m">
+    /* v661：静态事实过期判定（asof + ttl_days）→ 淡化并在 note 后标「待更新」 */
+    let _stale = false;
+    if (m.asof && m.ttl_days) {
+      const _d = Date.parse(String(m.asof) + 'T00:00:00+08:00');
+      if (isFinite(_d)) _stale = (Date.now() - _d) / 86400000 > (+m.ttl_days || 14);
+    }
+    const _note = m.note ? (esc(m.note) + (_stale ? ' · 待更新' : '')) : (_stale ? '待更新' : '');
+    return `<div class="ev-m${_stale ? ' ev-m-stale' : ''}">
       <div class="ev-mh"><span>${esc(m.name)}</span><b style="color:${m.color}">${disp}</b></div>
       <div class="ev-bar"><i style="width:${pct.toFixed(1)}%;background:${m.color}"></i></div>
-      ${m.note ? `<div class="ev-mn">${esc(m.note)}</div>` : ''}
+      ${_note ? `<div class="ev-mn">${_note}</div>` : ''}
     </div>`;
   }
 
@@ -10247,6 +10254,40 @@
     }).catch(e => finish('网络异常 ' + (e && e.message || '')));
   }
 
+  /* v661【指标方案数据驱动】events_daily.json 的 metrics_plan.items → events.js 的 metrics 结构。
+   * 颜色优先沿用 events.js 同名指标（换方案后视觉一致），没有就用类型默认色。
+   * 前端渲染层（pred/asset/fact/countdown/since）零改动。 */
+  function planToMetrics(items, fallback) {
+    const DEF = { pred: '#8ce99a', asset: '#63e6be', fact: '#91a7ff', countdown: '#ffd43b', since: '#b197fc' };
+    const colOf = (name) => {
+      const f = (fallback || []).find(x => x && x.name === name);
+      return (f && f.color) || null;
+    };
+    const out = [];
+    (items || []).forEach(it => {
+      if (!it || !it.name) return;
+      const c = colOf(it.name) || DEF[it.type] || '#91a7ff';
+      const note = String(it.note || '');
+      if (it.type === 'pred' && it.pred) {
+        out.push({ name: it.name, unit: '%', note: note, color: c, pred: it.pred });
+      } else if (it.type === 'asset' && it.asset) {
+        out.push({ name: it.name, note: note, color: c, asset: it.asset });
+      } else if (it.type === 'fact') {
+        const m = { name: it.name, value: it.value, unit: it.unit || '', note: note, color: c,
+                    asof: it.asof || '', ttl_days: it.ttl_days || 14 };
+        if (it.max != null) m.max = it.max;
+        out.push(m);
+      } else if (it.type === 'countdown' && it.dates) {
+        out.push({ name: it.name, value: 0, unit: '天', note: note, color: c,
+                   auto: { type: 'daysUntil', date: it.dates, note: note } });
+      } else if (it.type === 'since' && it.date) {
+        out.push({ name: it.name, value: 0, unit: '天', note: note, color: c, max: it.max || 60,
+                   auto: { type: 'daysSince', date: it.date } });
+      }
+    });
+    return out;
+  }
+
   function applyCardData(d) {          const gen = String(d.generated || '');
           // 新鲜度校验：云端产物不比已加载的更新 → 幂等跳过（本地旧档永不回退新档）
           if (__cardLoadedAt && gen && gen <= __cardLoadedAt) return;
@@ -10311,6 +10352,11 @@
             else if (c.status_cls) ev.statusCls = c.status_cls;   // v660 后端字段名是下划线
             if (!ev.phase || ev._cloud) ev.phase = c.status || ev.phase;
             if (c.progress_line) ev.progress_line = c.progress_line;
+            /* v661：云端带指标方案时覆盖 events.js 的写死指标；无方案完全不变（零回归） */
+            if (c.metrics_plan && Array.isArray(c.metrics_plan.items) && c.metrics_plan.items.length) {
+              ev.metrics = planToMetrics(c.metrics_plan.items, ev.metrics);
+              ev._planAt = String(c.metrics_plan.plan_at || '');
+            }
             /* v565【每卡独立更新时间】原写法永远取顶层 d.generated，导致所有卡
              * 显示同一个"更新于 X 分钟前"，既看不出单卡更新效果，也掩盖某卡掉了
              * fallback（内容没变但时间被刷新）。改为 per-card c.updated 优先，
