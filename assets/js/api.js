@@ -5204,18 +5204,27 @@
       if (!w.localStorage || !r || r.failed || r.synthetic || !r.points || r.points.length < 15) return;
       /* src=cache 自身不回写，避免缓存链无限自我延续 */
       if (r.src === 'cache') return;
+      /* v658【缓存只存常规盘中那条】用户口径：分时缓存=真正盘中交易的那条。
+       * 盘前(pre)/盘后(post)段是当天的实时延展数据，不能进缓存——否则
+       * 真收盘后优先缓存会把昨天的盘前段也带出来，且掩盖今天的延展段。
+       * 只保留 seg==='reg' 的点（无 seg 标记的源全部保留，行为不变）。 */
+      let _cachePts = r.points;
+      if (r.points.some(p => p.seg)) {
+        const _reg = r.points.filter(p => p.seg === 'reg');
+        if (_reg.length >= 15) _cachePts = _reg;
+      }
       /* 完整度 = 实际点数 / 全天格数（用 Session.fullMinutes + 点间隔估算） */
       let _full = 1;
       try {
         const a = U.get(key); const sk = a && a.sess;
         const total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sk) : 0;
-        if (total > 0 && r.points.length > 1) {
-          const gran = Math.max(1, Math.round((r.points[r.points.length-1].time - r.points[0].time) / 60 / (r.points.length-1)));
-          _full = Math.min(1, r.points.length * gran / total);
+        if (total > 0 && _cachePts.length > 1) {
+          const gran = Math.max(1, Math.round((_cachePts[_cachePts.length-1].time - _cachePts[0].time) / 60 / (_cachePts.length-1)));
+          _full = Math.min(1, _cachePts.length * gran / total);
         }
       } catch (eF) {}
       localStorage.setItem(minCacheKey(key), JSON.stringify({
-        t: Date.now(), full: _full, r: { points: r.points, preClose: r.preClose, regClose: r.regClose,
+        t: Date.now(), full: _full, r: { points: _cachePts, preClose: r.preClose, regClose: r.regClose,
           src: r.src, ext: r.ext, unit: r.unit }
       }));
     } catch (e) { /* 存储不可用（隐私模式/配额）不影响主链路 */ }
@@ -5225,13 +5234,44 @@
      * 优先用本地缓存（秒进，不用等 1-2 秒网络）；盘中绝不用缓存（看不到最新
      * →误导），盘中一律走实时。判定集中在 API 层，详情分时与缩略图共用同一份
      * 结果，两边永远一致。 */
-    /* v656：用 dayEnded() 而非 phase——午休 phase='closed' 但本场未结束，
-     * 不能用缓存画昨天（会误导）；真收盘/盘前/隔夜才允许缓存优先。 */
-    let _resting = false;
-    try { _resting = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eP) {}
+    /* v658【盘前/盘后禁用缓存·必须实时】用户 12-04 口径：盘前/盘后那两段
+     * 分时是「今天」的实时数据，走缓存就看不到（截图：英伟达 19:17 盘前段
+     * 蓝色昨天+黄色今天盘前，缓存会把整条换成昨天→丢失今天盘前）。
+     * 缓存只允许：真·交易日结束(dayEnded) 且 非 pre/post 时段——
+     *   盘前(pre)/盘后(post)：走实时源（nasdaq 给 reg+pre/post 拼接），
+     *     昨天的常规段由源自己带 reg，今天的延展段也实时，两全；
+     *   真收盘(closed)/隔夜：源给上一场完整分时，缓存秒进；
+     *   盘中(regular)/午休：dayEnded=false，禁缓存。 */
+    let _cacheOK = false;
+    try {
+      const _ph = (w.Session && w.Session.state) ? (w.Session.state(key) || {}).phase : '';
+      const _ended = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false;
+      _cacheOK = _ended && _ph !== 'pre' && _ph !== 'post';
+    } catch (eP) {}
     let _cacheHit = null;
-    if (_resting) { _cacheHit = readMinCache(key); if (_cacheHit) return _cacheHit; }
+    if (_cacheOK) { _cacheHit = readMinCache(key); if (_cacheHit) return _cacheHit; }
     let r = finalize(await withLiveTip(key, await intradayRaw(key)), 'intraday');
+    /* v659【盘前/盘后：蓝色reg段优先缓存，黄色pre/post段实时】用户口径：
+     * 缓存只缓存「正式盘中那条」(蓝色 reg)，盘前/盘后段(黄色)必须实时。
+     * 盘前/盘后时段点开分时，图是 reg+pre/post 拼接——这时蓝色的 reg 段
+     * 优先用昨天的缓存（快、且与列表缩略图同口径），黄色段保留实时源给的
+     * 今天数据。真收盘/盘中仍走各自原逻辑（收盘整条缓存已在上面 return）。 */
+    try {
+      const _ph = (w.Session && w.Session.state) ? (w.Session.state(key) || {}).phase : '';
+      if ((_ph === 'pre' || _ph === 'post') && r && r.points && r.points.some(p => p.seg)) {
+        const _cached = readMinCache(key);
+        if (_cached && _cached.points && _cached.points.length >= 15) {
+          const _ext = r.points.filter(p => p.seg && p.seg !== 'reg');   // 今天的盘前/盘后段
+          const _liveReg = r.points.filter(p => p.seg === 'reg');
+          const _reg = _cached.points.map(p => (p.seg === 'reg' ? p : Object.assign({}, p, { seg: 'reg' })));
+          /* 只在缓存 reg 不比实时 reg 短时才替换（残缺缓存不能覆盖完整实时段） */
+          if (_reg.length >= _liveReg.length && _ext.length) r = Object.assign({}, r, {
+            points: _reg.concat(_ext), regClose: _cached.regClose || _reg[_reg.length - 1].close,
+            regFromCache: true    // 独立标记：蓝色reg段来自缓存、黄色段实时（不污染src白名单）
+          });
+        }
+      }
+    } catch (eSeg) {}
     /* v596【盘中新鲜度防线】用户 11-25 23:04 截图：美股开盘 34 分钟，道指/纳指/
      * 标普/铠侠ADR 等分时仍是上一交易日整场（图例 05:00=美东昨天16:00收盘，
      * 顶部报价却是今天实时）——东财 trends2 在开盘头几十分钟会返回上一交易日
