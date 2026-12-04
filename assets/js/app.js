@@ -8164,7 +8164,9 @@
    * 只作用在配了 autoProgress 的事件上，其它卡片完全不受影响。
    * 规则按优先级从高到低匹配；neg 是防误判闸门（「不会同意停火」不算达成）。
    * 返回浅拷贝，绝不污染 events.js 里的原始数据。 */
-  const EV_STAGE_KEY = 'mm_jt_qwpmx_c4';   /* v559:再收紧 P1（「达成协议」限核/停火/和平 + neg 补「没有/无迹象」），bump 作废旧锁 */
+  /* v660：角标改由云端 LLM 判定，autoProgress 降级为「无云端角标」时的兜底。
+   * bump 到 i6 作废旧 i5 锁（旧锁会让已归档/过时的阶段永久粘住）。 */
+  const EV_STAGE_KEY = 'mm_yi_pndxl_i6';
   let _evStage = null;
   function evStageMap() {
     if (!_evStage) {
@@ -8175,6 +8177,11 @@
   function eventAutoView(ev, news) {
     const rules = ev.autoProgress || [];
     if (!rules.length) return ev;
+    /* v660【角标以云端 LLM 为准】云端当日角标合法(清洗后 2~6 字)时直接采用，
+     * 不再让 events.js 里写死的 autoProgress 正则 + 单调锁(localStorage)覆盖。
+     * 旧长角标(>6 字)仍走下面原逻辑，保证上线首日零回归。 */
+    const _csClean = String(ev._cloudStatus || '').replace(/[^\u4e00-\u9fffA-Za-z]/g, '');
+    if (_csClean.length >= 2 && _csClean.length <= 6) return ev;
     const win = (ev.autoWindowH || 72) * 3600 * 1000;
     const recent = (news || []).filter(n => (n.ts || 0) >= Date.now() - win);
     /* v350：记下「触发该阶段的快讯」的真实时间，而不是 Date.now()。
@@ -10297,7 +10304,11 @@
             if (c.model_channel) ev.modelChannel = String(c.model_channel);
             if (c.summary) ev.summary = c.summary;
             if (c.status) ev.status = c.status;
+            /* v660【角标以 LLM 为准】记录云端当日角标的原始串，供 eventAutoView 判断是否跳过正则锁。
+             * 旧数据里 status 可能 7~9 字（如「对峙升级与外交试探」），长度>6 时仍走原逻辑，零回归。 */
+            ev._cloudStatus = c.status ? String(c.status) : '';
             if (c.statusCls) ev.statusCls = c.statusCls;
+            else if (c.status_cls) ev.statusCls = c.status_cls;   // v660 后端字段名是下划线
             if (!ev.phase || ev._cloud) ev.phase = c.status || ev.phase;
             if (c.progress_line) ev.progress_line = c.progress_line;
             /* v565【每卡独立更新时间】原写法永远取顶层 d.generated，导致所有卡
