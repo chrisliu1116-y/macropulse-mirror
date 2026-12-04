@@ -3539,12 +3539,13 @@
        * 修：跨度兜底只在「非 regular」生效——休市日回看昨天整场（LYTE、
        * 周五盘后回看）仍铺满；盘中(regular)一律走 gran 逻辑按交易进度铺。
        * 午休虽 phase=closed，但末点 11:30、跨度 120min<144 也不会误铺。 */
-      let _phase = '';
-      try { _phase = (w.Session.state(k) || {}).phase || ''; } catch (ePhase) {}
-      if (_phase !== 'regular') {
-        const _spanMin = (pts[n - 1].time - pts[0].time) / 60;
-        if (_spanMin >= total * 0.6) return n;
-      }
+      /* v656【真交易日结束才铺满】用户口径：休市=一个交易日完整结束，
+       * 午休不算（A股11:30-13:00 phase 也是 closed，但本场未结束）。
+       * dayEnded=true（收盘/盘前/隔夜）→ 按实际点数铺满；
+       * 盘中或午休 → 走 gran 逻辑按交易进度留白。 */
+      let _ended = false;
+      try { _ended = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false; } catch (ePhase) {}
+      if (_ended) return n;
       const c = {};
       for (let i = 1; i < n; i++) {
         const d = Math.round((pts[i].time - pts[i - 1].time) / 60);
@@ -3777,7 +3778,10 @@
         /* v624：daily 分时图的「缓存」在图例会诚实标注，但缩略图没有标签，
          * 直接画昨天的缓存曲线会让用户误以为是今天（开盘后缩略图全是昨天）。
          * 缩略图拒绝 src=cache，配合下方 stale 重试拉到今日真实数据再画。 */
-        const trustOk = r && r.src !== 'cache' && ((w.API && w.API.trusted)
+        /* v655【与详情分时同源判定】去掉 src!=='cache' 拒绝：API 层已保证
+         * 盘中绝不发 cache、只有休市(上一交易日完整分时)才发。缩略图接受它
+         * 就与详情图用同一份数据、同一套判定，两边不再不一致。 */
+        const trustOk = r && ((w.API && w.API.trusted)
           ? !!w.API.trusted(r)
           : !(r && (r.failed || r.synthetic)));
         if (!trustOk) {
