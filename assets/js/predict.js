@@ -97,8 +97,22 @@
    *  已结算盘口的价格是 0/1 定值，当成「实时概率」显示会误导 ——
    *  用户看到「美伊停火延续至年底 0%」以为是抓取坏了，
    *  实际是那个 12-31 盘口已经结算为 No（停火没延续到年底），价格被钉在 0。 */
-  function pickMarket(markets, kw) {
+  function pickMarket(markets, kwOrCfg) {
     var list = markets || [];
+    /* v667【稳定身份优先】Gamma 的 market.id / market.slug 是唯一标识且不含正则元字符，
+     * 标题（question）才是会变、会带 ? 的那种。所以顺序改成：
+     *   market_id → market_slug → 字面量 → 精确同名 → regex 兜底。
+     * 这一步把「2027? 的 ? 让 7 可选 → 选到 2026 的 4.5%」这类错配从根上断掉。 */
+    var cfg = (kwOrCfg && typeof kwOrCfg === 'object') ? kwOrCfg : { market: kwOrCfg };
+    if (cfg.market_id) {
+      var byId = list.filter(function (m) { return String(m.id || '') === String(cfg.market_id); });
+      if (byId.length) return byId[0];
+    }
+    if (cfg.market_slug) {
+      var bySlug = list.filter(function (m) { return normQ(m.slug) === normQ(cfg.market_slug); });
+      if (bySlug.length) return bySlug[0];
+    }
+    var kw = cfg.market;
     var rp = rePair(kw);
     /* v665b【必须先字面量】：kw '...2027?' 若先走未转义 regex，'?' 让 '7' 可选，
      * "…by December 31, 202" 会在 "...2026?" 里命中 → 选错年份（实测 58.5% 被显示成 4.5%）。
@@ -193,7 +207,8 @@
    *  @returns {{p:number,title:string,at:number}|null} */
   function instant(cfg) {
     if (!cfg) return null;
-    var key = [cfg.q || '', cfg.slug || '', cfg.event || '', cfg.outcome || '', cfg.market || ''].join('|');
+    var key = [cfg.q || '', cfg.slug || '', cfg.event || '', cfg.outcome || '',
+               cfg.market || '', cfg.market_id || '', cfg.market_slug || ''].join('|');
     var c = cache[key];
     return (c && c.data) ? c.data : null;
   }
@@ -208,7 +223,8 @@
    */
   function prob(cfg) {
     if (!cfg || (!cfg.slug && !cfg.q)) return Promise.resolve(null);
-    var key = [cfg.q || '', cfg.slug || '', cfg.event || '', cfg.outcome || '', cfg.market || ''].join('|');
+    var key = [cfg.q || '', cfg.slug || '', cfg.event || '', cfg.outcome || '',
+               cfg.market || '', cfg.market_id || '', cfg.market_slug || ''].join('|');
     var c = cache[key];
     if (c && now() - c.at < TTL) return Promise.resolve(c.data);
     if (inflight[key]) return inflight[key];
@@ -225,15 +241,24 @@
       .then(function (res) {
         var ev;
         if (cfg.q) {
-          ev = pickEvent((res && res.events) || [], cfg.event);
+          var evList = (res && res.events) || [];
+          /* v667：候选里带了事件 slug 时先按 slug 精确认人（比标题正则稳） */
+          var evBySlug = cfg.slug
+            ? evList.filter(function (e) { return normQ(e.slug) === normQ(cfg.slug); })
+            : [];
+          ev = evBySlug[0] || pickEvent(evList, cfg.event);
         } else {
           ev = Array.isArray(res) ? res[0] : res;
         }
         if (!ev) return null;
-        var mk = pickMarket(ev.markets, cfg.market);
+        var mk = pickMarket(ev.markets, cfg);
         var p = priceOf(mk, cfg.outcome);
         if (p == null || !isFinite(p)) return null;
         var val = Math.round(p * 1000) / 10;    // 0~100，保留一位小数
+        /* v667【零成交盘口】新建未交易的盘口恒为 0.5/0.5（volume=liquidity=0），
+         * 显示「50.0%」会被当成真实概率（用户实录）。候选层已剔除，前端再兜一道：
+         * 恰好 50% 且零成交 → 标 noTrade，UI 显示「无成交」而不是假概率。 */
+        var _traded = mk ? ((Number(mk.volume || 0) + Number(mk.liquidity || 0)) > 0) : false;
         var data = {
           p: val,
           base: dayBase(key, val),              // { p: 昨日值, d: 日期 } 或 null
@@ -242,6 +267,7 @@
           at: now(),
           /* 已结算盘口：价格是定值 0/1，UI 要标「已结算」而不是「实时」 */
           settled: !!(mk && mk.closed),
+          noTrade: !!(mk && !_traded && Math.abs(p - 0.5) < 1e-9),
           yes: (val >= 50)
         };
         cache[key] = { at: now(), data: data };
