@@ -4856,6 +4856,7 @@
       el.title = '检测到旧版 App 壳（无版本桥接），请安装 1.3.2';
     } catch (e) { el.textContent = '壳?'; el.className = 'shell-pill'; }
   }
+
   function renderSettings() {
     const st = w.API.status;
     const badge = (v) => v === 'ok' ? '<span class="badge ok">在线</span>'
