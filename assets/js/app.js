@@ -8101,6 +8101,9 @@
     const raw = String((ev && ev.modelChannel) || '');
     if (!raw) return '';
     if (/local-rule/i.test(raw)) return '本地规则';
+    /* v679：Groq 截断重跑补全时 raw 同时含 gemini + groq，主输出实际来自 Groq，
+     * 旧逻辑先判 gemini 会误标「Gemini 更新」，故必须先识别 Groq 重跑标记。 */
+    if (/groq-retry-complete/i.test(raw)) return 'Groq 重跑补全';
     if (/gemini/i.test(raw)) {
       /* 取 gemini-X[-flash|-pro][-preview] 的主型号，去掉 preview/deep 等后缀 */
       const m = /gemini-([\d.]+(?:-[a-z]+)?)(?:-[a-z]+)*/i.exec(raw);
