@@ -3792,3 +3792,21 @@ body.light .acct-cloud-toast{background:#fff;color:#1c2733;border-color:#d6dde8}
 /* v661：静态事实超过 ttl_days 未更新 → 淡化提示「待更新」 */
 .ev-m-stale { opacity: .55; }
 .ev-m-stale .ev-bar i { filter: grayscale(.45); }
+
+/* v670：崩溃日志常驻条（单点即复制；长按同样复制） */
+#mpCrashBar{
+  position:fixed;left:10px;right:10px;bottom:calc(70px + env(safe-area-inset-bottom,0px));
+  z-index:9999;display:flex;align-items:center;gap:8px;padding:11px 13px;border-radius:12px;
+  background:#1b2230;border:1px solid #2c3646;color:#e8eefb;font-size:12.5px;line-height:1.35;
+  box-shadow:0 8px 24px rgba(0,0,0,.45);
+  transform:translateY(16px);opacity:0;pointer-events:none;
+  transition:transform .18s ease,opacity .18s ease;
+  -webkit-user-select:none;user-select:none;
+}
+#mpCrashBar.on{transform:none;opacity:1;pointer-events:auto}
+#mpCrashBar .mpc-msg{flex:1}
+#mpCrashBar .mpc-act{color:#63e6be;font-weight:600;white-space:nowrap}
+#mpCrashBar .mpc-x{font-style:normal;color:#6e7a8f;padding:0 3px;font-size:16px;line-height:1}
+body.light #mpCrashBar{background:#fff;border-color:#dde4ee;color:#1b2230;box-shadow:0 8px 24px rgba(20,30,50,.15)}
+body.light #mpCrashBar .mpc-act{color:#0b8f6a}
+body.light #mpCrashBar .mpc-x{color:#93a0b4}
