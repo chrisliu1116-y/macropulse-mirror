@@ -3812,7 +3812,10 @@ body.light #mpCrashBar .mpc-act{color:#0b8f6a}
 body.light #mpCrashBar .mpc-x{color:#93a0b4}
 
 /* v674：「关键指标」标题行右侧显示 由谁更新 / 何时更新（机制可观测） */
-.ev-sec-h-split{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+/* v677：去掉 space-between——::before 蓝色竖条也是 flex item，会把标题挤到中间。
+ * 改成让右侧标注 margin-left:auto，标题始终紧贴竖条（与没有标注的其它标题一致）。 */
+.ev-sec-h-split{display:flex;align-items:baseline;gap:0}
+.ev-sec-h-split .ev-sec-meta{margin-left:auto}
 .ev-sec-h-split>span{flex:0 0 auto}
 .ev-sec-meta{font-style:normal;font-size:9.5px;font-weight:500;letter-spacing:0;color:var(--tx3);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:70%;text-align:right}
