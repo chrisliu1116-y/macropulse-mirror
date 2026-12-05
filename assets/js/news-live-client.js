@@ -854,6 +854,16 @@
     '(经济学家|分析师|策略师|专家|学者|研究员|智库|研究机构|投行|机构)' +
     '.{0,16}(料|预计|预测|预期|展望|研判|认为|警告|看多|看空)');
   const FACT_ACTION = /宣布|决定|决议|正式|已签署|发布|公布|通过|生效|实施|落地/;
+  /* v669【桶C·误判台账#102】「非农就业数据令Yardeni大跌眼镜：放弃美联储下周加息50基点的预测」
+   * 是**预测被修正/放弃**（分析），应 B/海外央行，却因「加息50基点」被 S_RE[3] 顶格 S。
+   * 漏点与前一条同类：EXPERT_FORECAST 要「专家名词 + 预测动词」，而这条的主语是
+   * 数据+人名（Yardeni），既不是「经济学家/分析师」，也没有「预计/预测」在专家词 16 字内。
+   * 修法（沿用 #101 建的既有 expertForecast 边界，不新增 return、不改 S_PAT/Gate）：
+   * 把「修正/放弃某预测」这一**语义类**也视为预测稿，而不是为这条标题写一次性特征。
+   * 反向闸沿用 FACT_ACTION：真落地动作（宣布/决定/决议/正式…）仍按事实判 S。 */
+  const FORECAST_REVISION = new RegExp(
+    '(放弃|撤回|撤下|下调|上调|修正|调整|推迟|延后|取消)' +
+    '.{0,16}(预测|预期|预估|押注|概率|判断)');
 
   /* 标题里的「真动作」：一旦出现，就说明这条不是观点，是真的发生了。
    * 闸门只拦纯粹的券商预测 —— 「高盛警告：中东风险升级」既有预测词
@@ -3078,7 +3088,9 @@
     const speech = SPEECH.test(head) && !SPEECH_HARD.test(head);
     const instCall = INST_CALL.test(head);
     const instForecast = INST_FORECAST.test(head);
-    const expertForecast = EXPERT_FORECAST.test(head) && !FACT_ACTION.test(head);   // v665 桶C
+    /* v669：在既有 expertForecast 条件内并入「预测修正/放弃」语义类（同一出口，不新增 return） */
+    const expertForecast = (EXPERT_FORECAST.test(head) || FORECAST_REVISION.test(head))
+      && !FACT_ACTION.test(head);   // v665/v669 桶C
     const routineData = ROUTINE_DATA.test(head);
 
     /* 3-pre) 重大战争 / 贸易战正式结束（与开打同级 S，严禁未落地词） */
@@ -3326,7 +3338,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 83;
+  const GRADE_VER = 84;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
