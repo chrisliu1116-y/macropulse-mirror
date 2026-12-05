@@ -53,9 +53,16 @@
   var KIND_CN = { 'js-error': '脚本报错', 'unhandled-rejection': '异步异常',
                   'process-kill': '上次异常退出', 'error': '异常' };
 
+  /* v673【时区修正】toISOString() 是 UTC；用户在睡觉却显示"早上5点"就是这个坑。
+   * 全部改为北京时间（UTC+8），与设备本地一致。 */
+  function bj(ts) {
+    var d = ts ? new Date(ts) : new Date();
+    return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+  }
+
   function pack(msg, stack, kind) {
     return {
-      t: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      t: bj(),
       kind: kind || 'error',
       msg: String(msg == null ? '' : msg).slice(0, 300),
       stack: String(stack == null ? '' : stack).slice(0, 1600),
@@ -244,40 +251,8 @@
     } catch (e) {}
   });
 
-  /* ---------- 3) 进程级崩溃检测（心跳中断） ---------- */
-  function beat() {
-    try {
-      w.localStorage.setItem(BEAT, JSON.stringify({ t: Date.now(), ver: ver() }));
-    } catch (e) {}
-  }
-  w.setInterval(beat, 20000);
-
-  function detectKill() {
-    try {
-      var raw = w.localStorage.getItem(BEAT);
-      if (!raw) return;
-      var b = JSON.parse(raw);
-      var gap = Date.now() - (b.t || 0);
-      /* 45s~10min 的空档：不是正常退出（正常退出会停心跳，但用户下次打开通常更久）；
-       * 这段窗口内进程被杀/渲染器崩溃最典型。补一条，避免"什么都没留下"。 */
-      if (gap > 45000 && gap < 600000) {
-        var e = pack('上次会话异常中断（无 JS 报错，疑似进程被杀/渲染器崩溃）',
-          'last heartbeat: ' + new Date(b.t).toISOString().replace('T', ' ').slice(0, 19) +
-          ' · gap ' + Math.round(gap / 1000) + 's · ver ' + (b.ver || ''),
-          'process-kill');
-        var a = read();
-        a.push(e);
-        write(a);
-      }
-    } catch (e) {}
-  }
-
   /* ---------- 4) 启动时：把上次没复制走的日志顶出来（单点即复制） ---------- */
   function boot() {
-    /* 顺序很重要：先判上次心跳是否异常中断，再写本次心跳。
-     * （先 beat 会把 mm_beat 覆盖成 now，detectKill 永远读到 gap≈0，等于没检测） */
-    detectKill();
-    beat();
     var a = read();
     for (var i = a.length - 1; i >= 0; i--) {
       if (a[i] && !a[i].copied) {
