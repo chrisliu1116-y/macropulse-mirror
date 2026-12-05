@@ -8104,14 +8104,48 @@
     if (/gemini/i.test(raw)) {
       /* 取 gemini-X[-flash|-pro][-preview] 的主型号，去掉 preview/deep 等后缀 */
       const m = /gemini-([\d.]+(?:-[a-z]+)?)(?:-[a-z]+)*/i.exec(raw);
-      if (m) return 'Gemini ' + m[1].replace(/-/g, ' ').replace(/\bpreview\b/i, '').trim();
+      if (m) {
+        const name = m[1].replace(/-/g, ' ').replace(/\bpreview\b/i, '').trim();
+        return 'Gemini ' + name.replace(/\b[a-z]/g, function (c) { return c.toUpperCase(); });
+      }
       return 'Gemini';
     }
-    if (/groq/i.test(raw)) return 'Groq';
+    if (/groq/i.test(raw)) {
+      const gm = /groq\/([^()]+)/i.exec(raw);
+      if (gm) return 'Groq ' + gm[1].replace(/-/g, ' ').trim();
+      return 'Groq';
+    }
+    /* v675：把内部标记翻成人话，避免详情页出现 "由 injected 更新" */
+    if (/injected/i.test(raw)) return '离线补录';
     if (/zhipu|glm/i.test(raw)) return '智谱';
     let tail = raw.split('/').slice(-1)[0].replace(/\(.*/, '').trim();
     return tail || '';
   }
+  /* v674【指标来源可观测】用户原话：「关键指标那里要写上由什么模型更新、哪一天更新的，
+   * 不然这个机制如果没有正常运行 我都不知道」。
+   * 三种状态一眼可辨：
+   *   · 有云端方案 → 「由 Gemini 3 Flash 更新 · 12-05 01:20」
+   *   · 没有任何方案（回落 events.js 写死的指标）→ 「内置指标 · 未接 LLM」（橙色）
+   *   · 有方案但超过 8 天没再规划 → 追加「已超 8 天」（橙色）
+   */
+  function evPlanMeta(ev) {
+    const at = String((ev && ev._planAt) || '').trim();
+    if (!at) return { text: '内置指标 · 未接 LLM', cls: 'warn' };
+    const chRaw = String((ev && ev._planModel) || '');
+    const name = evModelLabel({ modelChannel: chRaw }) || 'LLM';
+    /* 输出被截断、只救回完整项 → 放在最后作为附注，别把主句子撑断 */
+    const tag = /salvaged/i.test(chRaw) ? '输出截断' : '';
+    const when = at.length >= 16 ? at.slice(5, 16) : at;     // 2026-12-05 01:20 → 12-05 01:20
+    let days = null;
+    try {
+      const d = new Date(at.replace(/-/g, '/'));
+      if (isFinite(d.getTime())) days = (Date.now() - d.getTime()) / 86400000;
+    } catch (e) {}
+    const stale = days != null && days > 8;
+    return { text: '由 ' + name + ' 更新 · ' + when + (stale ? ' · 已超 8 天' : '') + (tag ? ' · ' + tag : ''),
+             cls: (stale || tag) ? 'warn' : 'ok' };
+  }
+
   let _evLastCheck = 0;
   function evTouch() { _evLastCheck = Date.now(); }
   function evStageAt(id) {
@@ -8548,7 +8582,7 @@
           : ''}
       </div>
       <div class="ev-sum">${esc(plain(ev.summary))}</div>
-      ${metrics ? `<div class="ev-sec"><div class="ev-sec-h">关键指标</div>${metrics}</div>` : ''}
+      ${metrics ? `<div class="ev-sec"><div class="ev-sec-h ev-sec-h-split"><span>关键指标</span><em class="ev-sec-meta ${evPlanMeta(ev).cls}">${esc(evPlanMeta(ev).text)}</em></div>${metrics}</div>` : ''}
       ${eventSeats(ev)}
       ${autoTl ? `<div class="ev-sec"><div class="ev-sec-h">最新进展<span class="ev-hint-inline">实时 ${news.filter(n => !n.seed).length} 条 · 人工核实 ${news.filter(n => n.seed).length} 条 · 可点开详情</span></div><div class="ev-tlx">${autoTl}</div></div>` : ''}
       ${timeline ? `<div class="ev-sec"><div class="ev-sec-h">时间线</div><div class="ev-tlx">${timeline}</div></div>` : ''}
@@ -10378,6 +10412,8 @@
             if (c.metrics_plan && Array.isArray(c.metrics_plan.items) && c.metrics_plan.items.length) {
               ev.metrics = planToMetrics(c.metrics_plan.items, ev.metrics);
               ev._planAt = String(c.metrics_plan.plan_at || '');
+              /* v674：把产出该方案的模型通道也记住，详情页「关键指标」右侧要显示来源 */
+              ev._planModel = String(c.metrics_plan.model_channel || '');
             }
             /* v565【每卡独立更新时间】原写法永远取顶层 d.generated，导致所有卡
              * 显示同一个"更新于 X 分钟前"，既看不出单卡更新效果，也掩盖某卡掉了
