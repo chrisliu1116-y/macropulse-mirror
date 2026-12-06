@@ -231,6 +231,10 @@
       if (this._sw) { clearInterval(this._sw); this._sw = null; }
       this._sw = setInterval(function () {
         if (!self.cv || !self.series || self.chart !== chart) return;
+        /* v685：v684 只在 _draw 里挡了全量采样，这个 300ms 定时器仍在
+         * series.data() 复制整根 K 线数组（加密一轮上千根），拖动时照样卡。
+         * 拖动期整段跳过；松手后下一轮自动恢复，漂移检测不受影响。 */
+        if (self.drag || (self._press && self.pending.length)) return;
         try {
           var d = self.series.data();
           if (!d || !d.length) return;
@@ -1070,7 +1074,10 @@
        * v401：`series.data()` 返回整个数据集（日K 上千根），拖动时每帧调用会
        * 反复分配大数组 → 移动端掉帧。看门狗只需要「轴有没有变」，400ms 采一次足够。 */
       var nowTs = Date.now();
-      if (!this._probeAt || nowTs - this._probeAt > 400) {
+      /* v684：拖动期间跳过 series.data() 全量采样。加密 K 线一轮上千根，
+       * 每 400ms 复制一次整数组会明显拖慢跟手（用户：拖端点一卡一卡）。
+       * 看门狗只在非拖动时采样；松手后下一帧自动补上，不影响漂移检测。 */
+      if (!dragging && (!this._probeAt || nowTs - this._probeAt > 400)) {
         this._probeAt = nowTs;
         try {
           var dd = this.series && this.series.data ? this.series.data() : null;
@@ -1309,8 +1316,8 @@
           '|' + (ddS && ddS.length ? ddS[ddS.length - 1].close : 0) +
           '|' + this._w + 'x' + this._h;
       } catch (e) {}
-      if (!force && this._loupeBg && (this._loupeSig === sig || sig === 'err')) {
-        return this._loupeLayers || [];
+      if (!force && this._loupeLayers && this._loupeSig === sig) {
+        return this._loupeLayers;
       }
       this._loupeSig = sig;
       var out = [];
@@ -1324,7 +1331,7 @@
       for (var c = 0; c < cvs.length; c++) {
         var sc = cvs[c];
         if (!sc.width || !sc.height || !sc.getBoundingClientRect) continue;
-        /* 自己（画线层）不参与预合成 —— 每帧单独叠一次，保证「正在画的线」实时 */
+        /* 自己（画线层）不参与快照 —— 每帧单独叠一次，保证「正在画的线」实时 */
         if (sc === this.cv) continue;
         /* 副图（成交量/成交额）不放大：放大镜只看主图 */
         if (sc.closest && sc.closest('.pane-vol')) continue;
@@ -1334,33 +1341,29 @@
         /* 价格轴（窄条 ~58px）与时间轴（矮条 ~28px）排除，避免把刻度数字放大进去 */
         if (rr.width < this._w * 0.5) continue;
         if (rr.height < this._h * 0.5) continue;
-        var k = sc.width / rr.width;
+        /* v685【拖动卡顿根治】v409 为修 DPR 错位改为每帧从 LWC 的 GPU canvas
+         * drawImage —— 真机每帧 GPU→CPU 回读几十毫秒，正是「拖端点一卡一卡」。
+         * 按下时一次性把每层拷成 1× CSS 像素的普通 CPU canvas；之后每帧只读快照。
+         * k=1、ox/oy 用 CSS 像素，快照已按 CSS 尺寸缩放，任意 DPR 都自洽，
+         * 不再出现 v406 那种「3 倍源画进 2 倍快照」的错位。 */
+        var snap = null;
+        var sk = 1;
+        try {
+          snap = document.createElement('canvas');
+          snap.width = Math.max(1, Math.round(rr.width));
+          snap.height = Math.max(1, Math.round(rr.height));
+          var sctx = snap.getContext('2d', { willReadFrequently: true });
+          if (sctx) sctx.drawImage(sc, 0, 0, snap.width, snap.height);
+          else snap = null;
+        } catch (e) { snap = null; }
+        if (!snap) sk = sc.width / rr.width;
         out.push({
-          cv: sc, k: k,
-          ox: hr ? (hr.left - rr.left) * k : 0,
-          oy: hr ? (hr.top - rr.top) * k : 0
+          cv: snap || sc, k: sk,
+          ox: hr ? (hr.left - rr.left) * sk : 0,
+          oy: hr ? (hr.top - rr.top) * sk : 0
         });
       }
       this._loupeLayers = out;
-      /* v406【恢复背景预合成】把主图各层按物理偏移对齐画进一张 host 尺寸的离屏 CPU canvas。
-       * 一次性开销（按下时，3 秒缓存复用），换来每帧只读 CPU canvas（真机零 GPU 回读）。
-       * 关键：像素快照的源矩形用触点 xy（屏幕坐标），与 canvas 像素一一对应，不涉及
-       * priceToCoordinate —— 因此不存在 v402 担心的"快照与价格映射错位"（那是矢量重画的问题）。 */
-      try {
-        if (out.length && this._w > 0 && this._h > 0) {
-          var dpr2 = this._dpr || 1;
-          var bg = document.createElement('canvas');
-          bg.width = Math.round(this._w * dpr2);
-          bg.height = Math.round(this._h * dpr2);
-          var bctx = bg.getContext('2d');
-          if (bctx) {
-            for (var b = 0; b < out.length; b++) {
-              try { bctx.drawImage(out[b].cv, -out[b].ox, -out[b].oy); } catch (e) {}
-            }
-            this._loupeBg = bg;
-          }
-        }
-      } catch (e) { this._loupeBg = null; }
       /* v402【放大镜整窗空白】触点可能远离 K 线（画趋势线时手落在空白区），
        * 2 倍放大只取触点周围一小块 → 放大镜里只剩网格和线，看起来像"没 K 线"。
        * 这里记下**可视范围内 K 线的价格区间**（映射成 y），供 _loupe 把源区域
@@ -1461,17 +1464,13 @@
        * getBoundingClientRect 强制 reflow → 卡顿）。drawImage 仍读实时像素。 */
       var layers = this._loupeLayers || this._freezeLoupe();
       var dpr = this._dpr || 1;
-      /* ① 背景（K线/网格/指标）：**逐层实时直抓**（v409）。
-       * v406~v408 的「预合成离屏快照」在真机 DPR=3 时彻底错位：
-       * drawing 的 dpr 被 Math.min(2,..) 限到 2，而 LWC 层是 3 倍物理像素，
-       * 预合成 drawImage(cv,-ox,-oy) 按 3 倍画进 2 倍快照、读取又按 2 倍 →
-       * K 线被放大 1.5 倍并偏移（诊断 CSS 坐标全对、视觉全错，正是用户现象）。
-       * 逐层直抓用「每层自己的 k」换算源矩形，任何 DPR 都自洽；主图只有 2 层，
-       * 且只在按住期间执行，性能可接受（本地实测 <3ms）。 */
+      /* ① 背景（K线/网格/指标）：v685 改为读取按下时冻结的 CPU 快照。
+       * v409 的「逐层实时直抓」虽修好了 DPR 错位，但每帧都从 LWC 的 GPU canvas
+       * drawImage → 真机 GPU→CPU 回读几十毫秒，用户拖端点一卡一卡。
+       * 现在 _freezeLoupe() 按下时把每层拷成 1× CSS 像素的普通 canvas，
+       * 各层 k=1、ox/oy 为 CSS 偏移，任意 DPR 自洽且每帧零 GPU 回读。 */
       /* 【坐标基准】ctx 已 setTransform(dpr=dprClamped,..)，目标矩形 lx/ly/W/H 是 CSS 坐标。
-       * 每一层的源矩形必须换算到「该层自己的物理像素」：源 = CSS坐标 × L.k + 物理偏移。
-       * L.k 是该层 canvas.width / cssWidth（LWC 在真机 DPR=3 时为 3，而 drawing 的 dpr
-       * 被 clamp 到 2），各层独立换算后，drawImage 会把任意比例的源正确缩放进同一目标。 */
+       * 源 = CSS坐标 × L.k + 偏移；快照 k=1，回退直抓时 k=该层物理像素/CSS 宽。 */
       for (var c = 0; c < layers.length; c++) {
         var L = layers[c];
         try { ctx.drawImage(L.cv, sx * L.k + L.ox, sy * L.k + L.oy, sw * L.k, sh * L.k, lx, ly, W, H); } catch (e) {}
