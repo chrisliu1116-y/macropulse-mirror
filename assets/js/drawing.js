@@ -493,51 +493,11 @@
        * 既能拖到最右留白，又因 t、dx 都是绝对量而永不横漂。不用任何相对逻辑索引。 */
       var t = this._timeOf(x);
       var dx = null;
-      /* v682：先判断点在「K 线绘图区」还是「最右留白区」。
-       * 绘图区内 coordinateToTime 失败 → 用可视逻辑范围映射真实时间；
-       * 只有最右留白区才用 lastTime + dx，避免把左侧点错误锚到最后一根。 */
-      var inPlot = true;
-      try { inPlot = x <= (this._plotRight() - 1); } catch (e) { inPlot = true; }
-      if (t == null && inPlot) {
-        try {
-          var vr0 = this.chart.timeScale().getVisibleLogicalRange();
-          var times0 = this._dataTimes();
-          if (vr0 && times0 && times0.length && isFinite(vr0.from) && isFinite(vr0.to)) {
-            var paneW0 = this._plotRight() - this._paneL();
-            if (paneW0 > 0) {
-              var frac0 = (x - this._paneL()) / paneW0;
-              var li0 = Math.round(vr0.from + frac0 * (vr0.to - vr0.from));
-              li0 = Math.max(0, Math.min(times0.length - 1, li0));
-              t = times0[li0];
-            }
-          }
-        } catch (e) {}
-      }
       if (t == null) {
         t = this.lastTime;
         if (t != null) {
           try { var lx = this._xOf(t); if (lx != null && isFinite(lx)) dx = x - lx; } catch (e) {}
         }
-      }
-      /* v682【坐标兜底】部分源/机型上（用户实测：加密 K 线画不出线）coordinateToTime
-       * 可能整段返回 null，lastTime 兜底又只在「点在最后一根右侧」时才有意义。
-       * 这里再用「可视逻辑范围 + 数据时间数组」做一次兜底：按点击 x 在可视范围内的
-       * 比例映射到逻辑索引，再取最近一根的真实时间。 t 是真实数据时间，
-       * 后续 _xOfPt 仍按绝对 t 绘制，不会引入漂移。 */
-      if (t == null) {
-        try {
-          var vr = this.chart.timeScale().getVisibleLogicalRange();
-          var times = this._dataTimes();
-          if (vr && times && times.length && isFinite(vr.from) && isFinite(vr.to)) {
-            var paneW = this._plotRight() - this._paneL();
-            if (paneW > 0) {
-              var frac = (x - this._paneL()) / paneW;
-              var li = Math.round(vr.from + frac * (vr.to - vr.from));
-              li = Math.max(0, Math.min(times.length - 1, li));
-              t = times[li];
-            }
-          }
-        } catch (e) {}
       }
       var p = this._priceOf(y);
       if (t == null || p == null) return null;
@@ -856,6 +816,7 @@
       this.save(arr);
       this.pending = [];
       this.hover = null;
+      this._lp = null;          /* v683：成线后清掉起笔状态，避免 pointercancel 后残留 */
       if (this.onCount) this.onCount(arr.length);
       this.redraw();
     },
@@ -978,7 +939,9 @@
         clearTimeout(lp.timer);
         this._lp = null;
         if (ev && ev.stopPropagation) ev.stopPropagation();
-        if (lp.fired && this.pending.length === 1) {
+        /* v683：pointercancel 已落 A 点后，系统补发的 up 不能再把它清掉 */
+        if (lp.canceled) { this.redraw(); if (!this.drag) return; }
+        else if (lp.fired && this.pending.length === 1) {
           if (lp.moved) {
             var pEnd = this._ptOf(ev) || this.hover;
             if (pEnd) {
@@ -1012,7 +975,17 @@
       this._dragPt = null;
       /* v408：快照不清空，复用由签名判断（同 _up） */
       if (this._hold) { clearTimeout(this._hold.timer); this._hold = null; }
-      if (this._lp) { clearTimeout(this._lp.timer); this._lp = null; this.pending = []; this.hover = null; }
+      /* v683【真机根因】Android WebView 的长按会同时给系统触感反馈，并可能先发
+       * pointercancel；旧版这里直接清空 _lp 和 pending，于是用户感觉「按到了、
+       * 有震动，但 A 点消失、拖也不成线」。现在 pointercancel 不再吞掉起笔：
+       * 计时未到就当作长按成立，立刻落 A 点并保留跟手状态；下一次点按走
+       * 「pending 已有 1 点」分支落 B 成线。 */
+      if (this._lp) {
+        clearTimeout(this._lp.timer);
+        if (!this._lp.fired) this._lpFire();
+        /* 标成 canceled：随后即使系统补发 pointerup，也不能把已落的 A 点清掉 */
+        this._lp.canceled = true;
+      }
       if (this.drag) { this.save(this.drag.arr || this.list()); this.drag = null; this.redraw(); }
     },
 
