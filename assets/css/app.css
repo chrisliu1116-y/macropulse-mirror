@@ -1358,10 +1358,7 @@ input[type=range]::-webkit-slider-thumb{
 .sheet.on{display:block;animation:fade .2s}
 .sh-panel{
   position:absolute;left:0;right:0;bottom:0;max-width:680px;margin:0 auto;
-  /* v682：94vh → 94*--vh。部分 WebView 横竖屏切换后 vh 滞后，详情面板会
-   * 留在旧高度（截图=下半截黑）；JS 每次刷新 --vh 后这里自动跟上。 */
-  max-height:calc(var(--vh, 1vh) * 94);
-  overflow-y:auto;-webkit-overflow-scrolling:touch;
+  max-height:94vh;overflow-y:auto;-webkit-overflow-scrolling:touch;
   background:linear-gradient(180deg,var(--panel),var(--bg2));
   border-radius:18px 18px 0 0;border-top:1px solid var(--hair2);
   padding-bottom:calc(16px + max(env(safe-area-inset-bottom,0px),var(--safe-bottom,0px)));
@@ -1579,10 +1576,6 @@ body.chart-fs #sheet{background:var(--panel)}
 body.chart-fs .sh-panel{
   position:fixed;left:0;right:0;top:0;bottom:0;
   max-width:none;max-height:none;height:100vh;margin:0;padding:0;
-  /* v682：部分 Android WebView 横竖屏切换后 100vh 滞后（旧横屏高度），
-   * 导致退出全屏后面板只有上半截、下半截黑。JS 会在 resize/orientationchange
-   * 时把真实可视高度写进 --vh，这里优先用它，浏览器不支持时回退 100vh。 */
-  height:calc(var(--vh, 1vh) * 100);
   border-radius:0;background:var(--panel);overflow:hidden;animation:none;
   display:flex;flex-direction:column;
 }
