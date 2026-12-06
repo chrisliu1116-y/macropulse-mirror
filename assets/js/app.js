@@ -4921,7 +4921,7 @@
             <span class="ap-it"><i>声音</i><button class="sw sm ${alertPrefs('price').sound ? 'on' : ''}" data-atype="price" data-ap="sound"><i></i></button></span>
             <span class="ap-it"><i>震动</i><button class="sw sm ${alertPrefs('price').vib ? 'on' : ''}" data-atype="price" data-ap="vib"><i></i></button></span>
           </div></div>
-        <div class="set-row"><div><b>纳斯达克 23/5 隔夜交易</b><span>已识别 ${(w.Session && w.Session.usNightCaps ? w.Session.usNightCaps().length : 0)} 个有隔夜成交的品种；无标记的品种仍按旧规则</span></div>
+        <div class="set-row"><div><b>纳斯达克 23/5 隔夜交易</b><span>已纳入 ${(w.Session && w.Session.usNightCaps ? w.Session.usNightCaps().length : 0)} 个美股品种的隔夜判定；真实无成交会显示「无成交」，不会伪造</span></div>
           <button class="mini-btn" id="btnResetNight">重新检测</button></div>
         <div class="set-row"><div><b>发送测试通知</b><span>按「S 级快讯」的声音/震动开关发一条模拟通知，即时检验效果</span></div>
           <button class="mini-btn" id="btnTestNotify">测试</button></div>
@@ -6110,7 +6110,9 @@
      * 重新同步一次。以前用 !== false，渲染前读到的是上一场的旧值（或 undefined），
      * 于是「这一场压根没取到盘前数据」也照样亮着一个点了没反应的「盘前分时」。 */
     const dataOk = !chart || chart.extAvailable === true;
-    const hasExt = !!(a && a.tv && (isUS || isKr) && dataOk);
+    /* v680：美股个股/ETF 只要有 extSym 就能走 Nasdaq 隔夜分时，不再强依赖 tv；
+     * 韩股仍按原 tv 门控（Naver 链）。 */
+    const hasExt = !!(a && (a.tv || (a.grp === 'usstock' && a.extSym)) && (isUS || isKr) && dataOk);
     /* v296【用户口径：延展开关只在延展时段出现】
      *   · 盘中（reg）—— 完全不出这个按钮（盘中就是普通分时）
      *   · 盘前（pre）—— 显示「盘前分时」，持续到开盘
