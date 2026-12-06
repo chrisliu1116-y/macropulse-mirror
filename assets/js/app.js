@@ -3173,12 +3173,35 @@
     } catch (e) {}
     if (p === 'pre') return 1;
     if (p === 'post') return 2;
-    /* v616：夜盘期间 judge('us') 不带 key 会返回 closed，
+    /* v616/v680：隔夜期间 judge('us') 不带 key 会返回 closed，
      * 靠 sessionNight 把有夜盘品种的组摆到「盘前」层 */
     if (w.Session.sessionNight && w.Session.sessionNight(sk)) return 1;
     return 0;   // 股票类盘中
   }
   function sessPri(sk) { const i = SESS_PRIORITY.indexOf(sk); return i < 0 ? 90 : i; }
+
+  /* v680【列表也要显示「隔夜」】v616 只在 Nasdaq 详情拉到 ≥5 个隔夜点后才给品种打标记，
+   * 用户没点开详情时列表仍按「休市」沉底、分组也不写「美股隔夜」。
+   * 隔夜时段内，把当前列表里的美股个股/ETF（有 extSym 的）统一标记为有隔夜能力；
+   * 是否真有成交仍由 session.js 第三层「20 分钟无成交 → 无成交」判断，不伪造交易。
+   * 每分钟最多执行一次，避免每行渲染都扫全表。 */
+  let _lastNightMarkAt = 0;
+  function ensureUsNightCaps() {
+    const now = Date.now();
+    if (now - _lastNightMarkAt < 60000) return;
+    _lastNightMarkAt = now;
+    try {
+      if (!w.Session || !w.Session.usNightWindowNow || !w.Session.usNightWindowNow()) return;
+      const keys = (S.watch || []).concat(baseKeys());
+      keys.forEach(k => {
+        const a = U.get(k);
+        if (!a || a.grp !== 'usstock') return;
+        if (a.kind !== 'stock' && a.kind !== 'etf') return;
+        if (!a.extSym) return;
+        w.Session.markUsNightCap(k);
+      });
+    } catch (e) { }
+  }
 
   // 时段区块的出场顺序：正在交易的顶前、休市的沉底（同层按地区优先序）
   function sessionOrder() {
@@ -3227,8 +3250,8 @@
     const live = ['cn', 'hk', 'kr', 'jp', 'tw', 'apac', 'us'].filter(sessLive).map(sk => {
       const j = w.Session.judge(sk, now);
       const name = (w.Session.SESSIONS && w.Session.SESSIONS[sk] && w.Session.SESSIONS[sk].name) || sk;
-      /* v616：夜盘期间美股组显示「夜盘」，不是「盘中」或「盘前」 */
-      if (w.Session.sessionNight && w.Session.sessionNight(sk)) return name + '夜盘';
+      /* v616/v680：隔夜期间美股组显示「隔夜」，不是「盘中」或「盘前」 */
+      if (w.Session.sessionNight && w.Session.sessionNight(sk)) return name + '隔夜';
       if (j.phase === 'pre') return name + '盘前';
       if (j.phase === 'post') return name + '盘后';
       return name + '盘中';
@@ -3280,6 +3303,7 @@
   }
 
   function marketRows(keys) {
+    try { ensureUsNightCaps(); } catch (e) { }
     return keys.map((k, i) => {
       const a = U.get(k);
       if (!a) return '';
@@ -3324,7 +3348,7 @@
             ? 'Hyperliquid RWA 永续（7×24）：24h涨跌=相对该合约自身24h前'
             : alt.kind === 'dex' ? 'DEX 池子（7×24）：24h涨跌=相对该池自身24h前' : '延展时段报价')
             + (alt.spread != null ? '；另：基差（相对主报价）' + (alt.spread >= 0 ? '+' : '') + alt.spread.toFixed(2) + '%' : '')}">${altTxt}</span>` : ''}
-          ${extTxt ? `<span class="mk-alt mk-ext" title="美股延展时段（盘前 04:00–09:30 ET / 盘后 16:00–20:00 ET；23/5 夜盘 21:00–次日 04:00 ET）的成交价与相对昨收的涨跌幅。上面那个大数字仍是最近一次常规收盘价。">${extTxt}</span>` : ''}
+          ${extTxt ? `<span class="mk-alt mk-ext" title="美股延展时段（盘前 04:00–09:30 ET / 盘后 16:00–20:00 ET；23/5 隔夜交易 21:00–次日 04:00 ET）的成交价与相对昨收的涨跌幅。上面那个大数字仍是最近一次常规收盘价。">${extTxt}</span>` : ''}
           ${ptsTxt ? `<span class="mk-alt mk-pts" title="Japannext J-Market 夜间 PTS 成交（17:00–次日 06:00 JST），涨跌幅相对东证收盘。东证主板本身没有美股式盘前盘后。">${ptsTxt}</span>` : ''}
         </div>
         <span class="mk-sp-ph" data-mksp="${esc(k)}"></span>
@@ -3870,6 +3894,7 @@
   }
 
   function renderMarket() {
+    try { ensureUsNightCaps(); } catch (e) { }
     const body = $('#marketBody');
     renderMktCats();
     body.classList.toggle('no-sp', !mktSparkOn);
@@ -4153,8 +4178,8 @@
    */
   function extLabel(ext, k) {
     if (!ext || !ext.phase) return '';
-    /* v616：夜盘价对外 phase 仍是 pre，靠 night 标记写「夜盘」 */
-    const t = ext.night ? '夜盘' : (ext.phase === 'pre' ? '盘前' : '盘后');
+    /* v616/v680：隔夜价对外 phase 仍是 pre，靠 night 标记写「隔夜」 */
+    const t = ext.night ? '隔夜' : (ext.phase === 'pre' ? '盘前' : '盘后');
     const px = ext.price != null ? ' ' + U.fmt(k, ext.price) : '';
     const pc = ext.pct != null ? ' · ' + (ext.pct >= 0 ? '+' : '') + ext.pct.toFixed(2) + '%' : '';
     return t + px + pc;
@@ -4896,7 +4921,7 @@
             <span class="ap-it"><i>声音</i><button class="sw sm ${alertPrefs('price').sound ? 'on' : ''}" data-atype="price" data-ap="sound"><i></i></button></span>
             <span class="ap-it"><i>震动</i><button class="sw sm ${alertPrefs('price').vib ? 'on' : ''}" data-atype="price" data-ap="vib"><i></i></button></span>
           </div></div>
-        <div class="set-row"><div><b>纳斯达克 23/5 夜盘</b><span>已识别 ${(w.Session && w.Session.usNightCaps ? w.Session.usNightCaps().length : 0)} 个有夜盘成交的品种；无标记的品种仍按旧规则</span></div>
+        <div class="set-row"><div><b>纳斯达克 23/5 隔夜交易</b><span>已识别 ${(w.Session && w.Session.usNightCaps ? w.Session.usNightCaps().length : 0)} 个有隔夜成交的品种；无标记的品种仍按旧规则</span></div>
           <button class="mini-btn" id="btnResetNight">重新检测</button></div>
         <div class="set-row"><div><b>发送测试通知</b><span>按「S 级快讯」的声音/震动开关发一条模拟通知，即时检验效果</span></div>
           <button class="mini-btn" id="btnTestNotify">测试</button></div>
@@ -6136,13 +6161,13 @@
     }
     if (!show) return;
     /* v296：按钮只在盘前 / 盘后出现，文案与当前时段严格一致 */
-    /* v616：夜盘时段点开拼的是夜盘延展段，按钮写「夜盘分时」 */
+    /* v616/v680：隔夜时段点开拼的是隔夜延展段，按钮写「隔夜分时」 */
     let _isNight = false;
     try {
       const _st = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
       _isNight = !!(_st && _st.night);
     } catch (e) {}
-    const secLabel = _isNight ? '夜盘分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
+    const secLabel = _isNight ? '隔夜分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
     const secBtn = bar.querySelector('button[data-x="1"]');
     if (secBtn) secBtn.textContent = secLabel;
     const on = effMinExt();
@@ -9577,9 +9602,9 @@
       }
       /* v616：夜盘重新检测（两段确认） */
       if (e.target.id === 'btnResetNight') {
-        if (!confirm('重新检测纳斯达克 23/5 夜盘？\n\n将清空已识别的品种，下次拉到夜盘数据时自动重新标记。')) return;
+        if (!confirm('重新检测纳斯达克 23/5 隔夜交易？\n\n将清空已识别的品种，下次拉到隔夜数据时自动重新标记。')) return;
         try { if (w.Session && w.Session.usNightReset) w.Session.usNightReset(); } catch (er) {}
-        toast2('已清空夜盘识别记录');
+        toast2('已清空隔夜识别记录');
         renderSettings();
         return;
       }
