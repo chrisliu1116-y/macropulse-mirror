@@ -7340,6 +7340,42 @@
     /* v272：原生返回键调这里退全屏，同样要重算哨兵（无 click / 无 popstate） */
     setTimeout(() => { try { bkSync(); } catch (e) {} }, 60);
   };
+
+  /* v685【全屏退出半屏黑根治】部分 ROM 的 WebChromeClient 全屏回调顺序不确定：
+   * 原生已把全屏 View 移除，H5 却仍留着 body.chart-fs + 旧横屏的 100vh 高度，
+   * 用户看到的就是「上半截 K 线 + 下半截纯黑，点什么都没反应」。
+   * 与 __exitFs 不同，这里**无条件**清状态（不依赖 fullscreenElement / class 判断），
+   * 原生在退出全屏时与方向落定后再各调一次，确保残留状态不可能存活。 */
+  w.__forceExitFs = () => {
+    try {
+      d.body.classList.remove('chart-fs');
+      d.body.classList.remove('draw-open');
+      if (chart && chart.drawLayer) {
+        try { chart.drawLayer.setTool(null); } catch (e) {}
+      }
+      try { closeDrawPanel(); } catch (e) {}
+      const hint = $('#fsHint');
+      if (hint && hint.parentNode) hint.parentNode.removeChild(hint);
+      if (d.fullscreenElement || d.webkitFullscreenElement)
+        (d.exitFullscreen || d.webkitExitFullscreen || function () {}).call(d);
+      if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+      /* 赚钱效应 iframe 的全屏在子文档里，顶层 exitFullscreen 管不到 */
+      const f = $('#effectFrame');
+      if (f && f.contentWindow) f.contentWindow.postMessage({ mm_exit_fs: 1 }, '*');
+      /* 旧横屏视口高度可能写进内联 style / 变量，显式清空再强制重排 */
+      const sh = $('#sheet'), host = $('#chartHost');
+      if (sh) { sh.style.height = ''; sh.style.maxHeight = ''; sh.style.transform = ''; }
+      if (host) { host.style.height = ''; host.style.minHeight = ''; }
+      d.body.style.overflow = '';
+      setFsBtn(false);
+      try { w.dispatchEvent(new Event('resize')); } catch (e) {}
+      _fsResizeSoon();
+      setTimeout(() => { try { w.dispatchEvent(new Event('resize')); } catch (e) {} }, 360);
+    } catch (e) {}
+    try { if (w.NativePulse && w.NativePulse.setLandscape) w.NativePulse.setLandscape(false); } catch (e) {}
+    setTimeout(() => { try { bkSync(); } catch (e) {} }, 80);
+    return true;
+  };
   w.__bkSync = bkSync;
   /* 返回栈调试/测试句柄：只读，不参与业务逻辑（供 tools/check_back_fullscreen.py 实测） */
   w.__bkDebug = function () {
