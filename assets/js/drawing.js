@@ -493,11 +493,51 @@
        * 既能拖到最右留白，又因 t、dx 都是绝对量而永不横漂。不用任何相对逻辑索引。 */
       var t = this._timeOf(x);
       var dx = null;
+      /* v682：先判断点在「K 线绘图区」还是「最右留白区」。
+       * 绘图区内 coordinateToTime 失败 → 用可视逻辑范围映射真实时间；
+       * 只有最右留白区才用 lastTime + dx，避免把左侧点错误锚到最后一根。 */
+      var inPlot = true;
+      try { inPlot = x <= (this._plotRight() - 1); } catch (e) { inPlot = true; }
+      if (t == null && inPlot) {
+        try {
+          var vr0 = this.chart.timeScale().getVisibleLogicalRange();
+          var times0 = this._dataTimes();
+          if (vr0 && times0 && times0.length && isFinite(vr0.from) && isFinite(vr0.to)) {
+            var paneW0 = this._plotRight() - this._paneL();
+            if (paneW0 > 0) {
+              var frac0 = (x - this._paneL()) / paneW0;
+              var li0 = Math.round(vr0.from + frac0 * (vr0.to - vr0.from));
+              li0 = Math.max(0, Math.min(times0.length - 1, li0));
+              t = times0[li0];
+            }
+          }
+        } catch (e) {}
+      }
       if (t == null) {
         t = this.lastTime;
         if (t != null) {
           try { var lx = this._xOf(t); if (lx != null && isFinite(lx)) dx = x - lx; } catch (e) {}
         }
+      }
+      /* v682【坐标兜底】部分源/机型上（用户实测：加密 K 线画不出线）coordinateToTime
+       * 可能整段返回 null，lastTime 兜底又只在「点在最后一根右侧」时才有意义。
+       * 这里再用「可视逻辑范围 + 数据时间数组」做一次兜底：按点击 x 在可视范围内的
+       * 比例映射到逻辑索引，再取最近一根的真实时间。 t 是真实数据时间，
+       * 后续 _xOfPt 仍按绝对 t 绘制，不会引入漂移。 */
+      if (t == null) {
+        try {
+          var vr = this.chart.timeScale().getVisibleLogicalRange();
+          var times = this._dataTimes();
+          if (vr && times && times.length && isFinite(vr.from) && isFinite(vr.to)) {
+            var paneW = this._plotRight() - this._paneL();
+            if (paneW > 0) {
+              var frac = (x - this._paneL()) / paneW;
+              var li = Math.round(vr.from + frac * (vr.to - vr.from));
+              li = Math.max(0, Math.min(times.length - 1, li));
+              t = times[li];
+            }
+          }
+        } catch (e) {}
       }
       var p = this._priceOf(y);
       if (t == null || p == null) return null;
