@@ -241,12 +241,12 @@
     return { open: false, phase: 'closed', label: '休市', hint: '' };
   }
 
-  /* v616【纳斯达克 23/5 夜盘 · 按品种解锁】
+  /* v616/v680【纳斯达克 23/5 隔夜交易 · 按品种解锁】
    * 只有 Nasdaq 官方分时里真实出现过夜盘成交点的品种才进入夜盘判定；
    * 其它品种（含指数、VIX、期权、海外期指、纽交所挂牌股）继续走原逻辑，
    * 保证 12-06 之前与不受新制度影响的品种逐字节不变。
    * 三层：候选时段表 → 全天空休市表 → 数据确认（20 分钟无成交 → 无成交）。
-   * 对外 phase 仍是 'pre'（不新增第 5 个 phase），另带 night:true + label:'夜盘'。 */
+   * 对外 phase 仍是 'pre'（不新增第 5 个 phase），另带 night:true + label:'隔夜'。 */
   const US235_CAP_KEY = 'mm_us235_caps';
   const US235_OFF_KEY = 'mm_us235_off';
   let _us235Caps = new Set();
@@ -313,9 +313,15 @@
     /* 只有最近 5 分钟成功取到过数据才下「无成交」结论；取不到数据时不下结论，
      * 仍按候选夜盘显示——避免把网络故障误判成休市。 */
     if (d && (Date.now() - d.at) <= 5 * 60000 && _us235Age(z, d) > 20) {
-      return { open: false, phase: 'closed', label: '无成交', hint: '夜盘近 20 分钟无新成交' };
+      return { open: false, phase: 'closed', label: '无成交', hint: '隔夜时段近 20 分钟无新成交' };
     }
-    return { open: false, phase: 'pre', night: true, label: '夜盘', hint: '纳斯达克 23/5 夜间时段 21:00–次日 04:00 ET' };
+    return { open: false, phase: 'pre', night: true, label: '隔夜', hint: '纳斯达克 23/5 隔夜时段 21:00–次日 04:00 ET' };
+  }
+  /* v680：当前是否处于美股隔夜候选时段（21:00–次日04:00 ET，周五仅凌晨）。
+   * 供 app.js 在列表渲染前把美股个股/ETF 标记为「有隔夜能力」，
+   * 避免用户没点开详情就看不到「美股隔夜」分组与逐行「隔夜」状态。 */
+  function usNightWindowNow(now) {
+    try { return _usNightCandidate(zoned(TZ.us, now || new Date())); } catch (e) { return false; }
   }
 
   // 给某个资产 key 判定
@@ -486,5 +492,5 @@
     return (_usLive.day === key) ? _usLive : null;
   }
 
-  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, overByData: overByData };
+  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, usNightWindowNow: usNightWindowNow, overByData: overByData };
 })(window);
