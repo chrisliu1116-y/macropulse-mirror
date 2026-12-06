@@ -2749,7 +2749,7 @@
       const price = last.close;
       return {
         phase: last.seg,
-        /* v616：夜盘点归入次日盘前，但对外标 night 供文案写「夜盘」 */
+        /* v616/v680：隔夜点归入次日盘前，但对外标 night 供文案写「隔夜」 */
         night: !!(last.etMin >= 1260 || last.etMin < 240),
         price: price,
         pct: (price - base) / base * 100,
@@ -4115,7 +4115,25 @@
     const mon = MON[m[1]];
     if (!mon) return true;
     const et = new Date(Date.now() + tzOffMin('America/New_York') * 60000);
-    return et.getUTCFullYear() === +m[3] && (et.getUTCMonth() + 1) === mon && et.getUTCDate() === +m[2];
+    if (et.getUTCFullYear() === +m[3] && (et.getUTCMonth() + 1) === mon && et.getUTCDate() === +m[2]) return true;
+    /* v680【隔夜段跨日】官方 23/5 规定 21:00–24:00 的成交记「次日」交易日期，
+     * timeAsOf 因此可能显示昨天（例如周一 00:30 仍写 Dec 6），旧逻辑会判 stale
+     * 并把整段 pre（含隔夜）删掉。这里补一条「实时尾巴」判据：最后一根点距现在
+     * ≤20 分钟（与 v596 的 stale 阈值一致）就认作实时，不再看 timeAsOf 的日历日。 */
+    try {
+      const rows = (d && d.data && d.data.chart) || [];
+      let maxX = 0;
+      for (const p of rows) {
+        const x = Number(p && p.x);
+        if (isFinite(x) && x > maxX) maxX = x;
+      }
+      if (maxX > 0) {
+        const nowEtWall = Date.now() + tzOffMin('America/New_York') * 60000;
+        const lag = (nowEtWall - maxX) / 60000;
+        if (lag >= -5 && lag <= 20) return true;
+      }
+    } catch (e) { }
+    return false;
   }
 
   async function nasdaqChart(sym) {
@@ -4452,13 +4470,15 @@
      * 而不是事后拿北京时间去反推（夏令时切换会差一小时）。
      * p.x 的 UTC 分量装的正是美东墙上时间，取模 1440 直接得到当天第几分钟：
      *   04:00–09:30 ET → pre，09:30–16:00 → reg，16:00–20:00 → post。 */
-    /* v616【23/5 夜盘检测】Nasdaq chart 若含 5 个以上 21:30 ET 之后的点，
-     * 说明该品种确有夜盘成交 → 给它打标记。没有标记的品种后续分段规则逐字节不变。 */
+    /* v680【23/5 隔夜检测】Nasdaq chart 若含 5 个以上 21:00 ET 之后的点，
+     * 说明该品种确有隔夜成交 → 给它打标记。旧版卡在 21:30，薄品种 21:00–21:29
+     * 有成交会被漏判；官方隔夜段就是 21:00 起，阈值对齐 1260。
+     * 没有标记的品种后续分段规则逐字节不变。 */
     let _nightHits = 0;
     for (const p of rows) {
       const v = Number(p.y);
       if (!isFinite(v) || v <= 0) continue;
-      if (Math.floor((p.x / 60000) % 1440) >= 1290) _nightHits++;
+      if (Math.floor((p.x / 60000) % 1440) >= 1260) _nightHits++;
     }
     if (key && _nightHits >= 5 && w.Session && w.Session.markUsNightCap) {
       w.Session.markUsNightCap(key);
