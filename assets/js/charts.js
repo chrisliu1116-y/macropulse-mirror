@@ -1339,11 +1339,17 @@
       /* 图上出现盘前/盘后段时，图例先标出这一段属于哪个时段，
        * 再给「相对常规收盘」的盘后涨跌幅 —— 富途那儿的「盘后 +0.69%」就是这个口径，
        * 和「全天 +5.85%（相对昨收）」不是一回事，两个都给才不歧义。 */
+      const isNightPt = (p) => !!(p && p.seg === 'pre' && ((+p.etMin >= 1260) || (+p.etMin < 240)));
       const extTagText = (arr) => {
-        const hasPre = arr.some(p => p.seg === 'pre');
+        const hasNight = arr.some(isNightPt);
+        const hasPreDay = arr.some(p => p.seg === 'pre' && !isNightPt(p));
         const hasPost = arr.some(p => p.seg === 'post');
-        if (hasPre && hasPost) return '含盘前盘后';
-        if (hasPre) return '含盘前';
+        if (hasNight && hasPreDay && hasPost) return '含隔夜/盘前/盘后';
+        if (hasNight && hasPreDay) return '含隔夜/盘前';
+        if (hasNight && hasPost) return '含隔夜/盘后';
+        if (hasNight) return '含隔夜';
+        if (hasPreDay && hasPost) return '含盘前盘后';
+        if (hasPreDay) return '含盘前';
         if (hasPost) return '含盘后';
         return '含延展时段';
       };
@@ -1356,7 +1362,8 @@
            * 以前拿 preClose 当分母，盘前 +1.18% 会被算成 +2.x%。 */
           const basePre = regClose || prev;
           const v = basePre ? (p.close - basePre) / basePre * 100 : null;
-          return `<span class="lg-item lg-pre">盘前${v != null ? ' ' + (v >= 0 ? '+' : '') + v.toFixed(2) + '%' : ''}</span>`;
+          const _night = isNightPt(p);
+          return `<span class="lg-item lg-pre">${_night ? '隔夜' : '盘前'}${v != null ? ' ' + (v >= 0 ? '+' : '') + v.toFixed(2) + '%' : ''}</span>`;
         }
         if (p.seg === 'post') {
           /* v62：韩股（KRX 시간외단일가）/ 台股（盤後定盤）的盘后是**定盘单一价**，
