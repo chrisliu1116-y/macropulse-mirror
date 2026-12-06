@@ -7139,6 +7139,16 @@
     d.addEventListener('visibilitychange', () => { if (!d.hidden) tick(); });
   }
 
+  /* v686【全屏退出卡死 · 自检闭环】
+   * 真机复现：原生已移除全屏 View / 回竖屏，但 body.chart-fs + 旧横屏 100vh 残留，
+   * 用户看到「上半截 legend + 下半截纯黑」。v685 只靠原生 evaluateJavascript 单点清理，
+   * 方向切换期间该回调会丢失/早退，于是清不掉。
+   * 这里让 H5 自己闭环：记录「我进入了图表全屏」的意图 fsIntent，并周期性对照原生
+   * NativePulse.isFullscreenActive()（mCustomView!=null || mLandscapeLocked）。
+   * 原生说已退出、H5 却还留着 chart-fs → 判定残留，直接 __forceExitFs()。
+   * 仅在 APK（有 NativePulse 桥）启用，纯浏览器环境仍走原 fullscreenchange 语义，避免误清。 */
+  let fsIntent = false, fsEnterAt = 0;
+
   /* ---- v164：横屏全屏（画图时把图表铺满屏幕） ----
    * 用户的场景：手机竖屏 300px 高的图根本没法精细画线，参考图也是横屏大盘面。
    * 做法：body 挂 chart-fs 类 → 隐藏标题/周期条/资讯，图表 fixed 铺满；
@@ -7190,6 +7200,7 @@
 
   function enterChartFS() {
     d.body.classList.add('chart-fs');
+    fsIntent = true; fsEnterAt = Date.now();
     setFsBtn(true);
     /* v196：返回键交给统一分层返回栈；哨兵由全局 click / popstate 监听重算，
      * 这里不自己压，避免「关闭瞬间」多压一条导致返回键空转。 */
@@ -7218,6 +7229,7 @@
   }
 
   function exitChartFS() {
+    fsIntent = false;
     if (!d.body.classList.contains('chart-fs')) return;
     d.body.classList.remove('chart-fs');
     setFsBtn(false);
@@ -7347,6 +7359,7 @@
    * 与 __exitFs 不同，这里**无条件**清状态（不依赖 fullscreenElement / class 判断），
    * 原生在退出全屏时与方向落定后再各调一次，确保残留状态不可能存活。 */
   w.__forceExitFs = () => {
+    fsIntent = false;
     try {
       d.body.classList.remove('chart-fs');
       d.body.classList.remove('draw-open');
@@ -7376,6 +7389,53 @@
     setTimeout(() => { try { bkSync(); } catch (e) {} }, 80);
     return true;
   };
+
+  /* v686【自检主函数】原生状态 vs H5 意图对照。
+   * 触发源：①方向切换 ②resize ③页面重新可见 ④1.2s 周期兜底。
+   * 判据：
+   *   - 没有原生桥（浏览器）→ 不介入，交给现有 fullscreenchange。
+   *   - H5 声称在全屏（body.chart-fs）但原生既无全屏 View 也未锁横屏 → 残留，清。
+   *   - 进入全屏后 2.5s 宽限：等 setLandscape(true) 的桥调用与 onShowCustomView 落地，防误清。
+   * 幂等：__forceExitFs 自身幂等，重复调用无副作用。 */
+  let fsSyncBusy = false;
+  w.__fsSync = function (force) {
+    try {
+      const np = w.NativePulse;
+      if (!np || typeof np.isFullscreenActive !== 'function') return false;
+      if (!d.body.classList.contains('chart-fs')) {
+        /* H5 已不在全屏但原生还锁着横屏 → 补一次回竖屏（iframe 全屏由它自己管，这里只管图表） */
+        if (!fsIntent) {
+          try { if (typeof np.isFullscreenActive === 'function' && !np.isFullscreenActive()) return false; } catch (e) {}
+        }
+        return false;
+      }
+      if (!force && Date.now() - fsEnterAt < 2500) return false;
+      let nativeActive = false;
+      try { nativeActive = !!np.isFullscreenActive(); } catch (e) { return false; }
+      if (nativeActive) return false;   /* 原生确实还在全屏 → 正常态 */
+      /* 原生已退出、H5 还留着 chart-fs → 半屏黑残留 */
+      w.__forceExitFs();
+      return true;
+    } catch (e) { return false; }
+  };
+  /* 方向切换：方向落定后 3 次对照（0/350/900），覆盖 ROM 回调错乱与 100vh 重算延迟 */
+  w.addEventListener('orientationchange', () => {
+    [0, 350, 900, 1500].forEach(t => setTimeout(() => { try { w.__fsSync(); } catch (e) {} }, t));
+  });
+  /* resize 节流：转屏期间 WebView 会连发多次 resize，只在最后一次后对照 */
+  let fsResizeT = 0;
+  w.addEventListener('resize', () => {
+    clearTimeout(fsResizeT);
+    fsResizeT = setTimeout(() => { try { w.__fsSync(); } catch (e) {} }, 420);
+  });
+  /* 周期兜底：只在 H5 处于 chart-fs 时才检查原生状态，开销可忽略 */
+  if (!w.__fsTimer) {
+    w.__fsTimer = setInterval(() => {
+      if (d.body && d.body.classList.contains('chart-fs')) {
+        try { w.__fsSync(); } catch (e) {}
+      }
+    }, 1200);
+  }
   w.__bkSync = bkSync;
   /* 返回栈调试/测试句柄：只读，不参与业务逻辑（供 tools/check_back_fullscreen.py 实测） */
   w.__bkDebug = function () {
