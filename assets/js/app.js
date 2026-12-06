@@ -7167,6 +7167,24 @@
     setTimeout(() => { if (h && h.parentNode) h.parentNode.removeChild(h); }, 4600);
   }
 
+  /* v682：把「可视高度」写进 CSS 变量。部分 Android WebView 在横竖屏切换后
+   * 100vh 不会立刻刷新（用户实测：退出全屏后详情面板仍是横屏高度，下半截黑）。
+   * JS 每次都按 visualViewport/innerHeight 现算，CSS 用 --vh 而不再裸用 vh。 */
+  function setViewportVar() {
+    try {
+      const h = (w.visualViewport && isFinite(w.visualViewport.height) && w.visualViewport.height > 0)
+        ? w.visualViewport.height
+        : (w.innerHeight || d.documentElement.clientHeight || 0);
+      if (h > 0) d.documentElement.style.setProperty('--vh', (h / 100) + 'px');
+    } catch (e) {}
+  }
+  setViewportVar();
+  w.addEventListener('resize', setViewportVar);
+  w.addEventListener('orientationchange', () => setTimeout(setViewportVar, 280));
+  if (w.visualViewport && w.visualViewport.addEventListener) {
+    try { w.visualViewport.addEventListener('resize', setViewportVar); } catch (e) {}
+  }
+
   /* 手机横竖屏 / 进出全屏时，图表容器尺寸会变；lightweight-charts 的 autoSize
    * 会自己重排，但覆盖层 canvas 必须跟着重算一次，否则画笔坐标会整体偏移。 */
   function _fsResizeSoon() {
@@ -7218,8 +7236,14 @@
   }
 
   function exitChartFS() {
-    if (!d.body.classList.contains('chart-fs')) return;
+    /* v682【全屏退出卡死修复】以前第一行就 early-return：某些机型/返回路径下
+     * class 已经被别处摘掉（或时序竞争），后续清理全被跳过 → 详情面板仍停在
+     * 「全屏 DOM + 旧 viewport 高度」的混合态，截图=上半截图、下半截黑，只能杀 APP。
+     * 现在无条件做清理，再把 class 兜底摘掉；另加 120/400/900ms 三次看门狗，
+     * 只要 class 又出现且没有 fullscreenElement 就再退一次。 */
+    const had = d.body.classList.contains('chart-fs');
     d.body.classList.remove('chart-fs');
+    if (!had) return;
     setFsBtn(false);
     /* v180：退出全屏时画图面板必须一起收起。
      * 原来只退全屏、面板留着 → 面板是 position:fixed 的，退出后还挂在页面上
@@ -7238,6 +7262,13 @@
       if (np && np.setLandscape) np.setLandscape(false);
     } catch (e) {}
     _fsResizeSoon();
+    /* v682：退出后三次补退 + 强制 resize，防「class 残留 / viewport 未刷新」。
+     * 同时更新 --vh 供 CSS 用（见 setViewportVar），不再依赖可能滞后的 100vh。 */
+    [120, 400, 900].forEach(t => setTimeout(() => {
+      try { if (d.body.classList.contains('chart-fs') && !(d.fullscreenElement || d.webkitFullscreenElement)) exitChartFS(); } catch (e) {}
+      try { w.dispatchEvent(new Event('resize')); } catch (e) {}
+      try { setViewportVar(); } catch (e) {}
+    }, t));
     /* v272：退出全屏必须回收/重算 history 哨兵。
      * v197 把配对逻辑挪进 bkSync 后，只在 click/Esc/popstate 触发；
      * 原生返回键走 handleBack() 直接退全屏（无 click、无 popstate），
