@@ -839,6 +839,7 @@
       if (!this.host) return;
       /* v231：换品种 / 换周期前先掐掉旧的活线定时器，否则会往已经销毁的 series 上写数据 */
       this._stopLive();
+      this._autoscaleFn = null;   /* v684：上一轮 K 线的 autoscale 钩子不得带进本轮 */
       this._clearFailHint();
       this._extS = null;
       const myReq = ++this.reqId;
@@ -1281,36 +1282,41 @@
          * 对数坐标也同样生效。 */
         const kview = view;
         this._kview = kview;
+        const initN = mode === 'd' ? 260 : mode === 'w' ? 200 : 120;
         /* 【v166 必须按「可视窗口」算，不能再按全量】放开全历史后 kview 有 9000 根
          * （费半从 1991 年的 250 点一路到 17000 点），按全量取 min/max 会把价格轴
          * 拉成 0～17500，最近一年被压成一条细线、画图完全没法用。
-         * 现在只统计**当前可视区间**内的 high/low；可视区间拿不到时退回库自己的
-         * original()，两路都失败才交给库默认处理。 */
+         * 【v684 补漏】慢机型上首帧 autoscale 会早于 setVisibleLogicalRange 执行，
+         * 此时 getVisibleLogicalRange() 还是「最左边早期历史」的区间（SOX 90 年代
+         * 900~1900），价格轴就此锁死；随后可视区间挪到最近 260 根，K 线全在画面外，
+         * 用户看到「只有数轴、没有 K 线」。现在可视区间无效/尚未建立时一律回退到
+         * 即将展示的最近 N 根，并在区间设定后强制重算一次。 */
         const visWindow = () => {
           try {
             const r = chart.timeScale().getVisibleLogicalRange();
-            if (!r) return null;
-            return [Math.max(0, Math.floor(r.from)), Math.min(kview.length - 1, Math.ceil(r.to))];
+            if (!r || !isFinite(r.from) || !isFinite(r.to) || r.to <= r.from) return null;
+            const a = Math.max(0, Math.floor(r.from));
+            const b = Math.min(kview.length - 1, Math.ceil(r.to));
+            return (b > a) ? [a, b] : null;
           } catch (e) { return null; }
         };
-        mainSeries.applyOptions({
-          autoscaleInfoProvider: (original) => {
-            const win = visWindow();
-            let lo = null, hi = null;
-            if (win) {
-              for (let i = win[0]; i <= win[1]; i++) {
-                const p = kview[i];
-                if (!p || !isFinite(p.low) || !isFinite(p.high) || p.low <= 0) continue;
-                lo = (lo == null) ? p.low : Math.min(lo, p.low);
-                hi = (hi == null) ? p.high : Math.max(hi, p.high);
-              }
-            }
-            if (lo != null && hi != null && hi > lo) {
-              return { priceRange: { minValue: lo, maxValue: hi } };
-            }
-            try { return original(); } catch (e) { return null; }
+        const autoscaleFn = (original) => {
+          let win = visWindow();
+          if (!win) win = [Math.max(0, kview.length - initN), kview.length - 1];
+          let lo = null, hi = null;
+          for (let i = win[0]; i <= win[1]; i++) {
+            const p = kview[i];
+            if (!p || !isFinite(p.low) || !isFinite(p.high) || p.low <= 0) continue;
+            lo = (lo == null) ? p.low : Math.min(lo, p.low);
+            hi = (hi == null) ? p.high : Math.max(hi, p.high);
           }
-        });
+          if (lo != null && hi != null && hi > lo) {
+            return { priceRange: { minValue: lo, maxValue: hi } };
+          }
+          try { return original(); } catch (e) { return null; }
+        };
+        mainSeries.applyOptions({ autoscaleInfoProvider: autoscaleFn });
+        this._autoscaleFn = autoscaleFn;
         /* v205：K 线价格区间映射到整个主面板（0%~100%），
          * 左侧灰字价格才能与 6 等分横格精确对应（无数轴，参考图5）。 */
         try { chart.priceScale('right').applyOptions({ scaleMargins: { top: 0, bottom: 0 } }); } catch (e) {}
@@ -1328,6 +1334,14 @@
         from: showN ? Math.max(-1, view.length - showN) : -1,
         to: view.length + 5
       });
+      /* v684：可视区间刚落地，强制 autoscale 再算一次（包一层新函数确保触发更新），
+         * 否则慢机型上轴仍停在早期历史区间 → 只剩数轴。 */
+      if (this._autoscaleFn && this._mainSeries) {
+        const f = this._autoscaleFn;
+        try { this._mainSeries.applyOptions({ autoscaleInfoProvider: (o) => f(o) }); } catch (e) {}
+        try { chart.priceScale('right').applyOptions({ autoScale: true }); } catch (e) {}
+        this._autoscaleFn = null;
+      }
 
       // ---------- 十字光标图例 ----------
       const regClose = (isMin && data.regClose) || 0;
