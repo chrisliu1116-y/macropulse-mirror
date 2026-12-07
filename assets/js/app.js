@@ -6136,7 +6136,19 @@
      * 旧条件把按钮立刻隐藏，哪怕 Naver 已拿到完整盘后分钟、chart.extAvailable=true。
      * 韩股闭市后保留「常规分时 / 盘后分时」入口供回看；美股及其它品种门控不变。 */
     const krPostReview = isKr && phaseNow === 'closed';
-    const show = S.sheetMode === 'min' && hasExt &&
+    /* v690【隔夜分时序列不稳定 → 隐藏延展按钮】12-07 多轮实测确认：
+     * Nasdaq chart 的 lastSalePrice/timeAsOf 是实时的，但 chart 分钟序列在隔夜段
+     * 冻结且不完整——MU 22:24ET 末点停 22:02(滞后22分)、22:26ET 点数从63退到62；
+     * NVDA 22:26ET 甚至只返回1根点(21:00)。用户真机截图：11:08→11:21 末点仅
+     * 11:01→11:02，与接口实测一致。故隔夜时段的「隔夜分时」按钮点开是冻结/残缺
+     * 曲线（用户看到「副图与列表价不一致」的根因），隔夜时段不再显示；
+     * 列表隔夜价仍走实时 lastSalePrice + 常规收盘基准，保持准确。 */
+    let _isNightNow = false;
+    try {
+      const _st0 = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
+      _isNightNow = !!(_st0 && _st0.night);
+    } catch (e) {}
+    const show = S.sheetMode === 'min' && hasExt && !_isNightNow &&
       (phaseNow === 'pre' || phaseNow === 'post' || krPostReview);
     bar.hidden = !show;
     const note = $('#shMinNote');
