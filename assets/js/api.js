@@ -2744,13 +2744,25 @@
       const last = pts[pts.length - 1];
       if (!last.seg || last.seg === 'reg') return null;   // 还在常规时段，没有「盘后价」可说
       if (expectSeg && last.seg !== expectSeg) return null;  // v570：非本场时段的点=残留，宁缺勿假
-      const base = n.regClose || n.preClose || pts[0].close;
-      if (!base || !last.close) return null;
-      /* v687【隔夜涨跌幅用实时价】隔夜分时末点冻结在 21:02，但官方 lastSalePrice
-       * 实时（timeAsOf 滚动）。用户实测「列表隔夜涨跌幅 ≠ 副图实时价」根因就在这里：
-       * 列表取了冻结末点。隔夜时段优先用 lastSale，与实时报价一致；
-       * 非隔夜（正常盘前/盘后）分时末点完整，行为不变。 */
       const isNight = !!(last.etMin >= 1260 || last.etMin < 240);
+      let base = n.regClose || n.preClose || pts[0].close;
+
+      /* v688【隔夜涨跌幅基准修正】用户实测「列表英伟达夜盘 +0.81% vs 富途 -1.19%」，
+       * 价格几乎相同（137.15 vs 137.16），错在分母：Nasdaq chart 在隔夜段 netChange=UNCH
+       * → preClose=0，且 3 根点全是隔夜、无 reg 段 → 回退到 `pts[0].close=136.05`
+       * （隔夜开盘价），算出 +0.81%。正确的隔夜涨跌基准是**常规收盘价**（富途用 138.81）。
+       * Nasdaq 免费接口拿不到它（previousClose=150.57 是前前日），但腾讯报价的 price
+       * 字段在盘后/隔夜就是常规收盘（实测 usNVDA=138.81，与富途一致）。隔夜时取它作分母。
+       * 取不到则退回原逻辑，绝不伪造。 */
+      if (isNight && key) {
+        try {
+          const a = U.get(key);
+          const tq = await txQuoteOne(key, a);
+          if (tq && isFinite(tq.price) && tq.price > 0) base = tq.price;
+        } catch (e) { /* 腾讯失败 → 保留原基准 */ }
+      }
+      if (!base || !last.close) return null;
+      /* v687：隔夜分时末点冻结在 21:02，但官方 lastSalePrice 实时。隔夜优先用它。 */
       const price = (isNight && isFinite(n.lastSale) && n.lastSale > 0) ? n.lastSale : last.close;
       return {
         phase: last.seg,
