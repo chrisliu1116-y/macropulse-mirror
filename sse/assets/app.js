@@ -1523,7 +1523,10 @@
           var req = el.requestFullscreen || el.webkitRequestFullscreen;
           if (req) {
             req.call(el).then(function () {
-              try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape'); } catch (e) {}
+              /* v691：lock 的 rejection 必须接住 —— WebView 里 orientation.lock 常被拒
+               * （reject "not granted"），旧版只包了同步 try/catch，rejected promise
+               * 无人接管 → unhandledrejection → 崩溃常驻条误报（用户 12-07 实测）。 */
+              try { if (screen.orientation && screen.orientation.lock) { var _p = screen.orientation.lock('landscape'); if (_p && _p.catch) _p.catch(function () {}); } } catch (e) {}
             }).catch(function () {});
           }
         }
