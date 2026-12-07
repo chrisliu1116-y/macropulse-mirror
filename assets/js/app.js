@@ -4921,8 +4921,6 @@
             <span class="ap-it"><i>声音</i><button class="sw sm ${alertPrefs('price').sound ? 'on' : ''}" data-atype="price" data-ap="sound"><i></i></button></span>
             <span class="ap-it"><i>震动</i><button class="sw sm ${alertPrefs('price').vib ? 'on' : ''}" data-atype="price" data-ap="vib"><i></i></button></span>
           </div></div>
-        <div class="set-row"><div><b>纳斯达克 23/5 隔夜交易</b><span>已纳入 ${(w.Session && w.Session.usNightCaps ? w.Session.usNightCaps().length : 0)} 个美股品种的隔夜判定；真实无成交会显示「无成交」，不会伪造</span></div>
-          <button class="mini-btn" id="btnResetNight">重新检测</button></div>
         <div class="set-row"><div><b>发送测试通知</b><span>按「S 级快讯」的声音/震动开关发一条模拟通知，即时检验效果</span></div>
           <button class="mini-btn" id="btnTestNotify">测试</button></div>
         <div class="set-row"><div><b>5 秒后测试后台通知</b><span>点完立刻切到后台或锁屏。5 秒后应响铃 + 震动 + 通知栏；计时在 APP 原生层，不受网页定时器冻结影响。没响＝后台进程被系统冻结，去「后台防杀」设为无限制</span></div>
@@ -4931,8 +4929,6 @@
           <button class="mini-btn" id="btnMockAnomaly">模拟</button></div>
         <div class="set-row"><div><b>后台防杀</b></div>
           <button class="mini-btn" id="btnBattery">去设置</button></div>
-        <div class="set-row" id="rowNotifPerm"><div><b>崩溃报告通知权限</b><span id="notifPermHint">检测中…</span></div>
-          <button class="mini-btn" id="btnNotifPerm">去开启</button></div>
       </div>
 
       <div class="set-card">
@@ -5043,24 +5039,6 @@
     if (w.MPAccount && typeof w.MPAccount.refresh === 'function') {
       try { w.MPAccount.refresh($('#acctHost')); } catch (e) {}
     }
-    /* v1.6.0【通知权限引导·非打扰】只更新文案，不弹窗、不加横条。
-     * 权限关闭时显示「未开启」并提供入口；复制流程完全不依赖通知权限。 */
-    try {
-      const np = w.NativePulse;
-      const row = $('#rowNotifPerm'), hint = $('#notifPermHint'), btn = $('#btnNotifPerm');
-      if (row && hint && btn) {
-        if (np && typeof np.notifEnabled === 'function') {
-          const on = !!np.notifEnabled();
-          hint.textContent = on ? '已开启 · 崩溃报告会同时发通知并自动复制'
-                                : '未开启 · 崩溃报告仍会自动复制到剪贴板，点此开启通知提醒';
-          btn.textContent = on ? '已开启' : '去开启';
-          btn.disabled = on;
-        } else {
-          hint.textContent = '网页版由浏览器管理通知权限；崩溃报告仍会自动复制';
-          btn.textContent = '去开启';
-        }
-      }
-    } catch (e) {}
   }
 
   /* ---------------- 详情面板 ---------------- */
@@ -9731,13 +9709,6 @@
         return;
       }
       /* v616：夜盘重新检测（两段确认） */
-      if (e.target.id === 'btnResetNight') {
-        if (!confirm('重新检测纳斯达克 23/5 隔夜交易？\n\n将清空已识别的品种，下次拉到隔夜数据时自动重新标记。')) return;
-        try { if (w.Session && w.Session.usNightReset) w.Session.usNightReset(); } catch (er) {}
-        toast2('已清空隔夜识别记录');
-        renderSettings();
-        return;
-      }
       /* v615：测试通知带分时缩略图（取不到图则走原 testNotify） */
       if (e.target.id === 'btnTestNotify') {
         if (store.get('mm_notif_chart', true)) {
@@ -9792,15 +9763,6 @@
           try { np.openBattery(); } catch (err) { toast2('跳转失败，请到系统设置 → 电池手动设置'); }
         } else {
           toast2('仅手机 APP 支持此功能，请在 APP 内操作');
-        }
-        return;
-      }
-      if (e.target.id === 'btnNotifPerm') {
-        const np = w.NativePulse;
-        if (np && typeof np.openNotifSettings === 'function') {
-          try { np.openNotifSettings(); } catch (err) { toast2('跳转失败，请到 系统设置 → 应用 → 通知 手动开启'); }
-        } else {
-          toast2('仅手机 APP 支持此功能；浏览器请检查站点通知权限');
         }
         return;
       }
