@@ -212,8 +212,9 @@
     var a = read();
     a.push(e);
     write(a);
-    showBar(e, '⚠️ 崩溃日志已记录');
-    /* 立刻尝试自动复制（无手势可能被拒，失败也没关系：条还在，单点即可） */
+    /* v692【去掉底部横条】用户明确要求不要弹窗/横条打扰：异常只静默复制 + 通知栏。
+     * 报告仍写 localStorage（MPCrash.list 可查），仅不展示 UI。 */
+    /* 立刻尝试自动复制（原生 MPCopy 桥前台免手势，通常直接成功） */
     copyText(text(e)).then(function (ok) {
       if (!ok) return;
       e.copied = true;
@@ -222,11 +223,7 @@
         if (b[i].t === e.t && b[i].msg === e.msg) { b[i].copied = true; break; }
       }
       write(b);
-      if (current === e && bar) {
-        bar.querySelector('.mpc-msg').textContent = '已自动复制';
-        bar.querySelector('.mpc-act').textContent = '✓';
-        hideBar(2600);
-      }
+      current = null;
     });
     return e;
   }
@@ -253,10 +250,19 @@
 
   /* ---------- 4) 启动时：把上次没复制走的日志顶出来（单点即复制） ---------- */
   function boot() {
+    /* v692：不再弹「上次崩溃日志」横条，静默尝试补复制最近一条未复制的报告。 */
     var a = read();
     for (var i = a.length - 1; i >= 0; i--) {
       if (a[i] && !a[i].copied) {
-        showBar(a[i], '⚠️ 上次崩溃日志：' + (KIND_CN[a[i].kind] || a[i].kind || '异常'));
+        current = a[i];
+        copyText(text(a[i])).then(function (ok) {
+          if (!ok) return;
+          var b = read();
+          for (var j = b.length - 1; j >= 0; j--) {
+            if (b[j].t === a[i].t && b[j].msg === a[i].msg) { b[j].copied = true; break; }
+          }
+          write(b);
+        });
         return;
       }
     }
