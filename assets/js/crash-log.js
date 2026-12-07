@@ -212,19 +212,10 @@
     var a = read();
     a.push(e);
     write(a);
-    /* v692【去掉底部横条】用户明确要求不要弹窗/横条打扰：异常只静默复制 + 通知栏。
-     * 报告仍写 localStorage（MPCrash.list 可查），仅不展示 UI。 */
-    /* 立刻尝试自动复制（原生 MPCopy 桥前台免手势，通常直接成功） */
-    copyText(text(e)).then(function (ok) {
-      if (!ok) return;
-      e.copied = true;
-      var b = read();
-      for (var i = b.length - 1; i >= 0; i--) {
-        if (b[i].t === e.t && b[i].msg === e.msg) { b[i].copied = true; break; }
-      }
-      write(b);
-      current = null;
-    });
+    /* v697【H5 层彻底静默】用户实锤：JS 错误也疯狂进剪贴板（v696 事故放大暴露）。
+     * 定位重申——H5 层只写 localStorage 留档（MPCrash.list 可查），**不复制、不弹 UI**；
+     * 「复制到剪贴板 + 通知栏」只由原生真崩溃路径负责
+     * （CrashTracer / onRenderProcessGone didCrash=true）。 */
     return e;
   }
 
@@ -249,33 +240,15 @@
   });
 
   /* ---------- 4) 启动时：把上次没复制走的日志顶出来（单点即复制） ---------- */
-  function boot() {
-    /* v692：不再弹「上次崩溃日志」横条，静默尝试补复制最近一条未复制的报告。 */
-    var a = read();
-    for (var i = a.length - 1; i >= 0; i--) {
-      if (a[i] && !a[i].copied) {
-        current = a[i];
-        copyText(text(a[i])).then(function (ok) {
-          if (!ok) return;
-          var b = read();
-          for (var j = b.length - 1; j >= 0; j--) {
-            if (b[j].t === a[i].t && b[j].msg === a[i].msg) { b[j].copied = true; break; }
-          }
-          write(b);
-        });
-        return;
-      }
-    }
-  }
+  /* v697：boot 补复制已删除——H5 层不碰剪贴板，旧记录只留档。 */
 
-  if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', boot);
-  else boot();
 
+  /* v697【回退合并查询】v696 的 merged/nativeList 定义被误删引发每次加载
+   * ReferenceError→record()→自动复制，剪贴板被塞满（用户实锤）。合并查询属
+   * 外部建议非用户原始需求，按「最小可靠方案」回退为简单 read。 */
   w.MPCrash = {
-    list: merged,
-    h5List: read,
-    nativeList: nativeList,
-    last: function () { var a = merged(); return a.length ? a[a.length - 1] : null; },
+    list: read,
+    last: function () { var a = read(); return a.length ? a[a.length - 1] : null; },
     copyLast: function () { var a = read(); if (!a.length) return Promise.resolve(false); current = a[a.length - 1]; return copyText(text(current)); },
     clear: function () { try { w.localStorage.removeItem(KEY); } catch (e) {} hideBar(0); },
     record: record
