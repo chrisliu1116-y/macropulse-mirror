@@ -272,8 +272,10 @@
   else boot();
 
   w.MPCrash = {
-    list: read,
-    last: function () { var a = read(); return a.length ? a[a.length - 1] : null; },
+    list: merged,
+    h5List: read,
+    nativeList: nativeList,
+    last: function () { var a = merged(); return a.length ? a[a.length - 1] : null; },
     copyLast: function () { var a = read(); if (!a.length) return Promise.resolve(false); current = a[a.length - 1]; return copyText(text(current)); },
     clear: function () { try { w.localStorage.removeItem(KEY); } catch (e) {} hideBar(0); },
     record: record
