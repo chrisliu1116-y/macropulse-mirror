@@ -10477,7 +10477,20 @@
           // 新鲜度校验：云端产物不比已加载的更新 → 幂等跳过（本地旧档永不回退新档）
           if (__cardLoadedAt && gen && gen <= __cardLoadedAt) return;
           if (gen) __cardLoadedAt = gen;
-          const cards = d && d.cards || {};
+          const cards = Object.assign({}, (d && d.cards) || {});
+          /* 【v675 归档卡落档可见 · 2026-12-08】incubator 的「归档超 14 天」策略会把卡从
+           * cards 移入 d.archive(dict)。原前端只遍历 cards → 该卡从「历史归档」区凭空消失，
+           * 用户看到的是"归档的卡不见了"，随后云端重建同主题新卡又"复活"（huang 12-08 实锤）。
+           * 这里把 archive 并入**遍历副本**（不污染 d.cards 原对象），统一标记 archived，
+           * 使归档卡始终可在「历史归档 · 事件已完结」折叠区查到。 */
+          try {
+            const _arch = (d && d.archive && typeof d.archive === 'object' && !Array.isArray(d.archive)) ? d.archive : {};
+            Object.keys(_arch).forEach(cid => {
+              if (cards[cid]) return;
+              const c = _arch[cid];
+              if (c && typeof c === 'object') cards[cid] = Object.assign({}, c, { archived: true });
+            });
+          } catch (e) {}
           const ch = (cards.apec || cards.iran || {}).model_channel;
           if (ch) S.llmChannel = String(ch).split('/')[0].replace(/-rule.*/, '规则');
           /* v448：事件卡 model_channel 只用于顶栏显示，不再控制红灯。
