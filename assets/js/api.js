@@ -2746,11 +2746,16 @@
       if (expectSeg && last.seg !== expectSeg) return null;  // v570：非本场时段的点=残留，宁缺勿假
       const base = n.regClose || n.preClose || pts[0].close;
       if (!base || !last.close) return null;
-      const price = last.close;
+      /* v687【隔夜涨跌幅用实时价】隔夜分时末点冻结在 21:02，但官方 lastSalePrice
+       * 实时（timeAsOf 滚动）。用户实测「列表隔夜涨跌幅 ≠ 副图实时价」根因就在这里：
+       * 列表取了冻结末点。隔夜时段优先用 lastSale，与实时报价一致；
+       * 非隔夜（正常盘前/盘后）分时末点完整，行为不变。 */
+      const isNight = !!(last.etMin >= 1260 || last.etMin < 240);
+      const price = (isNight && isFinite(n.lastSale) && n.lastSale > 0) ? n.lastSale : last.close;
       return {
         phase: last.seg,
         /* v616/v680：隔夜点归入次日盘前，但对外标 night 供文案写「隔夜」 */
-        night: !!(last.etMin >= 1260 || last.etMin < 240),
+        night: isNight,
         price: price,
         pct: (price - base) / base * 100,
         chg: price - base,
@@ -4529,6 +4534,11 @@
     const lastSeg = pts.length ? pts[pts.length - 1].seg : '';
     if (lastSeg === 'post' && isFinite(last) && last > 0) regClose = last;
     const out = { points: pts, preClose: preClose, regClose: regClose || preClose };
+    /* v687【隔夜实时报价】Nasdaq chart 的分钟序列在 23/5 隔夜段只给开盘头 3~4 根
+     * （实测 21:02 ET 后不再追加），但 data.lastSalePrice 是实时的（timeAsOf 滚动）。
+     * 把实时价带出来供列表「隔夜涨跌幅」使用，与用户看到的副图实时价对齐；
+     * 分时序列仍保留原样（不伪造曲线）。 */
+    if (isFinite(last) && last > 0) out.lastSale = last;
     nasdaqCache.set(sym, { t: Date.now(), d: out });
     return out;
   }
