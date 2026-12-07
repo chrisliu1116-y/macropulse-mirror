@@ -6136,7 +6136,17 @@
      * 旧条件把按钮立刻隐藏，哪怕 Naver 已拿到完整盘后分钟、chart.extAvailable=true。
      * 韩股闭市后保留「常规分时 / 盘后分时」入口供回看；美股及其它品种门控不变。 */
     const krPostReview = isKr && phaseNow === 'closed';
-    const show = S.sheetMode === 'min' && hasExt &&
+    /* v687【隔夜无实时分时 → 隐藏延展按钮】穷尽排查确认（12-07）：Nasdaq chart
+     * 在 23/5 隔夜段(21:00 ET后)只返回开盘头 3~4 根点、之后不再追加；Yahoo/
+     * CNBC/TV/Google/stockanalysis 均无隔夜分钟线（TV 还标 delayed_streaming_900）。
+     * 列表隔夜涨跌幅走实时的 lastSalePrice 保留，但详情「隔夜分时」按钮点开只有
+     * 3 根冻结曲线（用户看到「副图与列表价不一致」的根因），故隔夜时段不再显示。 */
+    let _isNightNow = false;
+    try {
+      const _st0 = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
+      _isNightNow = !!(_st0 && _st0.night);
+    } catch (e) {}
+    const show = S.sheetMode === 'min' && hasExt && !_isNightNow &&
       (phaseNow === 'pre' || phaseNow === 'post' || krPostReview);
     bar.hidden = !show;
     const note = $('#shMinNote');
