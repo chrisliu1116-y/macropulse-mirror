@@ -10228,10 +10228,24 @@
     mask.hidden = false;
     const item = pending[0];
     const c = item.c, cid = item.cid;
+    /* 【v671】type='revive' 表示「归档卡命中新进展，等用户确认是否复活」，
+     * 与新建卡共用本弹窗；文案与按钮按类型切换，确认后走 action=revive。 */
+    const isRevive = item.type === 'revive';
     const nm = document.getElementById('acaName'), s = document.getElementById('acaSum'), ic = document.getElementById('acaIcon');
+    const hd = document.querySelector('#autoCardAsk .aca-h');
+    if (hd) hd.textContent = isRevive ? '归档卡出现新进展 · 确认复活' : '发现新事件 · 确认加入';
     if (nm) nm.value = (c.proposed_name || c.title || '新事件').slice(0, 16);
     if (s) s.textContent = c.proposed_desc || c.summary || 'LLM 聚合到一组新快讯，建议建卡跟踪。';
-    if (ic) ic.textContent = c.icon || '📌';
+    if (ic) ic.textContent = c.icon || (isRevive ? '♻️' : '📌');
+    try {
+      const nl = document.querySelector('#autoCardAsk .aca-namelabel');
+      if (nl) nl.style.display = isRevive ? 'none' : '';
+      if (nm) nm.style.display = isRevive ? 'none' : '';
+      const tipEl = document.getElementById('acaTip');
+      if (tipEl) tipEl.textContent = isRevive
+        ? '该卡此前已归档。检测到同主题出现新快讯，确认后将解除归档并按常规节奏更新；暂不复活则继续归档。'
+        : '确认后将在下一班次由 Gemini 撰写完整内容。名称可改。';
+    } catch (e) {}
     /* v538：展示预整理详情——Polymarket链接 + 关联新闻 + 关注看点 */
     const detail = document.getElementById('acaDetail');
     if (detail) {
@@ -10246,6 +10260,8 @@
     const yes = document.getElementById('acaYes'), no = document.getElementById('acaToggle');
     const later = document.getElementById('acaLater'), opts = document.getElementById('acaRejectOpts');
     if (opts) opts.hidden = true;
+    if (yes) yes.textContent = isRevive ? '确认复活' : '确认加入';
+    if (no) no.textContent = isRevive ? '暂不复活' : '不加入';
     const cleanup = () => {
       if (yes) yes.onclick = null; if (no) { no.onclick = null; no.textContent = '不加入'; }
       if (later) later.onclick = null; if (opts) opts.hidden = true;
@@ -10257,6 +10273,25 @@
       nextAutoCardAsk();
     };
     if (yes) yes.onclick = () => {
+      if (isRevive) {
+        /* 【v671】确认复活：走 card-archive.yml 的 action=revive（解归档 + 写 pinned_active） */
+        yes.disabled = true;
+        if (yes) yes.textContent = '复活中…';
+        fetch('https://macropulse-api.pages.dev/__card-archive', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ card: cid, action: 'revive' })
+        }).then(r => r.json()).then(dd => {
+          if (!dd || !dd.ok) {
+            toast2('复活失败 ' + ((dd && (dd.err || dd.status)) || ''));
+          } else {
+            toast2('已确认复活，约 1 分钟生效');
+            try { loadLlmChannel && loadLlmChannel(); } catch (e) {}
+          }
+          yes.disabled = false;
+          popAndNext();
+        }).catch(() => { yes.disabled = false; toast2('网络异常，稍后重试'); });
+        return;
+      }
       /* v538：用户在APP改的名——本地卡片立即用改后的名，并回传GHA供下班Gemini写内容用 */
       const newName = (document.getElementById('acaName') || {}).value;
       const finalEv = item.ev;
@@ -10285,7 +10320,8 @@
     if (later) later.onclick = () => { mask.hidden = true; cleanup(); };
     // 两步拒绝：第一次展开时限选项；第二次按选中的时限写入精确事件黑名单
     let rejectArmed = false;
-    if (no) no.onclick = () => {
+    if (no && isRevive) no.onclick = () => { popAndNext(); };
+    if (no && !isRevive) no.onclick = () => {
       if (!rejectArmed) {
         rejectArmed = true;
         if (opts) opts.hidden = false;
@@ -10449,28 +10485,37 @@
       return (f && f.color) || null;
     };
     const out = [];
+    /* 【v672 指标顺序 · 2026-12-08 用户拍板】实时行情最前 → 预测市场次之 →
+     * 静态事实 → 倒计时/计时；官方置顶项（pinned=true，如 FOMC 倒计时）恒第一。
+     * 事故：huang 的 Polymarket 离职概率被两条静态事实挤到最末，用户要求修正并固化规则。 */
+    const RANK = { asset: 0, pred: 1, fact: 2, countdown: 3, since: 4 };
     (items || []).forEach(it => {
       if (!it || !it.name) return;
       const c = colOf(it.name) || DEF[it.type] || '#91a7ff';
       const note = String(it.note || '');
+      const base = { _type: it.type, _pinned: !!it.pinned };
       if (it.type === 'pred' && it.pred) {
-        out.push({ name: it.name, unit: '%', note: note, color: c, pred: it.pred });
+        out.push(Object.assign({ name: it.name, unit: '%', note: note, color: c, pred: it.pred }, base));
       } else if (it.type === 'asset' && it.asset) {
-        out.push({ name: it.name, note: note, color: c, asset: it.asset });
+        out.push(Object.assign({ name: it.name, note: note, color: c, asset: it.asset }, base));
       } else if (it.type === 'fact') {
-        const m = { name: it.name, value: it.value, unit: it.unit || '', note: note, color: c,
-                    asof: it.asof || '', ttl_days: it.ttl_days || 14 };
+        const m = Object.assign({ name: it.name, value: it.value, unit: it.unit || '', note: note, color: c,
+                    asof: it.asof || '', ttl_days: it.ttl_days || 14 }, base);
         if (it.max != null) m.max = it.max;
         out.push(m);
       } else if (it.type === 'countdown' && it.dates) {
-        out.push({ name: it.name, value: 0, unit: '天', note: note, color: c,
-                   auto: { type: 'daysUntil', date: it.dates, note: note } });
+        out.push(Object.assign({ name: it.name, value: 0, unit: '天', note: note, color: c,
+                   auto: { type: 'daysUntil', date: it.dates, note: note } }, base));
       } else if (it.type === 'since' && it.date) {
-        out.push({ name: it.name, value: 0, unit: '天', note: note, color: c, max: it.max || 60,
-                   auto: { type: 'daysSince', date: it.date } });
+        out.push(Object.assign({ name: it.name, value: 0, unit: '天', note: note, color: c, max: it.max || 60,
+                   auto: { type: 'daysSince', date: it.date } }, base));
       }
     });
-    return out;
+    /* 稳定排序：pinned 恒前置，其余按 RANK（同类型保持原相对顺序） */
+    const _pin = out.filter(x => x._pinned);
+    const _rest = out.filter(x => !x._pinned)
+      .sort((a, b) => ((RANK[a._type] != null ? RANK[a._type] : 9) - (RANK[b._type] != null ? RANK[b._type] : 9)));
+    return _pin.concat(_rest);
   }
 
   function applyCardData(d) {          const gen = String(d.generated || '');
@@ -10478,6 +10523,31 @@
           if (__cardLoadedAt && gen && gen <= __cardLoadedAt) return;
           if (gen) __cardLoadedAt = gen;
           const cards = Object.assign({}, (d && d.cards) || {});
+          /* 【v671 复活候选 · 2026-12-08 用户要求】incubator 检测到「与归档卡同主题且有
+           * 新进展」时，不再静默丢弃，而是写入 d.revive_candidates（不建新卡、不调 LLM）。
+           * 这里转成本地待确认队列，与新建卡**共用同一个弹窗与铃铛红点**，
+           * 由用户拍板是否复活——复活是终态的反向操作，不能自动执行。 */
+          try {
+            const _rcs = Array.isArray(d.revive_candidates) ? d.revive_candidates : [];
+            if (_rcs.length) {
+              const cur = getPendingCards();
+              let changed = false;
+              _rcs.forEach(rc => {
+                if (!rc || !rc.card) return;
+                const rid = String(rc.card);
+                if (cur.some(x => x && x.cid === rid && x.type === 'revive')) return;
+                if (cards[rid] && !cards[rid].archived) return;   // 已复活/活跃卡，无需提示
+                cur.push({ cid: rid, type: 'revive',
+                  c: { title: rid, proposed_name: rid,
+                    summary: '归档卡命中新进展：' + ((rc.matched || []).join(' / ') || '同主题')
+                      + '（' + (rc.n_candidates || 0) + ' 条快讯）',
+                    _revive: rc },
+                  ev: null });
+                changed = true;
+              });
+              if (changed) savePendingCards(cur);
+            }
+          } catch (e) {}
           /* 【v675 归档卡落档可见 · 2026-12-08】incubator 的「归档超 14 天」策略会把卡从
            * cards 移入 d.archive(dict)。原前端只遍历 cards → 该卡从「历史归档」区凭空消失，
            * 用户看到的是"归档的卡不见了"，随后云端重建同主题新卡又"复活"（huang 12-08 实锤）。
