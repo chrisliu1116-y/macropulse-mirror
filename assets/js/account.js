@@ -169,9 +169,12 @@
       if (act === 'localrestore') {
         const latest = latestLocalBackup();
         if (latest) {
-          if (!w.confirm('从「' + latest.path + '」还原设置？现有设置会被覆盖。')) return;
-          applyLocalRestore(latest.data);
-          refresh(btn.closest('#acctHost'));
+          /* 【v706】原生 confirm 换 APP 主题弹窗（w.appConfirm 由 app.js 暴露；
+           * 独立浏览器页无 appConfirm 时回落原生 confirm，不破坏还原流程） */
+          const doRestore = function () { applyLocalRestore(latest.data); refresh(btn.closest('#acctHost')); };
+          if (typeof w.appConfirm === 'function') {
+            w.appConfirm('还原设置', '将从「<b>' + latest.path + '</b>」还原设置，<b>现有设置会被覆盖</b>。', '还原', function (ok) { if (ok) doRestore(); });
+          } else if (!w.confirm('从「' + latest.path + '」还原设置？现有设置会被覆盖。')) { return; } else { doRestore(); }
           return;
         }
         const input = $('#acctRestoreFile', btn.closest('#acctHost'));
