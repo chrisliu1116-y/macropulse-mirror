@@ -9812,14 +9812,37 @@
         return;
       }
       if (e.target.id === 'fixClear') {
-        if (!confirm('清空 ' + fixStore.list.length + ' 条纠错记录？改判本身仍然生效，但回传样本会没了。')) return;
-        fixStore.list = [];
-        fixStore.map = {};
-        store.set(FIX_KEY, []);
-        S.news.forEach(n => { delete n.fixed; });
-        renderSettings();
+        appConfirm('清空纠错记录',
+          '将删除 <b>' + fixStore.list.length + '</b> 条纠错记录。改判本身仍然生效，但回传样本会没了。',
+          '清空记录', (ok) => {
+            if (!ok) return;
+            fixStore.list = [];
+            fixStore.map = {};
+            store.set(FIX_KEY, []);
+            S.news.forEach(n => { delete n.fixed; });
+            renderSettings();
+          });
         return;
       }
+/* 【v706 主题确认弹窗】原生 confirm() 与 APP 深色 UI 不一致（用户 01:48 截图），
+ * 改用与 aca-box 同族的居中卡片弹窗。cb(true)=确认 cb(false)=取消；支持回调式异步流程。 */
+  function appConfirm(title, bodyHtml, okText, cb) {
+    const mask = d.createElement('div');
+    mask.className = 'cfm-mask';
+    mask.innerHTML = '<div class="cfm-box">' +
+      '<div class="cfm-h">' + esc(title) + '</div>' +
+      '<div class="cfm-body">' + bodyHtml + '</div>' +
+      '<div class="cfm-btns"><button class="cfm-cancel">取消</button>' +
+      '<button class="cfm-ok">' + esc(okText || '确定') + '</button></div></div>';
+    const close = () => mask.remove();
+    mask.addEventListener('click', (e) => {
+      if (e.target === mask || e.target.closest('.cfm-cancel')) { close(); cb(false); return; }
+      if (e.target.closest('.cfm-ok')) { close(); cb(true); return; }
+    });
+    d.body.appendChild(mask);
+  }
+  w.appConfirm = appConfirm;
+
       if (e.target.id === 'resetAll') {
         /* 【2026-12-09 用户误点致数据丢失】两级确认 + 重置前自动快照：
          * ① confirm 明确告知将清掉哪些偏好、且不可撤销；
@@ -9828,20 +9851,27 @@
          * 快照失败时不阻断，但会二次 confirm 让用户知晓风险。 */
         const RESET_KEYS = ['mm_sound', 'mm_modal', 'mm_toast', 'mm_vib', 'mm_thr', 'mm_watch2', 'mm_own',
           'mm_msort', 'mm_notif_chart', 'mm_seenS', 'mm_grade', 'mm_sessfirst', 'mm_mxmode', 'mm_theme'];
-        if (!confirm('确定清空本地偏好？\n\n将删除：行情自选、阈值、提醒开关、主题、已读标记等 ' + RESET_KEYS.length + ' 项设置，且不可撤销。\n\n系统会先自动备份一份到 Download/MacroPulse/，误点后可在「本地备份」里还原。')) return;
-        /* 自动快照：复用 MPAccount 的备份通道，传时间戳后缀避免同日覆盖 */
-        try {
-          if (w.MPAccount && typeof w.MPAccount.localBackup === 'function') {
-            const dt = new Date(), p2 = n => String(n).padStart(2, '0');
-            const suffix = '-reset-' + p2(dt.getHours()) + p2(dt.getMinutes()) + p2(dt.getSeconds());
-            const r = w.MPAccount.localBackup(suffix);
-            if (r && r.failed) throw new Error('native save failed');
-          }
-        } catch (er) {
-          if (!confirm('自动备份失败！继续重置将无法找回设置，仍要继续吗？')) return;
-        }
-        RESET_KEYS.forEach(k => localStorage.removeItem(k));
-        location.reload();
+        appConfirm('清空本地偏好',
+          '将删除：<b>行情自选、阈值、提醒开关、主题、已读标记</b>等 ' + RESET_KEYS.length + ' 项设置，且不可撤销。\n' +
+          '确认后系统会先自动备份一份到 Download/MacroPulse/，误点后可在「本地备份」里还原。',
+          '清空并重置', (ok) => {
+            if (!ok) return;
+            const doReset = () => { RESET_KEYS.forEach(k => localStorage.removeItem(k)); location.reload(); };
+            /* 自动快照：复用 MPAccount 备份通道，时间戳后缀避免同日覆盖 */
+            try {
+              if (w.MPAccount && typeof w.MPAccount.localBackup === 'function') {
+                const dt = new Date(), p2 = n => String(n).padStart(2, '0');
+                const suffix = '-reset-' + p2(dt.getHours()) + p2(dt.getMinutes()) + p2(dt.getSeconds());
+                const r = w.MPAccount.localBackup(suffix);
+                if (r && r.failed) throw new Error('native save failed');
+                doReset();
+                return;
+              }
+            } catch (er) { /* 快照失败 → 走下方风险确认 */ }
+            appConfirm('自动备份失败',
+              '重置前的自动备份没有写入成功。<b>继续重置将无法找回当前设置</b>。仍要继续吗？',
+              '仍要重置', (ok2) => { if (ok2) doReset(); });
+          });
         return;
       }
       const thm = e.target.closest('[data-thm]');
