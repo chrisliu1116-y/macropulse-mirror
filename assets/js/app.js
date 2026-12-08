@@ -9821,8 +9821,26 @@
         return;
       }
       if (e.target.id === 'resetAll') {
-        ['mm_sound', 'mm_modal', 'mm_toast', 'mm_vib', 'mm_thr', 'mm_watch2', 'mm_own', 'mm_msort', 'mm_notif_chart',
-          'mm_seenS', 'mm_grade', 'mm_sessfirst', 'mm_mxmode', 'mm_theme'].forEach(k => localStorage.removeItem(k));
+        /* 【2026-12-09 用户误点致数据丢失】两级确认 + 重置前自动快照：
+         * ① confirm 明确告知将清掉哪些偏好、且不可撤销；
+         * ② 重置前先把全部 mm_ 偏好写一份带时间戳的备份到 Download/MacroPulse/，
+         *    即便误点也能从「从本地文件还原」一键找回。
+         * 快照失败时不阻断，但会二次 confirm 让用户知晓风险。 */
+        const RESET_KEYS = ['mm_sound', 'mm_modal', 'mm_toast', 'mm_vib', 'mm_thr', 'mm_watch2', 'mm_own',
+          'mm_msort', 'mm_notif_chart', 'mm_seenS', 'mm_grade', 'mm_sessfirst', 'mm_mxmode', 'mm_theme'];
+        if (!confirm('确定清空本地偏好？\n\n将删除：行情自选、阈值、提醒开关、主题、已读标记等 ' + RESET_KEYS.length + ' 项设置，且不可撤销。\n\n系统会先自动备份一份到 Download/MacroPulse/，误点后可在「本地备份」里还原。')) return;
+        /* 自动快照：复用 MPAccount 的备份通道，传时间戳后缀避免同日覆盖 */
+        try {
+          if (w.MPAccount && typeof w.MPAccount.localBackup === 'function') {
+            const dt = new Date(), p2 = n => String(n).padStart(2, '0');
+            const suffix = '-reset-' + p2(dt.getHours()) + p2(dt.getMinutes()) + p2(dt.getSeconds());
+            const r = w.MPAccount.localBackup(suffix);
+            if (r && r.failed) throw new Error('native save failed');
+          }
+        } catch (er) {
+          if (!confirm('自动备份失败！继续重置将无法找回设置，仍要继续吗？')) return;
+        }
+        RESET_KEYS.forEach(k => localStorage.removeItem(k));
         location.reload();
         return;
       }
