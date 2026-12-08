@@ -45,7 +45,9 @@
   let busy = false;
   const $ = (s, r) => (r || d).querySelector(s);
 
-  function localBackup() {
+  /* 【2026-12-09】suffix 可选：重置前自动快照传 '-reset-HHMMSS' 避免同日覆盖
+   * 用户主动备份仍用默认日期文件名，行为不变。 */
+  function localBackup(suffix) {
     const data = backupSnapshot();
     const payload = {
       app: BACKUP_APP, schema: BACKUP_SCHEMA, version: BACKUP_VERSION,
@@ -53,7 +55,7 @@
       count: Object.keys(data).length, data: data
     };
     const text = JSON.stringify(payload, null, 2);
-    const fileName = 'macropulse-backup-' + backupDate() + '.json';
+    const fileName = 'macropulse-backup-' + backupDate() + String(suffix || '') + '.json';
     try {
       const np = w.NativePulse;
       if (np && typeof np.saveBackup === 'function') {
