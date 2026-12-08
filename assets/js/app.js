@@ -95,8 +95,14 @@
    * 你想说的是「这明明是行业集体回购」，我给的却是「行业/板块集体信号」这种抽象标签，
    * 选哪个都别扭。留空也行，但填了的话，纠错单就能直接当规则条款的素材。 */
 
+  /* 【2026-12-09 用户口径】目标级别**非必选**：用户只写原因、不选级别时传 to=''，
+   * 由 AI 按当前规则与 reason 业务口径独立判级（「应该判 C 就判 C」）。
+   * 这类条目：① 不改本机 level（没有用户改判可应用）；② 仍进纠错单，
+   * 导出时 to 为空 + reason 有内容，我拿到后按四桶归因定级并改规则。 */
   function fixRecord(n, to, reason) {
-    if (!n || !n.id || n.level === to) return false;
+    if (!n || !n.id) return false;
+    const byRule = (to === '' || to == null);
+    if (!byRule && n.level === to) return false;
     /* P2-A：把「当时命中了哪条规则」一并存进纠错单。
      * 以前导出单只有标题+级别，AI 必须靠复现去猜是哪道闸；现在带上
      * ruleId / stage，直接按四桶归因定位病根，不用再猜。 */
@@ -124,10 +130,16 @@
     fixStore.list = fixStore.list.filter(x => x.id !== n.id);   // 同一条只留最后一次
     fixStore.list.unshift(row);
     if (fixStore.list.length > 200) fixStore.list.length = 200;
-    fixStore.map[row.id] = { to: to, from: row.from, at: row.at };
+    if (byRule) {
+      /* 只报原因、不指定目标级：删掉可能存在的旧改判映射（避免残留），
+       * 本机 level 保持规则默认值，等 AI 回传新规则后由池子重算。 */
+      delete fixStore.map[row.id];
+    } else {
+      fixStore.map[row.id] = { to: to, from: row.from, at: row.at };
+      n.level = to;
+      n.fixed = true;
+    }
     store.set(FIX_KEY, fixStore.list);
-    n.level = to;
-    n.fixed = true;
     return true;
   }
   /* v448【本机去重映射】被用户判定为重复的新闻 → 页面上合并隐藏。
@@ -182,7 +194,8 @@
           return `DUP←未去重 | ${x.reason || '未填'} | 主条:${x.anchorTitle} | ${x.anchorSrc} | ${t(x.anchorTs)} | 重复${(x.dups || []).length}条:`
             + (x.dups || []).map(y => `[${y.title}|${y.src}|${t(y.ts)}]`).join('');
         }
-        return `${x.to}←${x.from} | ${x.reason || '未填'} | ${x.title} | ${x.src} | ${t(x.ts)} | ${x.cat || ''}`
+        /* 【2026-12-09】to 为空 = 用户只填了理由、没指定目标级 → 由 AI 按规则判 */
+        return `${x.to || '待判'}←${x.from} | ${x.reason || '未填'} | ${x.title} | ${x.src} | ${t(x.ts)} | ${x.cat || ''}`
           + ` | ${x.ruleId ? x.ruleId + '@' + (x.stage || '?') : '未追溯'}`;
       }).join('\n');
   }
@@ -248,6 +261,8 @@
       <p class="fix-t">${esc(plain(n.title))}</p>
       <div class="fix-opts">${['S', 'A', 'B', 'C'].map(g =>
         `<button data-fix="${g}" class="${g === cur ? 'on' : ''}">${g}</button>`).join('')}</div>
+      <div class="fix-lab">目标级别可不选 —— 只写理由时按规则默认，由 AI 独立判级</div>
+      <div class="fix-opts"><button data-fix="" class="fix-auto">按规则默认（我不指定）</button></div>
       <div class="fix-lab">理由（选填，写清业务口径，可直接变成规则条款）</div>
       <textarea class="fix-rsn" rows="2" maxlength="500"
         placeholder="例：不是带关税两个字就是关税战，这条说的是泰国取消对美关税，非对华、小国"></textarea>
@@ -257,21 +272,26 @@
       </div>
     </div>`;
     d.body.appendChild(el);
-    let pick = cur;
+    /* 【2026-12-09】默认「按规则默认」：用户记不清分级时只写理由即可提交，
+     * 由 AI 按 reason 业务口径独立定级（不选 ≠ 不纠错）。 */
+    let pick = '';
     const rsnEl = el.querySelector('.fix-rsn');
     const okBtn = el.querySelector('.fix-ok');
     const sync = () => {
       el.querySelectorAll('[data-fix]').forEach(b => b.classList.toggle('on', b.dataset.fix === pick));
-      okBtn.textContent = pick === cur ? '确认改判' : '改成 ' + pick;
-      okBtn.classList.toggle('dim', pick === cur);
+      okBtn.textContent = pick === '' ? '提交纠错' : (pick === cur ? '确认改判' : '改成 ' + pick);
+      okBtn.classList.toggle('dim', false);
     };
     el.addEventListener('click', (e) => {
       if (e.target === el || e.target.closest('.fix-cancel')) { closeFixPanel(); return; }
       const lv = e.target.closest('[data-fix]');
       if (lv) { pick = lv.dataset.fix; sync(); return; }
       if (e.target.closest('.fix-ok')) {
-        if (pick === cur) { closeFixPanel(); return; }   // 级别没变，没什么可记的
-        const ok = fixRecord(n, pick, String(rsnEl.value || '').trim());
+        const reason = String(rsnEl.value || '').trim();
+        /* 按规则默认：没写理由也没意义（无口径可判），提示一下 */
+        if (pick === '' && !reason) { rsnEl.focus(); return; }
+        if (pick !== '' && pick === cur) { closeFixPanel(); return; }  // 明确选了同级，无变化
+        const ok = fixRecord(n, pick, reason);
         closeFixPanel();
         if (!ok) return;
         if (typeof renderGradeFilters === 'function') renderGradeFilters();
