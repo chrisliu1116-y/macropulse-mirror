@@ -260,9 +260,8 @@
       <div class="fix-h"><b>纠错</b><span>当前 ${esc(cur)} 级 · ${esc(n.cat || '')} · ${esc(n.src || '')}</span></div>
       <p class="fix-t">${esc(plain(n.title))}</p>
       <div class="fix-opts">${['S', 'A', 'B', 'C'].map(g =>
-        `<button data-fix="${g}" class="${g === cur ? 'on' : ''}">${g}</button>`).join('')}</div>
-      <div class="fix-lab">目标级别可不选 —— 只写理由时按规则默认，由 AI 独立判级</div>
-      <div class="fix-opts"><button data-fix="" class="fix-auto">按规则默认（我不指定）</button></div>
+        `<button data-fix="${g}">${g}</button>`).join('')}</div>
+      <div class="fix-lab">不选分级 = 按规则默认（AI 依你的理由独立判级）；再点一次已选级别可取消</div>
       <div class="fix-lab">理由（选填，写清业务口径，可直接变成规则条款）</div>
       <textarea class="fix-rsn" rows="2" maxlength="500"
         placeholder="例：不是带关税两个字就是关税战，这条说的是泰国取消对美关税，非对华、小国"></textarea>
@@ -285,7 +284,13 @@
     el.addEventListener('click', (e) => {
       if (e.target === el || e.target.closest('.fix-cancel')) { closeFixPanel(); return; }
       const lv = e.target.closest('[data-fix]');
-      if (lv) { pick = lv.dataset.fix; sync(); return; }
+      if (lv) {
+        /* 再点一次已选级别 = 取消选择，回到「按规则默认」；不再需要额外按钮 */
+        const g = lv.dataset.fix;
+        pick = (pick === g) ? '' : g;
+        sync();
+        return;
+      }
       if (e.target.closest('.fix-ok')) {
         const reason = String(rsnEl.value || '').trim();
         /* 按规则默认：没写理由也没意义（无口径可判），提示一下 */
