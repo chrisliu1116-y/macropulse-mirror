@@ -3820,3 +3820,25 @@ body.light #mpCrashBar .mpc-x{color:#93a0b4}
 .ev-sec-meta{font-style:normal;font-size:9.5px;font-weight:500;letter-spacing:0;color:var(--tx3);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:70%;text-align:right}
 .ev-sec-meta.warn{color:#e8b44a}
+
+/* 【v706 主题确认弹窗】替换原生 confirm()，样式与 aca-box 同族。
+ * 危险操作确认：标题带 + 正文 + 取消/确认双按钮（确认=红色危险态）。 */
+.cfm-mask{position:fixed;inset:0;z-index:130;display:grid;place-items:center;padding:24px;
+  background:rgba(0,0,0,.55);backdrop-filter:blur(2px);animation:fixFade .14s ease-out}
+.cfm-mask[hidden]{display:none}
+.cfm-box{width:min(360px,100%);background:var(--panel);border:1px solid var(--hair2);
+  border-radius:18px;padding:0;box-shadow:var(--shadow,0 24px 64px -20px rgba(0,0,0,.55));
+  animation:acaPop .26s cubic-bezier(.22,1.15,.36,1)}
+.cfm-h{font-size:14px;font-weight:700;letter-spacing:.4px;color:var(--tx);
+  padding:15px 18px 12px;border-bottom:1px solid var(--hair);display:flex;align-items:center;gap:7px}
+.cfm-h::before{content:'';width:4px;height:15px;border-radius:2px;flex:0 0 auto;
+  background:linear-gradient(180deg,#ff6b6b,#e03131);box-shadow:0 0 8px rgba(224,49,49,.5)}
+.cfm-body{margin:14px 18px 0;font-size:12.5px;color:var(--tx2);line-height:1.7;white-space:pre-line}
+.cfm-body b{color:var(--tx)}
+.cfm-btns{display:flex;gap:9px;margin:15px 18px 17px}
+.cfm-btns button{flex:1;padding:11px 8px;border-radius:11px;font-size:12.5px;font-weight:700;
+  border:1px solid var(--hair2);cursor:pointer;transition:transform .12s,filter .15s}
+.cfm-btns button:active{transform:scale(.965)}
+.cfm-cancel{background:transparent;color:var(--tx3)}
+.cfm-ok{background:rgba(224,49,49,.16);color:#ff8787;border-color:rgba(224,49,49,.45)!important}
+.cfm-ok:hover{filter:brightness(1.15)}
