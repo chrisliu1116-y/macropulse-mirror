@@ -323,7 +323,9 @@
       for (var k = 0; k < arr.length; k++) {
         if (arr[k].id !== id || !arr[k].pts || !arr[k].pts[i]) continue;
         arr[k].pts[i] = { t: arr[k].pts[i].t, p: Number(p),
-          dx: (arr[k].pts[i].dx != null ? arr[k].pts[i].dx : undefined) };  /* v423：保留留白像素偏移 */
+          nb: (arr[k].pts[i].nb != null ? arr[k].pts[i].nb
+            : (arr[k].pts[i].dx != null ? undefined : undefined)),  /* v710：nb 优先；旧 dx 由 _xOfPt 首绘迁移 */
+          dx: (arr[k].pts[i].nb == null ? (arr[k].pts[i].dx != null ? arr[k].pts[i].dx : undefined) : undefined) };  /* v423→v710：未迁移前保留旧像素偏移 */
         hit = true; break;
       }
       if (!hit) return false;
@@ -474,6 +476,15 @@
     _xOf: function (t) {
       try { var x = this.chart.timeScale().timeToCoordinate(t); return (x == null) ? null : x + this._paneL(); } catch (e) { return null; }
     },
+    /* 【v710】当前每根 K 线的像素宽（barSpacing）。留白区偏移量的换算基准：
+     * 双指缩放会改 barSpacing，「根数」不变而「像素」变——这正是旧 dx 漂移的根因。 */
+    _barSpacing: function () {
+      try {
+        var ts = this.chart && this.chart.timeScale ? this.chart.timeScale() : null;
+        var o = ts && ts.options ? ts.options() : null;
+        return (o && o.barSpacing > 0) ? o.barSpacing : 0;
+      } catch (e) { return 0; }
+    },
     _yOf: function (p) {
       try { var y = this.series.priceToCoordinate(p); return (y == null || !isFinite(y)) ? null : y; } catch (e) { return null; }
     },
@@ -496,17 +507,25 @@
        * dx 是画点那一刻的像素差（绝对值），不随数据重载/缩放变化；绘制 x=_xOf(t)+dx，
        * 既能拖到最右留白，又因 t、dx 都是绝对量而永不横漂。不用任何相对逻辑索引。 */
       var t = this._timeOf(x);
-      var dx = null;
+      var dx = null, nb = null;
       if (t == null) {
         t = this.lastTime;
         if (t != null) {
-          try { var lx = this._xOf(t); if (lx != null && isFinite(lx)) dx = x - lx; } catch (e) {}
+          try {
+            var lx = this._xOf(t);
+            if (lx != null && isFinite(lx)) {
+              var bs = this._barSpacing();
+              if (bs > 0) nb = (x - lx) / bs;   /* v710：根数偏移（缩放自洽） */
+              else dx = x - lx;                 /* 拿不到 barSpacing 才退回像素 */
+            }
+          } catch (e) {}
         }
       }
       var p = this._priceOf(y);
       if (t == null || p == null) return null;
       var out = { t: t, p: p };
-      if (dx != null && Math.abs(dx) > 0.5) out.dx = dx;
+      if (nb != null && Math.abs(nb) > 0.02) out.nb = nb;
+      else if (dx != null && Math.abs(dx) > 0.5) out.dx = dx;
       return out;
     },
     /* v225：getBoundingClientRect 会强制同步布局，pointermove 每帧调一次
@@ -538,11 +557,32 @@
       if (ts) {
         try {
           var idx = this._idxOfTime(pt.t, this._dataTimes());
-          if (idx != null) x = ts.logicalToCoordinate(idx) + this._paneL();  /* v426：+paneL 对齐画布 */
+          if (idx != null) {
+            x = ts.logicalToCoordinate(idx) + this._paneL();  /* v426：+paneL 对齐画布 */
+            /* 【v710 留白偏移缩放自洽】v423 把留白区端点存成「t=最后一根 + dx=固定像素」，
+             * 只考虑了数据重载没考虑双指缩放：缩小后 barSpacing 变小、dx 像素不变，
+             * 同样的像素差对应更多根 K 线 → 端点漂移（波段线 C 常落在留白区，
+             * 线段/射线端点通常在 K 线上——所以只有波段线漂）。
+             * 改存 nb=「距最后一根的根数」（浮点，数据坐标）：绘制 x=base+nb×barSpacing，
+             * 缩放时 nb 不变、barSpacing 同步 → 端点始终钉在距最后一根 nb 根处，永不漂。
+             * 旧 dx 数据首次绘制时按当前 barSpacing 一次性迁移成 nb 并落盘。 */
+            var bs = this._barSpacing();
+            if (bs > 0) {
+              if (pt.nb != null && isFinite(pt.nb)) {
+                x += pt.nb * bs;
+              } else if (pt.dx != null && isFinite(pt.dx)) {
+                pt.nb = pt.dx / bs;
+                try { delete pt.dx; this.save(this.list()); } catch (eMig) {}
+                x += pt.nb * bs;
+              }
+            } else if (pt.dx != null && isFinite(pt.dx)) {
+              x += pt.dx;   // barSpacing 拿不到（极端）才用旧像素，宁可维持旧行为
+            }
+          }
         } catch (e) {}
       }
       if (x == null || !isFinite(x)) x = this._xOf(pt.t);   // 兜底（_xOf 已含 paneL）
-      if (x != null && isFinite(x) && pt.dx != null && isFinite(pt.dx)) x += pt.dx;
+      if (x != null && isFinite(x) && pt.dx != null && isFinite(pt.dx) && pt.nb == null) x += pt.dx;
       return x;
     },
     /* 一条线的像素点（不含射线远方端点） */
