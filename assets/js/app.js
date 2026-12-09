@@ -8472,7 +8472,10 @@
       // note 里 {date} 占位替换为实际选中的日期，让卡片显示具体哪天决策
       const noteTpl = m.auto.note || m.note || '';
       const note = noteTpl.replace('{date}', best.ds.slice(5).replace('-', '-'));
-      return Object.assign({}, m, { value: left, max: Math.max(m.max || 30, 30), note: note });
+      /* 【v674】不再硬塞 max=30：FOMC 距下次可能 40~50 天，塞 30 会渲染成
+       * 「49/30」分母比分子小（用户 12-09 截图实测）。倒计时用纯天数展示，
+       * 不画进度条（_noBar 分支显示 `${value}天`）。 */
+      return Object.assign({}, m, { value: left, max: null, note: note });
     }
     return m;
   }
@@ -10590,7 +10593,10 @@
       if (!it || !it.name) return;
       const c = colOf(it.name) || DEF[it.type] || '#91a7ff';
       const note = String(it.note || '');
-      const base = { _type: it.type, _pinned: !!it.pinned };
+      /* 【v674】存量方案无 pinned 标记（v672 才写入）→ 按已知官方置顶项名称兜底，
+       * 否则「距下次FOMC决策」被当普通 countdown 排到末尾（用户 12-09 截图实测）。 */
+      const PINNED_NAMES = ['距下次FOMC决策'];
+      const base = { _type: it.type, _pinned: !!it.pinned || PINNED_NAMES.indexOf(it.name) >= 0 };
       if (it.type === 'pred' && it.pred) {
         out.push(Object.assign({ name: it.name, unit: '%', note: note, color: c, pred: it.pred }, base));
       } else if (it.type === 'asset' && it.asset) {
