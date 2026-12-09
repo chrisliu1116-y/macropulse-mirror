@@ -10729,6 +10729,24 @@
               ev._planAt = String(c.metrics_plan.plan_at || '');
               /* v674：把产出该方案的模型通道也记住，详情页「关键指标」右侧要显示来源 */
               ev._planModel = String(c.metrics_plan.model_channel || '');
+              /* 【v712 首页/详情一致】原逻辑只覆盖 ev.metrics（详情页用），
+               * ev.headline（卡片正面大数）仍是 events.js 写死的「12月加息概率」+ pred，
+               * 被实时 Poly 覆盖成 97.6%；详情已是云端方案的「1月加息25bp概率」——
+               * 用户 12-09 截图实测两处不一致。这里把云端方案的主 pred 指标同步到
+               * headline：label 用指标名、pred 用该指标合约（字段与 events.js 兼容，
+               * 实时价仍走 Predict.instant），这样首页与详情共用同一数据源。
+               * 无 pred 的方案不动 headline（零回归）。 */
+              try {
+                const _hp = (c.metrics_plan.items || []).find(x => x && x.type === 'pred' && x.pred);
+                if (_hp && ev.headline && ev.headline.pred) {
+                  ev.headline = Object.assign({}, ev.headline, {
+                    label: String(_hp.name || ev.headline.label).slice(0, 16),
+                    pred: _hp.pred,
+                    sub: String(_hp.note || 'Polymarket 合约价').slice(0, 60)
+                  });
+                  ev._headlineFromPlan = true;
+                }
+              } catch (eHl) {}
             }
             /* v565【每卡独立更新时间】原写法永远取顶层 d.generated，导致所有卡
              * 显示同一个"更新于 X 分钟前"，既看不出单卡更新效果，也掩盖某卡掉了
