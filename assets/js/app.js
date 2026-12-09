@@ -3887,7 +3887,20 @@
     } else {
       up = vals[vals.length - 1] >= vals[0];   // 报价没到时的兜底
     }
-    tmp.innerHTML = mkSparkSVG(vals, up, _mkSparkN.get(k));
+    /* 【v714 盘中不画非当日旧曲线】v713 实测：数据被判 stale(prev day) 后 loadMkSpark
+     * 保留 _mkSpark 旧值继续渲染——旧值正是昨日整场(铺满)，而 saveSparkSnap 又不断用
+     * 新时间戳把它落盘 → 铺满曲线永生（"反复修不好"的放大器）。
+     * 修：品种处于盘中(regular 且本场未结束)且该 key 的数据被标 stale 时，不画旧缓存，
+     * 显示占位并保持重试；收盘/休市不触发（那时显示上一交易日整场是对的）。 */
+    let _inPlayStale = false;
+    try {
+      const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
+      const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+      _inPlayStale = _mkSparkStale.has(k) && (_phK === 'regular' || _phK === 'reg') && !_endedK;
+    } catch (eSt) {}
+    tmp.innerHTML = _inPlayStale
+      ? '<span class="mk-sp-ph" data-mksp></span>'
+      : mkSparkSVG(vals, up, _mkSparkN.get(k));
     const node = tmp.firstChild;
     if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); }
   }
