@@ -7971,6 +7971,24 @@
           return;
         }
       }
+      /* 【v716 云端一律B→本地规则纠偏】v492 起云端 worker 的 AI 贴标停用，
+       * 新增条目**一律 B 级入池**（FOMC 加息25bp 这样当日最重要新闻也被压成 B，
+       * 用户 12-10 实测「A级里居然没有今天的加息25bp」）。本地规则判它是 A。
+       * 这里只对**本轮新增条目**做一次轻量 _grade（只判级不跑 _enrich，成本可忽略）：
+       * 本地级别高于云端 → 就地升级。不降用户改判/AI 标，不动已存在的存量条目
+       * （存量由 hydrate 重算器与 v709 S 自愈负责），零信号池改动。 */
+      try {
+        if (norm && !norm.aiGraded && !norm.aiLocked && !norm.fixed
+            && w.LiveNews && typeof w.LiveNews._grade === 'function') {
+          const _gNew = w.LiveNews._grade(norm.title, norm.brief, !!norm.important, norm.stocks, norm.src);
+          const _ranks = { C: 1, B: 2, A: 3, S: 4 };
+          if (_gNew && (_ranks[_gNew[0]] || 0) > (_ranks[norm.level] || 0)) {
+            norm.level = _gNew[0];
+            norm.cat = _gNew[1] || norm.cat;
+            norm.gv = GV;
+          }
+        }
+      } catch (eNewGrade) {}
       liveIds.add(it.id);
       S.news.push(norm);
       freshItems.push(norm);
@@ -7989,9 +8007,25 @@
       let _healed = 0;
       if (w.LiveNews && typeof w.LiveNews._grade === 'function') {
         const _oldLen = S.news.length;
+        const _cut = Date.now() - 24 * 3600 * 1000;
+        let _bChecked = 0;
         S.news = S.news.filter(x => {
-          if (!x || x.aiGraded || x.aiLocked || x.fixed
-              || String(x.level || '').toUpperCase() !== 'S') return true;
+          if (!x || x.aiGraded || x.aiLocked || x.fixed) return true;
+          const _lv = String(x.level || '').toUpperCase();
+          /* v716：今天(24h内)且 gv 非当前口径的 B 条目——云端 v492 一律 B 的受害者。
+           * 限 60 条/轮控制成本；本地判 A/S 则就地升级（不降级、不出清 B）。 */
+          if (_lv === 'B' && _bChecked < 60 && (x.ts || 0) >= _cut && x.gv !== GV) {
+            _bChecked++;
+            let _gb = null;
+            try { _gb = w.LiveNews._grade(x.title, x.brief, !!x.important, x.stocks, x.src); } catch (e) { return true; }
+            const _rk = { A: 3, S: 4 };
+            if (_gb && (_rk[_gb[0]] || 0) > 2) {
+              x.level = _gb[0]; x.cat = _gb[1] || x.cat; x.gv = GV;
+              _healed++;
+            }
+            return true;
+          }
+          if (_lv !== 'S') return true;
           let _ng = null;
           try { _ng = w.LiveNews._grade(x.title, x.brief, !!x.important, x.stocks, x.src); } catch (e) { return true; }
           if (!_ng || _ng[0] === 'S') return true;
