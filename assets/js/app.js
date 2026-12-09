@@ -3786,12 +3786,17 @@
   function saveSparkSnap() {
     try {
       const now = Date.now();
-      if (now - sparkSnapT < 15000) return;   // 节流 15 秒
+      /* v715【减负】15s→60s：个股缩略图正常取数后（v714 修复），快照从少量占位变成
+       * 60+ 行真实曲线，每 15 秒全量 JSON.stringify + 写 localStorage 的开销明显上升
+       * （OPPO + WebView 158 实测崩溃后排查项之一）。60 秒足够首屏秒开用。 */
+      if (now - sparkSnapT < 60000) return;   // 节流 60 秒
       sparkSnapT = now;
       const data = {}, ns = {};
       _mkSpark.forEach((v, k) => {
         if (!Array.isArray(v)) return;
-        data[k] = v;
+        /* v715【降采样】缩略图仅 68px 宽，200+ 点已远超像素密度：隔点取样即可，
+         * 视觉无差异，快照体积与序列化开销减半。 */
+        data[k] = v.length > 60 ? v.filter((_, i) => (i % 2) === 0 || i === v.length - 1) : v;
         const n = _mkSparkN.get(k);
         if (n) ns[k] = n;
       });
@@ -3891,13 +3896,17 @@
      * 保留 _mkSpark 旧值继续渲染——旧值正是昨日整场(铺满)，而 saveSparkSnap 又不断用
      * 新时间戳把它落盘 → 铺满曲线永生（"反复修不好"的放大器）。
      * 修：品种处于盘中(regular 且本场未结束)且该 key 的数据被标 stale 时，不画旧缓存，
-     * 显示占位并保持重试；收盘/休市不触发（那时显示上一交易日整场是对的）。 */
+     * 显示占位并保持重试；收盘/休市不触发（那时显示上一交易日整场是对的）。
+     * v715：stale 判定前置短路——非 stale 的绝大多数行走 O(1) 直接返回，
+     * 不再每行每渲染都调 Session.state/dayEnded（OPPO 慢机降负载）。 */
     let _inPlayStale = false;
-    try {
-      const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
-      const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
-      _inPlayStale = _mkSparkStale.has(k) && (_phK === 'regular' || _phK === 'reg') && !_endedK;
-    } catch (eSt) {}
+    if (_mkSparkStale.has(k)) {
+      try {
+        const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
+        const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+        _inPlayStale = !_endedK && (_phK === 'regular' || _phK === 'reg');
+      } catch (eSt) {}
+    }
     tmp.innerHTML = _inPlayStale
       ? '<span class="mk-sp-ph" data-mksp></span>'
       : mkSparkSVG(vals, up, _mkSparkN.get(k));
