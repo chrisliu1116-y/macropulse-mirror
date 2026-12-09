@@ -7957,6 +7957,30 @@
     });
 
     S.news.sort((a, b) => b.ts - a.ts);
+    /* 【v709 存量S全量自愈】上面同 id 分支只覆盖"本轮云端仍抓到"的条目；
+     * 用户实测那条已被云端池移除、只剩本地池旧 S —— 同 id 分支永远不命中。
+     * 这里每轮 poll 对**内存里全部 S 条目**做一次轻量 _grade 校验（S 极少，
+     * 只跑判级不跑 _enrich），当前规则不再判 S 就地更正/出清，并立即写回池子。
+     * 这样规则升级后无需冷启动、无需等 6-8 分钟后台分片，下一轮 poll 自动生效。
+     * 保护：用户改判 fixed / AI 标 aiGraded / AI 锁 aiLocked 的条目不动。 */
+    try {
+      let _healed = 0;
+      if (w.LiveNews && typeof w.LiveNews._grade === 'function') {
+        const _oldLen = S.news.length;
+        S.news = S.news.filter(x => {
+          if (!x || x.aiGraded || x.aiLocked || x.fixed
+              || String(x.level || '').toUpperCase() !== 'S') return true;
+          let _ng = null;
+          try { _ng = w.LiveNews._grade(x.title, x.brief, !!x.important, x.stocks, x.src); } catch (e) { return true; }
+          if (!_ng || _ng[0] === 'S') return true;
+          if (_ng[0] === 'C') { _healed++; return false; }   // 判C直接出清
+          x.level = _ng[0]; x.cat = _ng[1] || x.cat; x.gv = GV;
+          _healed++;
+          return true;
+        });
+        if (S.news.length !== _oldLen || _healed) { if (typeof renderFeed === 'function') renderFeed(); }
+      }
+    } catch (eHeal2) {}
     if (added || merged) renderFeed();
     poolSync();
     if (showStatus) { renderSNR(); renderSrcGrid(); }
