@@ -474,8 +474,15 @@
   }
 
   async function emTrend(secid, ndays) {
+    /* 【v714 根治·美股盘中缩列图铺满】参数对照实验（2026-12-10 01:57 经 pages 网关实测）：
+     *   iscr=0&iscca=0（原写法） → 美股 105.NVDA/MU/AMD 返回「上一交易日整场 391 根」
+     *   只 iscr=0 / 只 iscca=0 / 都不带 → 返回「今日盘中」208~209 根
+     * 两个参数**同时出现**时东财对美股走另一数据分支，盘中给的是昨日整场 →
+     * 被 v596 判 stale(prev day) → 缩列图一直回落旧缓存（昨日整场=铺满），永不好转。
+     * 这是「盘中铺满反复修不好」的真正根因，历次修复都在判定/缓存层，没查到请求参数。
+     * 去掉 iscca=0：A 股/港股/指数实测无副作用（恒指原参还会被截断成 151 根，去后完整 331 根）。 */
     const q = `${EM_TREND_PATH}?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8`
-      + `&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays || 1}&iscr=0&iscca=0`;
+      + `&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays || 1}&iscr=0`;
     const d = await emHistJSON(q, 15000);
     const data = (d && d.data) || {};
     const rows = data.trends || [];
