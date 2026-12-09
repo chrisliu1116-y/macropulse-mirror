@@ -298,11 +298,29 @@
       const _tz = (_cfg && _cfg.tz) || 'America/New_York';
       const _fmt = new Intl.DateTimeFormat('en-CA', { timeZone: _tz, year: 'numeric', month: '2-digit', day: '2-digit' });
       const _today = _fmt.format(new Date());
+      /* 【v713 reg段当日性】用户 12-10 00:17 截图（v712）：美股盘中，NVDA/MU/ASML/
+       * AMD/TSM/SKHY/ANT 等缩列图全部"铺满"（冷门票正常短曲线）。根因=源在盘中
+       * 返回「昨日 reg 整场(391根) + 今日盘前段」：总末点=今天（盘前）→ v596 只查
+       * 总末点 → 漏网通过 → loadMkSpark 的 reg 过滤后 pts=昨日整场 391 根
+       * ≈ fullN=390 → 铺满。v654 放开 pre/post 允许上一场，混串数据恰好穿过两道闸。
+       * 修：盘中(regular/午休)时 **reg 段末点**也必须=今天（无 seg 标记的源退化
+       * 回总末点检查，行为不变）。pre/post 时段仍允许上一场（v654 设计不变）。 */
+      const _regPts = pts.filter(function (p) { return p && p.seg === 'reg'; });
+      /* 盘中(regular/午休)：reg 段末点必须=今天（v713 混串防线，见上注释）；
+       *   无 seg 标记或 reg<4 根时退回总末点（行为与 v596 一致）。
+       * pre/post：沿用**总末点**（v654 允许上一场整场+今日延展段；周一盘前
+       *   reg=周五整场，若用 reg 末点会把正常盘前误拒 3 天）。 */
+      if (_ph === 'regular' || _ph === 'reg' || !_ended) {
+        const _chkPts = (_regPts.length > 3) ? _regPts : pts;
+        const _lastReg = _chkPts[_chkPts.length - 1].time;
+        if (!(_lastReg > 0)) return false;
+        const _lastRegDay = _fmt.format(new Date(_lastReg * 1000 - 8 * 3600e3));
+        return _lastRegDay !== _today;   // 盘中/午休必须今天
+      }
+      /* 盘前/盘后：今天或昨天都可（显示上一场），未来日期一律判 stale */
       const _last = pts[pts.length - 1].time;
       if (!(_last > 0)) return false;
       const _lastDay = _fmt.format(new Date(_last * 1000 - 8 * 3600e3));
-      if (_ph === 'regular' || _ph === 'reg' || !_ended) return _lastDay !== _today;   // 盘中/午休必须今天
-      /* 盘前/盘后：今天或昨天都可（显示上一场），未来日期一律判 stale */
       const _todayMs = Date.parse(_today + 'T00:00:00Z');
       const _lastMs = Date.parse(_lastDay + 'T00:00:00Z');
       if (_lastMs > _todayMs) return true;      // 未来 → 拒绝
