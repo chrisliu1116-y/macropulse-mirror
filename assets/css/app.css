@@ -2831,7 +2831,12 @@ body.light .c-ai{color:#6a3fcc;border-color:rgba(106,63,204,.45)}
   line-height:16px;text-align:center;box-shadow:0 1px 4px rgba(224,49,49,.5)}
 button[data-tab="event"] i{position:relative;display:inline-block}
 .tab-dot[hidden]{display:none}
-#eventBell{position:relative;margin-left:auto;margin-right:8px;font-size:15px}
+/* 【v718】铃铛不再用 margin-left:auto 把自己推到标题栏正中间
+ * （与同样 auto 的「编辑」互相分散，用户 12-10 截图实测不协调）。
+ * 铃铛紧跟标题(左)、编辑独占右侧 auto(右)——按钮成组、布局对称。 */
+#eventBell{position:relative;margin-left:4px;margin-right:0;font-size:15px}
+#view-event .sec-h #eventEdit{margin-left:auto}
+#view-event .sec-h #eventBack{margin-left:0}
 .bell-n{position:absolute;top:-6px;right:-8px;min-width:15px;height:15px;padding:0 3px;border-radius:8px;
   background:#e03131;color:#fff;font-size:9px;font-weight:700;line-height:15px;text-align:center}
 .bell-n[hidden]{display:none}
