@@ -4929,6 +4929,63 @@
     } catch (e) { el.textContent = '壳?'; el.className = 'shell-pill'; }
   }
 
+  /* 【v722 崩溃日志取证入口】用户 12-11 反馈「黑屏闪退但重新进入没有故障代码」：
+   * 原生 didCrash=false（渲染进程被系统回收）只写 crash_trace、不复制不通知，
+   * 前端此前无任何查看入口 → 用户拿不到证据。这里读原生 NativePulse.crashLogs()
+   * （crash_last + crash_trace，v1.6.0 桥）+ 页面 mm_crash_log（MPCrash.list），
+   * 合并展示并可复制，下次崩溃后用户能主动取证。 */
+  function renderCrashLogs() {
+    const box = document.getElementById('crashLogBox');
+    if (!box) return;
+    if (!box.hidden) { box.hidden = true; return; }
+    const rows = [];
+    /* 原生两份（crash_last 全文 + crash_trace 分段） */
+    try {
+      const np = w.NativePulse;
+      if (np && typeof np.crashLogs === 'function') {
+        const raw = np.crashLogs();
+        const arr = (typeof raw === 'string') ? (() => { try { return JSON.parse(raw); } catch (e) { return []; } })() : (Array.isArray(raw) ? raw : []);
+        arr.forEach(o => {
+          if (!o || !o.text) return;
+          rows.push({ src: o.src || 'native', kind: o.kind || '', time: o.time || '', text: String(o.text) });
+        });
+      }
+    } catch (e) {}
+    /* 页面脚本错误（mm_crash_log） */
+    try {
+      const list = (w.MPCrash && typeof w.MPCrash.list === 'function') ? w.MPCrash.list() : [];
+      list.forEach(o => {
+        if (!o || !o.msg) return;
+        rows.push({ src: 'h5', kind: o.kind || '', time: o.t || '', text: '[H5] ' + (o.msg || '') + (o.stack ? '\n' + o.stack : '') });
+      });
+    } catch (e) {}
+    if (!rows.length) {
+      box.hidden = false;
+      box.innerHTML = '<div class="fix-prev"><div class="fix-prev-i"><b>暂无崩溃日志</b><span>说明尚未发生崩溃，或日志已清理</span></div></div>';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = '<div class="fix-prev" style="max-height:60vh;overflow:auto">'
+      + rows.map((r, i) => `<div class="fix-prev-i"><b>${esc(r.src)} ${esc(r.kind)} ${esc(r.time || '')}</b><pre style="white-space:pre-wrap;font-size:10px;margin:4px 0 0;color:var(--tx3)">${esc(r.text.slice(0, 2000))}</pre></div>`).join('')
+      + '</div>'
+      + '<div class="set-row"><button class="mini-btn" id="btnCrashLogCopy">复制全部日志</button></div>';
+    const cp = document.getElementById('btnCrashLogCopy');
+    if (cp) cp.onclick = () => {
+      const all = rows.map(r => ('[' + r.src + ' ' + r.kind + ' ' + (r.time || '') + ']\n' + r.text)).join('\n\n---\n\n');
+      const done = () => toast2('已复制全部崩溃日志');
+      const fallback = () => {
+        const ta = d.createElement('textarea');
+        ta.value = all; ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+        d.body.appendChild(ta); ta.select();
+        try { d.execCommand('copy'); done(); } catch (err) { toast2('复制失败，请长按手动复制'); }
+        setTimeout(() => ta.remove(), 300);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(all).then(done).catch(fallback);
+      } else { fallback(); }
+    };
+  }
+
   function renderSettings() {
     const st = w.API.status;
     const badge = (v) => v === 'ok' ? '<span class="badge ok">在线</span>'
@@ -4994,6 +5051,13 @@
         ).join('')}${fixStore.list.length > 8 ? `<div class="fix-prev-i more">…另有 ${fixStore.list.length - 8} 条</div>` : ''}</div></div>` : ''}
         <div class="set-row"><div><b>清空纠错单</b></div>
           <button class="mini-btn danger" id="fixClear"${fixStore.list.length ? '' : ' disabled'}>清空</button></div>
+      </div>
+
+      <div class="set-card">
+        <div class="set-card-h">崩溃日志</div>
+        <div class="set-row"><div><b>查看崩溃日志</b><span>渲染进程崩溃 / 异常退出的留档（原生 crash_last + crash_trace + 页面脚本错误）。系统回收渲染进程（黑屏闪退但无通知）也会在此留档</span></div>
+          <button class="mini-btn" id="btnCrashLog">查看</button></div>
+        <div class="set-row col" id="crashLogBox" hidden></div>
       </div>
 
       <div class="set-card">
@@ -9865,6 +9929,7 @@
         }
         return;
       }
+      if (e.target.id === 'btnCrashLog') { renderCrashLogs(); return; }
       if (e.target.id === 'btnBattery') {
         const np = w.NativePulse;
         if (np && typeof np.openBattery === 'function') {
