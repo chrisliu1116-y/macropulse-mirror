@@ -10677,7 +10677,20 @@
     return _pin.concat(_rest);
   }
 
-  function applyCardData(d) {          const gen = String(d.generated || '');
+  function applyCardData(d) {
+          /* 【v720 本地pending与云端对齐】必须放在幂等 return **之前**：
+           * 之前 v719 写在 return 后，云端 generated 没变时整段跳过（无头实测残留队列未清）。
+           * 云端 revive_candidates 是真相；已无该 card 的本地 revive pending 就地移除，
+           * 这样数据侧清候选后无需用户手动点「暂不复活」也能立即停止弹窗。
+           * 新建卡 pending 不受影响。 */
+          try {
+            const _rcsNow = Array.isArray(d && d.revive_candidates) ? d.revive_candidates : [];
+            const _liveRC = new Set(_rcsNow.map(x => x && x.card).filter(Boolean));
+            const _curAll = getPendingCards();
+            const _kept = _curAll.filter(p => !(p && p.type === 'revive' && !_liveRC.has(p.cid)));
+            if (_kept.length !== _curAll.length) savePendingCards(_kept);
+          } catch (eAlign) {}
+          const gen = String(d && d.generated || '');
           // 新鲜度校验：云端产物不比已加载的更新 → 幂等跳过（本地旧档永不回退新档）
           if (__cardLoadedAt && gen && gen <= __cardLoadedAt) return;
           if (gen) __cardLoadedAt = gen;
