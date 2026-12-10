@@ -2440,9 +2440,18 @@
     /* 0.13e-1-v2) 核心科技/产业巨头掌门人重大突发特例（黄仁勋、马斯克等）→ A */
     const LEADER_PERSON_SUBJ = /黄仁勋|英伟达|马斯克|特斯拉|库克|奥尔特曼|Sam Altman/;
     const LEADER_PERSON_EVT = /出轨|不忠|婚外情|道歉|致歉|公开信|独立调查|间谍|情报机构|国家安全|国安疑虑|遇袭|被捕|遭起诉|刑事调查|突然辞职|卸任/;
-    if ((ENTITY_RE.HUANG_SUBJ.test(head) || LEADER_PERSON_SUBJ.test(head)) && LEADER_PERSON_EVT.test(head)) {
+    /* 【v717 桶C·央行正式决议文件】用户 12-10 实测：今日最重要的
+     * 「美国联邦公开市场委员会12月9日会议声明全文」被判 B/中国政策，沉在 B 档，
+     * S/A 重点视图 3-4 点看不到任何加息决议。旧 A_PAT/CTL 词表只认「会议纪要」，
+     * 「会议声明/政策声明/SEP」这组正式文件全漏。在既有 0.13e-1 A 闸的主体/事件词表内
+     * 并入央行主体与正式文件语义（通用：任何央行、任何声明都成立），零新增早退分支；
+     * 公司自己的「声明全文」因主体不符不会命中。分类按主体细分为货币政策。 */
+    const CB_DECISION_SUBJ = /美联储|FOMC|联邦公开市场委员会|欧洲央行|欧央行|日本央行|英国央行/;
+    const CB_DECISION_DOC = /会议声明|声明全文|政策声明|FOMC声明|利率决议|经济预期概要|SEP/;
+    const _cbDecision = CB_DECISION_SUBJ.test(head) && CB_DECISION_DOC.test(head);
+    if (_cbDecision || (ENTITY_RE.HUANG_SUBJ.test(head) || LEADER_PERSON_SUBJ.test(head)) && LEADER_PERSON_EVT.test(head)) {
       _mark('0.13e-1-v2', 'croPillar');
-      return ['A', '特殊事件'];
+      return ['A', _cbDecision ? '货币政策' : '特殊事件'];
     }
 
     /* 0.13e-2) 特朗普涉美伊/美以局势实质进展 → A/政治事件 */
@@ -3371,7 +3380,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 88;
+  const GRADE_VER = 89;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
