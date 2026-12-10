@@ -1675,6 +1675,96 @@
     try { w.addEventListener(ev, () => { anchorGuard.idle = false; }, { passive: true }); } catch (e) {}
   });
 
+  /* ============ v723 快讯列表窗口虚拟滚动 ============
+   * 渲染进程反复被系统回收（didCrash=false，近两周 7 次）——系统回收渲染进程
+   * 本质是判定其内存占用过高。B/all 档点「加载更多」会让 DOM 从 60 组一路累积到
+   * 几百组（每卡 20~40 节点），是列表侧最大的内存压力源。这里改为滑动窗口：
+   * 只渲染视口上下各 1.5 屏的组，其余用等高占位撑起滚动条，DOM 恒定为窗口大小。 */
+  const _feed = { win: { s: 0, e: 0 }, hs: [], key: '', raf: 0, padTop: 0, padBot: 0, lastScroll: 0 };
+
+  function feedEstH(g) {
+    /* 估算单组高度（px）：渲染后由 feedMeasure 用真实值校正，估算只用于首帧占位 */
+    const lead = g.lead || {};
+    let h = 116;
+    if (lead.brief) h += 34;
+    const en = String(lead.titleEn || '').trim();
+    if (en && en !== String(lead.title || '').trim() && /川普言论|口罩哥KZG/.test(String(lead.src || ''))) h += 20;
+    const chips = (lead.direct || []).length + (lead.us || []).length + (lead.hk || []).length + (lead.cn || []).length;
+    if (chips) h += 30 + 26 * Math.min(chips, 4);
+    if (g.kids && g.kids.length) h += 30;
+    return h;
+  }
+
+  function feedTotalH() {
+    let t = 0; for (let i = 0; i < _feed.hs.length; i++) t += _feed.hs[i]; return t;
+  }
+
+  function feedMeasure(listEl, folded) {
+    /* 渲染后按 DOM 实测高度校正估算数组；折叠展开/收起后也会调这里 */
+    const padTop = listEl.querySelector('.feed-pad-top');
+    if (!padTop) return;           // 非窗口化状态（S/A/key 档）不测量
+    const kids = listEl.querySelectorAll('.ev-solo, .ev-group');
+    if (!kids.length) return;
+    /* 占位前有多少个真实组，就按顺序读它们的高度 */
+    const idx0 = parseInt(padTop.getAttribute('data-idx') || '0', 10);
+    kids.forEach((el, i) => {
+      const j = idx0 + i;
+      if (j >= 0 && j < folded.length) _feed.hs[j] = Math.max(40, Math.round(el.getBoundingClientRect().height + 2));
+    });
+  }
+
+  function feedRenderWindow(folded, grpHtml) {
+    /* 按当前 scrollY 定位窗口 [s, e)，只渲染窗口内组 + 上下占位 */
+    const N = folded.length;
+    if (!_feed.hs.length || _feed.hs.length !== N) {
+      _feed.hs = folded.map(feedEstH);
+    }
+    const vh = w.innerHeight || 800;
+    const buf = vh * 1.5;
+    const top = w.scrollY || 0;
+    let acc = 0, s = 0;
+    for (let i = 0; i < N; i++) { if (acc + _feed.hs[i] > top - buf) { s = i; break; } acc += _feed.hs[i]; s = i + 1; }
+    let e = Math.min(N, s + Math.ceil((vh + buf * 2) / 90) + 8);
+    let padTop = 0; for (let i = 0; i < s; i++) padTop += _feed.hs[i];
+    let padBot = 0; for (let i = e; i < N; i++) padBot += _feed.hs[i];
+    const winHtml = folded.slice(s, e).map(grpHtml).join('');
+    _feed.win = { s, e };
+    _feed.padTop = padTop; _feed.padBot = padBot;
+    return `<div class="feed-pad-top" data-idx="${s}" style="height:${padTop}px"></div>`
+      + winHtml
+      + `<div class="feed-pad-bot" style="height:${padBot}px"></div>`;
+  }
+
+  function feedApplyWindow() {
+    /* 滚动时只更新窗口切片，绕过 renderFeed 的内容指纹幂等（内容没变、只是窗口移动） */
+    const list = $('#feedList');
+    const folded = _feed.visible, grpHtml = _feed.grpHtml;
+    if (!list || !folded || !grpHtml) return;
+    if (!_feed.hs.length || _feed.hs.length !== folded.length) _feed.hs = folded.map(feedEstH);
+    const html = feedRenderWindow(folded, grpHtml);
+    /* 保留 srcBar / moreHtml（按钮走 document 事件委托，重建后仍生效） */
+    const srcBar = list.querySelector('.src-filter-bar');
+    const more = list.querySelector('.feed-more, .feed-end');
+    list.innerHTML = (srcBar ? srcBar.outerHTML : '') + html + (more ? more.outerHTML : '');
+    try { feedMeasure(list, folded); } catch (e) {}
+  }
+
+  function feedScrollTick() {
+    _feed.raf = 0;
+    const list = $('#feedList');
+    if (!list || !list.querySelector('.feed-pad-top')) return;
+    const top = w.scrollY || 0;
+    if (Math.abs(top - _feed.lastScroll) < 400) { feedArmScroll(); return; }
+    _feed.lastScroll = top;
+    feedApplyWindow();
+    feedArmScroll();
+  }
+
+  function feedArmScroll() {
+    if (_feed.raf) return;
+    _feed.raf = requestAnimationFrame(feedScrollTick);
+  }
+
   function renderFeed(keepScroll) {
     renderGradeFilters();
     renderTopicFilters();
@@ -1781,7 +1871,7 @@
     const limit = paged ? Math.max(60, S.limit || 60) : folded.length;
     const visible = folded.slice(0, limit);
     const rest = folded.length - visible.length;
-    const mainHtml = visible.map(({ lead, kids, kind }) => {
+    const grpHtml = ({ lead, kids, kind }) => {
       if (!kids.length) return `<div class="ev-solo">${cardHtml(lead)}</div>`;
       /* 两种折叠语义分开说：行情是「进展」，同题说法是「同题」。
        * 都说成「进展」会让人以为央行连着改了六次口风。 */
@@ -1806,7 +1896,18 @@
        * 挂在组上时它相对整组定位，展开时间轴后组变高，
        * bottom:10px 就跟着跑到时间轴底部，反而把展开的内容挡住了。 */
       return `<div class="ev-group">${cardHtml(lead, badge)}${timeline}</div>`;
-    }).join('');
+    };
+    /* v723：paged 档（B/all）走窗口虚拟滚动，DOM 只保留视口附近；
+     * 非 paged 档（S/A/key，几十条）保持全量渲染。 */
+    if (paged) {
+      _feed.visible = visible;
+      _feed.grpHtml = grpHtml;
+      _feed.hs = [];               // 内容变了 → 高度重新估算
+      _feed.lastScroll = w.scrollY || 0;
+    }
+    const mainHtml = paged
+      ? feedRenderWindow(visible, grpHtml)
+      : visible.map(grpHtml).join('');
 
     if (!items.length) {
       const hints = [];
@@ -1862,6 +1963,12 @@
     if (firstPaint) list.classList.add('anim-in');
     else list.classList.remove('anim-in');
     list.innerHTML = srcBar + mainHtml + moreHtml;
+
+    /* v723：窗口化渲染后测量实际高度校正估算，并挂滚动监听动态更新窗口 */
+    if (paged) {
+      try { feedMeasure(list, visible); } catch (eFeedM) {}
+      feedArmScroll();
+    }
 
     if (keepScroll !== false && !firstPaint) {
       /* 【首次渲染不补偿】首屏列表本就是空的（prevH≈0、无锚点卡），
@@ -9546,6 +9653,8 @@
         const g = evb.closest('.ev-group');
         const on = g.classList.toggle('on');
         evb.setAttribute('aria-expanded', on ? 'true' : 'false');
+        /* v723：展开/收起改变组高度 → 重新测量校正（不重建 DOM，保持展开状态） */
+        try { feedMeasure($('#feedList'), _feed.visible || []); } catch (eM) {}
         return;
       }
       // 「C 级待复核」折叠区：展开 / 收起（状态记在本地，重绘后不跳回）
