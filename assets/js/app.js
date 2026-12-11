@@ -3861,6 +3861,10 @@
    * 拉伸，详情图已自愈为完整场次），无法甄别，整体作废；打开后走占位→竞速
    * 拉完整场次→重写新快照，首屏秒开特性随后恢复。 */
   const SPARK_SNAP_KEY = 'mm_khdhx_ttft_x2';
+  /* v729：每品种缩略图数据的「末点时间」（快照同存）——盘中硬闸用：
+   * regular 状态下末点日期≠今天的数据（昨场次/混合序列，无论从缓存、快照
+   * 还是失败退避冷却哪条缝漏出来）一律占位，不画旧曲线。 */
+  const _mkSparkLastT = new Map();
   let sparkSnapT = 0;
   function loadSparkSnap() {
     let snap = null;
@@ -3883,6 +3887,8 @@
       if (Array.isArray(v) && v.length >= 4 && _mkSpark.get(k) === undefined) {
         _mkSpark.set(k, v);
         if (ns[k]) _mkSparkN.set(k, ns[k]);
+        /* v729：快照带末点时间，盘中硬闸用 */
+        if (ns[k] && ns[k].lt) _mkSparkLastT.set(k, ns[k].lt);
         /* v221：快照只是「首屏秒开」用的旧数据，必须标记成 stale，
          * 让 loadMkSpark 仍然去拉真实分时。原来靠 `vals === undefined` 判断，
          * 快照一填进去就再也不会请求 —— 盘中一直拿昨天的全天曲线，
@@ -3911,6 +3917,9 @@
         data[k] = v.length > 60 ? v.filter((_, i) => (i % 2) === 0 || i === v.length - 1) : v;
         const n = _mkSparkN.get(k);
         if (n) ns[k] = n;
+        /* v729：末点时间一并入快照 */
+        const lt = _mkSparkLastT.get(k);
+        if (lt) { if (!ns[k]) ns[k] = {}; ns[k].lt = lt; }
       });
       if (Object.keys(data).length) store.set(SPARK_SNAP_KEY, { at: now, data, n: ns });
     } catch (e) {}
@@ -3975,6 +3984,8 @@
           _mkSpark.set(k, vals);
           _mkSparkFail.delete(k);
           _mkSparkN.set(k, sparkFullN(k, pts));
+          /* v729：记录本组数据末点时间（盘中硬闸判据） */
+          if (pts.length) _mkSparkLastT.set(k, pts[pts.length - 1].time);
           _mkSparkStale.delete(k);
           _mkSparkAt.set(k, Date.now());   // v636
           saveSparkSnap();
@@ -4012,13 +4023,30 @@
      * v715：stale 判定前置短路——非 stale 的绝大多数行走 O(1) 直接返回，
      * 不再每行每渲染都调 Session.state/dayEnded（OPPO 慢机降负载）。 */
     let _inPlayStale = false;
-    if (_mkSparkStale.has(k)) {
-      try {
-        const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
-        const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+    try {
+      const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
+      const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+      /* v714：stale 标记 + 盘中 → 占位 */
+      if (_mkSparkStale.has(k)) {
         _inPlayStale = !_endedK && (_phK === 'regular' || _phK === 'reg');
-      } catch (eSt) {}
-    }
+      }
+      /* 【v729 盘中硬闸 · 22:39 实锤收口】失败退避冷却窗口内 loadMkSpark 会
+       * 跳过拉取、直接把快照旧值画出来——盘中（regular）的旧值=昨日铺满曲线
+       * 上屏（用户 22:39 实测：标普/费半/道指铺满昨日、纳指等占位，混杂）。
+       * 硬闸：盘中状态下，vals 的末点日期≠今天（无论旧值从缓存、快照还是
+       * 冷却哪条缝漏出）一律占位。收盘/休市不受影响（显示上一交易日是对的）。 */
+      if (!_inPlayStale && !_endedK && (_phK === 'regular' || _phK === 'reg')) {
+        const _lt = _mkSparkLastT.get(k);
+        if (_lt && w.Session && w.Session.stateAt) {
+          const _dLast = (() => { try {
+            const z = new Date(_lt * 1000 + 8 * 3600 * 1000);   // 伪UTC→北京时间
+            return z.toISOString().slice(0, 10);
+          } catch (e) { return ''; } })();
+          const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+          if (_dLast && _dLast !== _dToday) _inPlayStale = true;
+        }
+      }
+    } catch (eSt) {}
     tmp.innerHTML = _inPlayStale
       ? '<span class="mk-sp-ph" data-mksp></span>'
       : mkSparkSVG(vals, up, _mkSparkN.get(k));
