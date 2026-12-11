@@ -631,7 +631,9 @@
     try { snap = store.get(QUOTE_SNAP_KEY, null); } catch (e) {}
     if (!snap || !snap.data) return false;
     /* 只回填 12 小时内的快照，过久的价格会误导用户（隔夜后 pct 口径已变） */
-    if (Date.now() - (snap.at || 0) > 12 * 3600 * 1000) return false;
+    /* v734：12h → 24h。凌晨 0 点后打开时，昨晚存的快照仍有 6 小时内有效，
+     * 不应因为「跨了零点」就整包丢弃（那会变成全量冷拉 → 黑占位数分钟 + 启动风暴）。 */
+    if (Date.now() - (snap.at || 0) > 24 * 3600 * 1000) return false;
     let n = 0;
     Object.keys(snap.data).forEach(k => {
       const q = snap.data[k];
@@ -1713,6 +1715,14 @@
     });
   }
 
+  /* 【v735 虚拟滚动回退开关 · 用户 12-12 00:16 实测「打开 1 分钟就闪退、基本没法用」】
+   * 时间线吻合：12-11 00:48 上线 v723 虚拟滚动（B/all 档窗口化渲染 + 滚动 rAF
+   * 重建 DOM + getBoundingClientRect 测量），12-11 16:13 起崩溃变频繁；此前
+   * 用户口径是「以前只是卡、偶尔闪退」。虚拟滚动在滚动中反复重建切片 DOM，
+   * 与 WebView 158 的合成/布局路径叠加，是当前唯一的「新增大规模 DOM 操作」。
+   * 稳妥优先：默认关闭虚拟滚动（恢复全量渲染 = 用户已知可用形态，代价是内存
+   * 占用回到旧水平、长列表滚动略卡，但不再反复重建 DOM）。置 true 可一行恢复。 */
+  const FEED_VIRTUAL = false;
   function feedRenderWindow(folded, grpHtml) {
     /* 按当前 scrollY 定位窗口 [s, e)，只渲染窗口内组 + 上下占位 */
     const N = folded.length;
@@ -1751,6 +1761,7 @@
 
   function feedScrollTick() {
     _feed.raf = 0;
+    if (!FEED_VIRTUAL) return;          // v735：虚拟滚动关闭 → 滚动回调直接退出
     const list = $('#feedList');
     if (!list || !list.querySelector('.feed-pad-top')) return;
     const top = w.scrollY || 0;
@@ -1899,13 +1910,13 @@
     };
     /* v723：paged 档（B/all）走窗口虚拟滚动，DOM 只保留视口附近；
      * 非 paged 档（S/A/key，几十条）保持全量渲染。 */
-    if (paged) {
+    if (FEED_VIRTUAL && paged) {
       _feed.visible = visible;
       _feed.grpHtml = grpHtml;
       _feed.hs = [];               // 内容变了 → 高度重新估算
       _feed.lastScroll = w.scrollY || 0;
     }
-    const mainHtml = paged
+    const mainHtml = (FEED_VIRTUAL && paged)
       ? feedRenderWindow(visible, grpHtml)
       : visible.map(grpHtml).join('');
 
@@ -1964,8 +1975,9 @@
     else list.classList.remove('anim-in');
     list.innerHTML = srcBar + mainHtml + moreHtml;
 
-    /* v723：窗口化渲染后测量实际高度校正估算，并挂滚动监听动态更新窗口 */
-    if (paged) {
+    /* v723：窗口化渲染后测量实际高度校正估算，并挂滚动监听动态更新窗口
+     * v735：FEED_VIRTUAL=false 时整段不执行（全量渲染无需测量/监听） */
+    if (FEED_VIRTUAL && paged) {
       try { feedMeasure(list, visible); } catch (eFeedM) {}
       feedArmScroll();
     }
@@ -3868,6 +3880,32 @@
    * 还是失败退避冷却哪条缝漏出来）一律占位，不画旧曲线。 */
   const _mkSparkLastT = new Map();
   let sparkSnapT = 0;
+  /* 【v738 快照写入改「尾随防抖」】v737 仍用节流（每 8s 最多一次），但缩略图是**突发**
+   * 加载：16~30 个品种往往在头 7 秒内全部取完，于是只有「第一个成功」触发的那一次
+   * 写入生效（当时内存里只有 1 条），之后所有成功都在节流窗口内被丢弃 → 快照永远
+   * 只有 1 条（线上实测 snapN=1），下次打开等于没有快照，退化成全量冷拉 → 一片黑。
+   * 改为尾随防抖：每个成功都重置 3 秒定时器，静默 3 秒后**一次性**把当轮全部品种写盘；
+   * 另在页面隐藏（切后台/锁屏/划卡）时强制冲刷，保证「打开—看几眼—关掉」也能存下。 */
+  let sparkSnapTimer = 0;
+  function scheduleSparkSnap() {
+    try {
+      if (sparkSnapTimer) clearTimeout(sparkSnapTimer);
+      sparkSnapTimer = setTimeout(() => { sparkSnapTimer = 0; saveSparkSnap(true); }, 3000);
+    } catch (e) {}
+  }
+  /* v738：隐藏/离开页面时强制冲刷快照（防「打开看几眼就关掉」丢了当轮数据） */
+  try {
+    d.addEventListener('visibilitychange', () => {
+      if (d.visibilityState === 'hidden') {
+        if (sparkSnapTimer) { try { clearTimeout(sparkSnapTimer); } catch (e) {} sparkSnapTimer = 0; }
+        saveSparkSnap(true);
+      }
+    });
+    w.addEventListener('pagehide', () => {
+      if (sparkSnapTimer) { try { clearTimeout(sparkSnapTimer); } catch (e) {} sparkSnapTimer = 0; }
+      saveSparkSnap(true);
+    });
+  } catch (eSnapEv) { /* 环境不支持不影响功能 */ }
   function loadSparkSnap() {
     let snap = null;
     try { snap = store.get(SPARK_SNAP_KEY, null); } catch (e) {}
@@ -3877,18 +3915,27 @@
      * 昨晚存的旧曲线（如 KXIAY 那一大段横盘波形）在今早/开盘后被当成今天
      * 的缩略图显示，而详情分时走 API.intraday 正常。修：快照必须是「今天
      * 北京时间」存的才用，跨日一律丢弃，等 loadMkSpark 拉今日真实数据。 */
-    try {
-      const bjToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-      const snapDay = new Date((snap.at || 0) + 8 * 3600 * 1000).toISOString().slice(0, 10);
-      if (snapDay !== bjToday) return false;
-    } catch (eDay) {}
+    /* 【v734 跨零点不再整包淘汰】v625 当年加「必须是今天存的」是因为快照会把昨天的
+     * 全天曲线当成今天画（当时没有盘中时效闸）。现在 v729 已按**每条数据的末点日期**
+     * 做盘中硬闸（盘中末点≠今天 → 占位），v714 也有 stale 盘中占位——整包按日期淘汰
+     * 已无必要，且副作用严重：凌晨打开时全量冷拉 80+ 品种，黑占位数分钟、启动请求风暴
+     * （用户 00:16 实测「打开全是黑的、等很久」）。改为逐条校验内容（见下）。 */
     let n = 0;
     const ns = snap.n || {};
+    let dropped = 0;
     Object.keys(snap.data).forEach(k => {
       const v = snap.data[k];
-      if (Array.isArray(v) && v.length >= 4 && _mkSpark.get(k) === undefined) {
+      /* v734：逐条内容校验——只接受「全是有限正数」的序列；N 必须是有限正数
+       * （v729 曾把 {lt} 对象写进 N → Math.max 出 NaN → 全曲线塌缩，这类脏条目
+       * 现在逐条丢弃，不再需要「换快照键」来整体作废）。 */
+      const okVals = Array.isArray(v) && v.length >= 4
+        && v.every(x => typeof x === 'number' && isFinite(x) && x > 0);
+      const nv0 = ns[k];
+      const okN = (nv0 == null) || (typeof nv0 === 'number' && isFinite(nv0) && nv0 > 0);
+      if (!okVals || !okN) { dropped++; return; }
+      if (_mkSpark.get(k) === undefined) {
         _mkSpark.set(k, v);
-        if (ns[k]) _mkSparkN.set(k, ns[k]);
+        if (nv0) _mkSparkN.set(k, nv0);
         /* v729：快照带末点时间，盘中硬闸用 */
         if (snap.lt && snap.lt[k]) _mkSparkLastT.set(k, snap.lt[k]);
         /* v221：快照只是「首屏秒开」用的旧数据，必须标记成 stale，
@@ -3901,18 +3948,23 @@
         n++;
       }
     });
+    if (dropped) console.warn('[spark] 快照脏条目丢弃', dropped);
     return n > 0;
   }
   /* v731：当前内存中的 lastT 快照引用（节流 60s 内多次调用不丢） */
   let _snapLT = {};
   function _snapLTRef() { return _snapLT; }
-  function saveSparkSnap() {
+  function saveSparkSnap(force) {
     try {
       const now = Date.now();
-      /* v715【减负】15s→60s：个股缩略图正常取数后（v714 修复），快照从少量占位变成
-       * 60+ 行真实曲线，每 15 秒全量 JSON.stringify + 写 localStorage 的开销明显上升
-       * （OPPO + WebView 158 实测崩溃后排查项之一）。60 秒足够首屏秒开用。 */
-      if (now - sparkSnapT < 60000) return;   // 节流 60 秒
+      /* 【v737 节流 60s → 8s】v715 为降负载把快照写入节流到 60 秒，但 saveSparkSnap
+       * 只在「某品种拉取成功后」调用：首屏第一两条成功就触发一次写入（快照只有 1~2
+       * 条），之后 60 秒内全部被节流挡掉 → 下次打开几乎无快照可秒开，退化成全量冷拉
+       * （用户 00:16 实测「打开一片黑、等很久」；本机实测 snapN=1）。8 秒既能让快照
+       * 累积到当轮全部品种，又把写入频率控制在 1/8s（配合下面的降采样，单次体积降到
+       * 约 1/3）。 */
+      /* force（防抖冲刷/页面隐藏）不受节流限制；非 force 保留 8 秒节流兜底 */
+      if (!force && now - sparkSnapT < 8000) return;
       sparkSnapT = now;
       const data = {}, ns = {};
       const snapLT = _snapLTRef();
@@ -3920,7 +3972,12 @@
         if (!Array.isArray(v)) return;
         /* v715【降采样】缩略图仅 68px 宽，200+ 点已远超像素密度：隔点取样即可，
          * 视觉无差异，快照体积与序列化开销减半。 */
-        data[k] = v.length > 60 ? v.filter((_, i) => (i % 2) === 0 || i === v.length - 1) : v;
+        /* v737：缩略图宽 68px，70 点已远超像素密度。原来只隔点取样（391→196），
+         * 体积仍大；改为按步长压到 ≤70 点（保首尾），单条体积降到约 1/3。 */
+        const step = Math.max(1, Math.ceil(v.length / 70));
+        data[k] = step > 1
+          ? v.filter((_, i) => (i % step) === 0 || i === v.length - 1)
+          : v;
         const n = _mkSparkN.get(k);
         if (n) ns[k] = n;
         /* v731【修 v729 结构事故】：v729 曾把 lastT 塞进 ns[k]（缺 N 时 ns[k]={lt}
@@ -3951,12 +4008,111 @@
     const f = _mkSparkFail.get(k);
     _mkSparkFail.set(k, { at: Date.now(), n: ((f && f.n) || 0) + 1 });
   }
+  const _mkSparkHold = new Map();   // v734：k -> 到期时间戳（期间不再发网络请求）
+  /* v734：把绘制段抽成独立函数 —— 缓存秒开时先画一次，网络回来后（可能）再画一次。 */
+  function paintSparkSlot(k, valsV) {
+    const body = $('#marketBody');
+    if (!body) return;
+    let slot = null;
+    body.querySelectorAll('[data-mksp]').forEach(el => { if (el.dataset.mksp === k) slot = el; });
+    if (!slot) return;
+    const q = QuoteHub.get(k);
+    const tmp = d.createElement('div');
+    /* v288：颜色一律按涨跌幅数值判定，不再用分时线首尾比较 —— 后者会把
+     * 小幅下跌（图1 铠侠 -0.05%）误画成红色。0.00% 用灰色，与徽章一致。 */
+    let up;
+    if (q && q.pct != null) {
+      const pct = +q.pct;
+      up = Math.abs(pct) < 0.005 ? 'flat' : (pct > 0);
+    } else {
+      up = valsV[valsV.length - 1] >= valsV[0];   // 报价没到时的兜底
+    }
+    /* 【v714 盘中不画非当日旧曲线】v713 实测：数据被判 stale(prev day) 后 loadMkSpark
+     * 保留 _mkSpark 旧值继续渲染——旧值正是昨日整场(铺满)，而 saveSparkSnap 又不断用
+     * 新时间戳把它落盘 → 铺满曲线永生（"反复修不好"的放大器）。
+     * 修：品种处于盘中(regular 且本场未结束)且该 key 的数据被标 stale 时，不画旧缓存，
+     * 显示占位并保持重试；收盘/休市不触发（那时显示上一交易日整场是对的）。
+     * v715：stale 判定前置短路——非 stale 的绝大多数行走 O(1) 直接返回，
+     * 不再每行每渲染都调 Session.state/dayEnded（OPPO 慢机降负载）。 */
+    let _inPlayStale = false;
+    try {
+      const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
+      const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+      /* v714：stale 标记 + 盘中 → 占位 */
+      if (_mkSparkStale.has(k)) {
+        _inPlayStale = !_endedK && (_phK === 'regular' || _phK === 'reg');
+      }
+      /* 【v729 盘中硬闸 · 22:39 实锤收口】失败退避冷却窗口内 loadMkSpark 会
+       * 跳过拉取、直接把快照旧值画出来——盘中（regular）的旧值=昨日铺满曲线
+       * 上屏（用户 22:39 实测：标普/费半/道指铺满昨日、纳指等占位，混杂）。
+       * 硬闸：盘中状态下，vals 的末点日期≠今天（无论旧值从缓存、快照还是
+       * 冷却哪条缝漏出）一律占位。收盘/休市不受影响（显示上一交易日是对的）。 */
+      if (!_inPlayStale && !_endedK && (_phK === 'regular' || _phK === 'reg')) {
+        const _lt = _mkSparkLastT.get(k);
+        if (_lt && w.Session && w.Session.stateAt) {
+          const _dLast = (() => { try {
+            const z = new Date(_lt * 1000 + 8 * 3600 * 1000);   // 伪UTC→北京时间
+            return z.toISOString().slice(0, 10);
+          } catch (e) { return ''; } })();
+          const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+          if (_dLast && _dLast !== _dToday) _inPlayStale = true;
+        }
+      }
+    } catch (eSt) {}
+    tmp.innerHTML = _inPlayStale
+      ? '<span class="mk-sp-ph" data-mksp></span>'
+      : mkSparkSVG(valsV, up, _mkSparkN.get(k));
+    const node = tmp.firstChild;
+    if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); }
+  }
+
   async function loadMkSpark(k) {
     let vals = _mkSpark.get(k);
     const cooling = sparkFailCool(k);
     const stale = _mkSparkStale.has(k);
     const _aged = Date.now() - (_mkSparkAt.get(k) || 0) > 10 * 60000;   // v636：超 10 分钟强制刷新
-    if (!cooling && (vals === undefined || stale || _aged)) {
+    /* 【v734 秒开主路径】没有快照值时，先用「已校验的上一场次缓存」即时画出来，
+     * 零网络。收市品种（A股/港股/日韩/欧洲等）几乎全部命中，这就是「打开 APP
+     * 立刻有缩略图」的机制；同时把启动期的网络请求从 80+ 降到个位数（用户
+     * 00:16 实测：打开全是一排黑占位、等很久才零星出图，且崩溃集中在这个窗口）。 */
+    if (vals === undefined) {
+      try {
+        const pc = (w.API && w.API.peekIntraday) ? w.API.peekIntraday(k) : null;
+        if (pc && pc.points && pc.points.length >= 4) {
+          const hasSeg0 = pc.points.some(p => p.seg);
+          const regPts0 = hasSeg0 ? pc.points.filter(p => p.seg === 'reg') : pc.points;
+          const pts0 = (regPts0.length > 3 ? regPts0 : pc.points);
+          const pv = sparkValsFromPts(pts0);
+          if (pv.length >= 4) {
+            vals = pv;
+            _mkSpark.set(k, pv);
+            _mkSparkN.set(k, sparkFullN(k, pts0));
+            if (pts0.length) _mkSparkLastT.set(k, pts0[pts0.length - 1].time);
+            _mkSparkAt.set(k, Date.now());
+            _mkSparkStale.delete(k);
+            paintSparkSlot(k, vals);
+            /* 收市品种的「上一场次完整分时」正是此刻该显示的内容 → 20 分钟内
+             * 不再发请求（盘中品种 peekIntraday 直接 null，仍走实时竞速）。 */
+            _mkSparkHold.set(k, Date.now() + 20 * 60000);
+          }
+        }
+      } catch (ePeek) { /* 缓存读异常不影响网络路径 */ }
+    }
+    /* 【v736 快照/旧值立即上屏】上面只处理了「没有值」时用缓存秒开；但更常见的
+     * 情况是**快照已有值**——旧代码把绘制放在函数末尾，必须先 await 网络返回才
+     * 上屏，于是「打开 APP 一片黑、要等十几秒才零星出图」（用户 00:16 实测）。
+     * 现在有值就先画出来（盘中硬闸在 paintSparkSlot 内仍会把昨日线换成占位），
+     * 网络刷新照旧在后台跑，回来再覆盖一次。 */
+    if (vals !== undefined) {
+      try {
+        paintSparkSlot(k, vals);
+        /* 收市场次：现在显示的就是「上一场次完整分时」，20 分钟内无需再拉 */
+        const _ended0 = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+        if (_ended0) _mkSparkHold.set(k, Date.now() + 20 * 60000);
+      } catch (ePaint0) { /* 绘制异常不影响后续刷新 */ }
+    }
+    const held = (_mkSparkHold.get(k) || 0) > Date.now();
+    if (!cooling && !held && (vals === undefined || stale || _aged)) {
       try {
         /* v368：缩略图属「后台预热」，标记后走低优先级串行队列 —— 用户在
          * 详情页点开的请求会插队，不会被这 80 多个预热请求堵住。 */
@@ -4002,7 +4158,7 @@
           if (pts.length) _mkSparkLastT.set(k, pts[pts.length - 1].time);
           _mkSparkStale.delete(k);
           _mkSparkAt.set(k, Date.now());   // v636
-          saveSparkSnap();
+          scheduleSparkSnap();             // v738：尾随防抖，静默 3 秒后整批写盘
         } else if (vals === undefined) {
           /* v242：只记失败，不永久写 null。
            * 原来失败即 set(k,null)，之后 vals===undefined 不成立、stale 也不成立，
@@ -4013,65 +4169,29 @@
       finally { if (w.API && w.API.bgEnd) w.API.bgEnd(); }
     }
     if (!vals) return;
-    const body = $('#marketBody');
-    if (!body) return;
-    let slot = null;
-    body.querySelectorAll('[data-mksp]').forEach(el => { if (el.dataset.mksp === k) slot = el; });
-    if (!slot) return;
-    const q = QuoteHub.get(k);
-    const tmp = d.createElement('div');
-    /* v288：颜色一律按涨跌幅数值判定，不再用分时线首尾比较 —— 后者会把
-     * 小幅下跌（图1 铠侠 -0.05%）误画成红色。0.00% 用灰色，与徽章一致。 */
-    let up;
-    if (q && q.pct != null) {
-      const pct = +q.pct;
-      up = Math.abs(pct) < 0.005 ? 'flat' : (pct > 0);
-    } else {
-      up = vals[vals.length - 1] >= vals[0];   // 报价没到时的兜底
-    }
-    /* 【v714 盘中不画非当日旧曲线】v713 实测：数据被判 stale(prev day) 后 loadMkSpark
-     * 保留 _mkSpark 旧值继续渲染——旧值正是昨日整场(铺满)，而 saveSparkSnap 又不断用
-     * 新时间戳把它落盘 → 铺满曲线永生（"反复修不好"的放大器）。
-     * 修：品种处于盘中(regular 且本场未结束)且该 key 的数据被标 stale 时，不画旧缓存，
-     * 显示占位并保持重试；收盘/休市不触发（那时显示上一交易日整场是对的）。
-     * v715：stale 判定前置短路——非 stale 的绝大多数行走 O(1) 直接返回，
-     * 不再每行每渲染都调 Session.state/dayEnded（OPPO 慢机降负载）。 */
-    let _inPlayStale = false;
-    try {
-      const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
-      const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
-      /* v714：stale 标记 + 盘中 → 占位 */
-      if (_mkSparkStale.has(k)) {
-        _inPlayStale = !_endedK && (_phK === 'regular' || _phK === 'reg');
-      }
-      /* 【v729 盘中硬闸 · 22:39 实锤收口】失败退避冷却窗口内 loadMkSpark 会
-       * 跳过拉取、直接把快照旧值画出来——盘中（regular）的旧值=昨日铺满曲线
-       * 上屏（用户 22:39 实测：标普/费半/道指铺满昨日、纳指等占位，混杂）。
-       * 硬闸：盘中状态下，vals 的末点日期≠今天（无论旧值从缓存、快照还是
-       * 冷却哪条缝漏出）一律占位。收盘/休市不受影响（显示上一交易日是对的）。 */
-      if (!_inPlayStale && !_endedK && (_phK === 'regular' || _phK === 'reg')) {
-        const _lt = _mkSparkLastT.get(k);
-        if (_lt && w.Session && w.Session.stateAt) {
-          const _dLast = (() => { try {
-            const z = new Date(_lt * 1000 + 8 * 3600 * 1000);   // 伪UTC→北京时间
-            return z.toISOString().slice(0, 10);
-          } catch (e) { return ''; } })();
-          const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-          if (_dLast && _dLast !== _dToday) _inPlayStale = true;
-        }
-      }
-    } catch (eSt) {}
-    tmp.innerHTML = _inPlayStale
-      ? '<span class="mk-sp-ph" data-mksp></span>'
-      : mkSparkSVG(vals, up, _mkSparkN.get(k));
-    const node = tmp.firstChild;
-    if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); }
+    paintSparkSlot(k, vals);
   }
 
   /* v370【恢复原并发】用户口径：不再为防封牺牲速度，并发恢复原样（8 并发、
    * 完成即补位）。只保留一个「防队列叠加」的锁 —— renderMarket 多次调用时
    * 不会重复建队列（这是纯收益，不降速）。v367/v368/v369 的串行+间隔全部撤掉。 */
   let _mkSparkBusy = false;
+  /* v736：缩略图诊断口（只读，无副作用）——无头/APP 内可查「快照装载数、内存值数、
+   * hold 数、失败退避数」，用于定位「打开一片黑」到底卡在哪一层。 */
+  w.SparkDbg = function () {
+    let snapAt = 0, snapN = 0;
+    try {
+      const sn = store.get(SPARK_SNAP_KEY, null);
+      if (sn) { snapAt = sn.at || 0; snapN = Object.keys(sn.data || {}).length; }
+    } catch (e) {}
+    return {
+      memVals: _mkSpark.size, memN: _mkSparkN.size, stale: _mkSparkStale.size,
+      hold: [..._mkSparkHold.values()].filter(t => t > Date.now()).length,
+      fail: _mkSparkFail.size,
+      snapAt: snapAt ? new Date(snapAt).toLocaleString('zh-CN', { hour12: false }) : null,
+      snapN
+    };
+  };
   function fillMkSparks() {
     const body = $('#marketBody');
     if (!body || !w.API || !w.API.intraday) return;
