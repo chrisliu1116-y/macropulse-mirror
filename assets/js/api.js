@@ -1146,6 +1146,19 @@
         if (t) return String(t).replace(/^\s*HTTP\s*\d+\s*/, '');
       }
     } catch (e) { /* 落代理 */ }
+    /* 【v742 壳内 WiFi 数据修复 · 用户 12-12 实测】症状：APP 壳内切 WiFi 后 A股
+     * 缩略图/行情拿不到，切流量正常；浏览器同 WiFi 却 2~3s 全出。根因链：壳内
+     * 数据走「WebView 直连 + /__fetch Java 原生代理」，这两条在部分 WiFi（VPN/代理
+     * /IPv6/WebView158 网络栈差异）下失败，而浏览器走的是 Chrome 自己的栈。
+     * 主站同源 /__proxy 走的是「页面本身能加载」的通道——浏览器在 WiFi 能打开页，
+     * 说明同源通道可达。故壳内（MacroPulseShell UA）一律**优先同源 /__proxy**，
+     * 直连仅作兜底。这样 A股（腾讯/新浪）数据与页面同源同栈，WiFi 下必通。 */
+    if (/MacroPulseShell/.test(navigator.userAgent)) {
+      try {
+        const r = await fetch('/__proxy?u=' + encodeURIComponent(target), { cache: 'no-store' });
+        if (r.ok) return await r.text();
+      } catch (e) { /* 落直连 */ }
+    }
     /* v311【关键回退】原生桥（curl/Java）返回空或失败时，**先尝试直连**：
      * Node 无 CORS、腾讯/币安等浏览器 CORS:* 都可直接 fetch；此前直接落代理，
      * 导致本机 Yahoo/CBOE 在桥失败时整体挂掉（商品/期权分时回归的根因）。 */
