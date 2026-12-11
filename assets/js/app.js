@@ -4200,10 +4200,12 @@
       .map(el => el.dataset.mksp).filter(Boolean);
     if (!keys.length) return;
     _mkSparkBusy = true;
+    markPhase('thumb-queue');
     let i = 0;
     const next = () => {
       if (i >= keys.length) {
         _mkSparkBusy = false;
+        markPhase('thumb-done');
         /* DOM 在队列跑动中被重建时（新占位出现）再补一轮 */
         if (body.querySelector('.mk-sp-ph[data-mksp]')) setTimeout(fillMkSparks, 400);
         return;
@@ -4211,7 +4213,10 @@
       const k = keys[i++];
       Promise.resolve(loadMkSpark(k)).then(next, next);
     };
-    for (let n = 0; n < Math.min(8, keys.length); n++) next();
+    /* v735：安全模式下并发 8→3（削启动请求风暴——历次崩溃都集中在打开后 30~60s，
+     * 即队列满速跑动的窗口；轻载让 APP 先可用，根因定位不中断）。 */
+    const CONC = MP_SAFE ? 3 : 8;
+    for (let n = 0; n < Math.min(CONC, keys.length); n++) next();
   }
 
   function renderMarket() {
@@ -11225,7 +11230,22 @@
           // 发现云端有更新 → 若当前在事件页，原地重绘（像赚钱效应那样无感追新）
           try { if (S.tab === 'event' && typeof renderEvent === 'function') renderEvent(); } catch (e) {}
   }
+  /* 【v735 行车记录仪 + 安全模式】崩溃根因定位的最后一块拼图：
+   * markPhase 把「现在执行到哪一步」汇报给原生（prefs），异常终止报告直接带上
+   * 「崩在哪个阶段、该阶段已运行几秒」——不再猜。阶段清单：
+   *   boot = 启动初始化开始；thumb-queue = 缩略图拉取队列开跑；thumb-done = 队列跑完。
+   * SAFE = 上次可见期被杀 → 本次启动轻载模式：缩略图并发 8→3（削启动风暴），
+   * 下一次正常退出由原生自动解除。 */
+  function markPhase(p) {
+    try { const np = w.NativePulse; if (np && np.markPhase) np.markPhase(p); } catch (e) {}
+  }
+  const MP_SAFE = (() => {
+    try { const np = w.NativePulse; return !!(np && np.getSafeMode && np.getSafeMode()); }
+    catch (e) { return false; }
+  })();
+
   function boot() {
+    markPhase('boot');
     /* v457【时间bug污染缓存一次性清理】 Worker 时区bug曾把新闻 ts 推后8小时（未来时间），
      * v452纯读KV那版把脏时间写进了本地 NewsPool。这里一次性检测并清空被污染的池子，
      * 让下次抓取重建正确时间的新闻。只执行一次（localStorage 标记），不反复清用户数据。 */
