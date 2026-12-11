@@ -46,6 +46,16 @@
    * 故改回 false，并按 emFirstKey() 白名单把东财实时品种接回第一优先。
    * 回滚只需把本行改回 true（其余优先逻辑会自动短路，零东财请求）。 */
   const EM_QUIET = false;
+  /* 【红线加固 v727 · 2026-12-11 事故固化】非浏览器环境（Node/测试脚本加载本文件）
+   * 禁止一切东财直连。历史事故：取证脚本在 Node vm 加载 api.js，location 未定义
+   * → proxyFetch 网关分支跳过 → getJSON 直连 push2his/push2.eastmoney.com，
+   * 本机出口 IP 暴露（东财对此类接口为接口级+出口 IP 级封禁，见 v366）。
+   * APP 壳(file:)与浏览器(https:)不受影响——产品功能照常；只有纯 Node 环境
+   * 加载本文件时，东财请求一律拒绝（测试请走 em_safe_run.py 或 mock）。 */
+  function emDirectBlocked(url) {
+    if (typeof location !== 'undefined') return false;          // 浏览器/壳：放行
+    return /eastmoney\.com/.test(String(url || ''));            // 纯 Node + 东财 URL：拦
+  }
   const BN_BASE = 'https://api.binance.com/api/v3';
 
   /* 币安系多域名：主站在国内网络经常 DNS 污染 / 连接重置，
@@ -116,6 +126,7 @@
   }
 
   async function getJSON(url, ttl, tag) {
+    if (emDirectBlocked(url)) throw new Error('em direct blocked (non-browser env, red line)');
     if (EM_QUIET && /eastmoney\.com/.test(String(url))) throw new Error('em quiet (IP cooldown)');
     const hit = cache.get(url);
     const now = Date.now();
@@ -1037,6 +1048,7 @@
     { re: /原油期权|sc期权/i, fs: 'm:115', label: '原油期权' }
   ];
   const fastText = (url, ref, ms) => {
+    if (emDirectBlocked(url)) return Promise.reject(new Error('em direct blocked (non-browser env, red line)'));
     if (EM_QUIET && /eastmoney\.com/.test(String(url))) return Promise.reject(new Error('em quiet (IP cooldown)'));
     return Promise.race([
     proxyText(url, ref),
@@ -5251,9 +5263,11 @@
    * 便于周末/跨会话直读；7 天过期保护避免陈旧数据长期挂着。
    * 只在实时源全部失败（r.failed）时启用，成功时永远走实时，不影响正常链路。 */
   const MIN_CACHE_MAX_AGE = 7 * 24 * 3600 * 1000;
-  /* v724：键升 v2 —— 旧 v1 缓存里缺 sess 品种的 full 恒为 1（闸失效期间写入，
-   * 无法区分真假完整），整体作废；修复后首次竞速写入的 v2 缓存带正确 full。 */
-  function minCacheKey(key) { return 'mp_min_cache_v2:' + key; }
+  /* v726：键升 v3 —— v2 缓存里有一批「美股组 CNBC 兜底形状」的条目（东财 1.2s
+   * 硬闸超时时 CNBC 直达接管写入，尾盘竞价逐笔形状与东财不同，缩略图/详情
+   * 两副面孔，用户 12-11 21:16 实测费半缩略图上勾）；v726 起美股组兜底不再
+   * 固化缓存，但已写坏的 v2 条目无法甄别，整体作废；v3 缓存只会有东财口径。 */
+  function minCacheKey(key) { return 'mp_min_cache_v3:' + key; }
   function readMinCache(key) {
     try {
       const raw = (w.localStorage && localStorage.getItem(minCacheKey(key)));
@@ -5273,6 +5287,18 @@
       if (!w.localStorage || !r || r.failed || r.synthetic || !r.points || r.points.length < 15) return;
       /* src=cache 自身不回写，避免缓存链无限自我延续 */
       if (r.src === 'cache') return;
+      /* 【v726 缓存内容漂移根治】美股组的 CNBC/Yahoo 兜底**不固化缓存**。
+       * 收盘态竞速东财 1.2s 硬闸超时时，CNBC 直达接管并写缓存——但其形状
+       * （尾盘竞价逐笔、开盘脉冲粒度）与东财（竞价并入末根）不同，Y 归一后
+       * 整体观感相反 → 缩略图与详情"同一品种两副面孔"（用户 12-11 21:16 实测：
+       * 费半缩略图尾部大勾，16:47 详情无勾；PC 取证 CNBC 与东财末点一致 8794.9x
+       * 但逐根形状不同，且竞速在两源间轮流胜出）。收盘态美股组固定东财口径：
+       * 兜底结果**展示但不固化**，em 恢复后下次竞速覆盖。rate 组主源本就是
+       * cnbc（必须缓存），此规则只限 grp us/usstock。 */
+      try {
+        const _aW = U.get(key);
+        if (_aW && (_aW.grp === 'us' || _aW.grp === 'usstock') && (r.src === 'cnbc' || r.src === 'yahoo')) return;
+      } catch (eW) { /* 判定异常不拦正常缓存 */ }
       /* v658【缓存只存常规盘中那条】用户口径：分时缓存=真正盘中交易的那条。
        * 盘前(pre)/盘后(post)段是当天的实时延展数据，不能进缓存——否则
        * 真收盘后优先缓存会把昨天的盘前段也带出来，且掩盖今天的延展段。
@@ -5361,6 +5387,33 @@
         r = Object.assign({}, r, { failed: true, error: 'stale session (prev day)' });
       }
     } catch (eStale) { /* 校验异常不拦正常数据 */ }
+    /* 【v727 盘前混合数据防线 · 用户 12-11 21:42 实锤】东财 trends2 在美股
+     * 盘前时段（北京 17:00-22:30，ET 04:00-09:30）给**指数**返回「上一场次
+     * 时间骨架 + 今日盘前名义价」的混合序列：时间戳是昨天的、价格混入今天
+     * 盘前价，在昨收处形成断层（无头取证 NDX 缓存末点 24063 vs 顶部报价
+     * 23334，偏差 3%+；标普/纳指/费半三条同时"尾部上勾"）。铺满画出来=
+     * 尾部断层上勾。防线：美股组在收盘/盘前态，序列末点 close 与当前报价
+     * （q 缓存）偏差 >2% → 判 failed（不画、不固化缓存）。必须放在 v310
+     * 尾点校准**之前**（校准会反向改报价）。纯盘前个股走 ext 段，其末点=
+     * 盘前最新价=报价，天然放行；rate/fx 组（24h）不在此校验范围。 */
+    try {
+      const _aPf = U.get(key);
+      const _phPf = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
+      if (!r.failed && !r.synthetic && _aPf && (_aPf.grp === 'us' || _aPf.grp === 'usstock')
+          && (_phPf === 'pre' || _phPf === 'post' || _cacheOK)
+          && r.points && r.points.length > 8) {
+        const _lastPf = r.points[r.points.length - 1];
+        const _qPf = (cache.get('q:' + key) || {}).d;
+        if (_lastPf && _lastPf.close > 0 && _qPf && _qPf.price > 0) {
+          const _dev = Math.abs(_lastPf.close - _qPf.price) / _qPf.price;
+          if (_dev > 0.02) {
+            r = Object.assign({}, r, { failed: true,
+              error: 'preflight mixed series (last ' + _lastPf.close.toFixed(0)
+                   + ' vs quote ' + _qPf.price.toFixed(0) + ' ' + (_dev * 100).toFixed(1) + '%)' });
+          }
+        }
+      }
+    } catch (ePf) { /* 防线异常不拦正常数据 */ }
     /* v656：缓存已在函数开头「休市优先」处理；此处不再兜底——
      * 盘中 failed 保持 failed（禁用缓存，避免误导），休市无缓存时才走到这里实时取。 */
     /* v346【源末尾孤立坏点清洗】外盘分钟线偶发在最后一根塞一个跨合约 /
