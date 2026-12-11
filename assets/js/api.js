@@ -5776,6 +5776,18 @@
     emHistReset() { status.emHistFails = 0; status.emHistCool = 0; status.emHis = 'unknown'; }, flash, news, newsSoft, optionChain, usOptionChain, cboeOptionChain, sinaOptionChain, sinaOptionMin,
     probeSources, altTickers, bnJSON, cboeQuote, cboeMinutes, cboeDaily,
     cachedQuote,
+    /* 【v734 缩略图秒开】只读、零网络：返回**已通过校验**的上一场次完整分时缓存
+     * （readMinCache 内含 0.6 完整度闸 + v733 minPtsSane 内容闸）。盘中直接 null，
+     * 与 intraday 同口径（盘中绝不发缓存）。缩略图首屏用它即时上屏，网络刷新照旧
+     * 在后台进行——解决「打开全是黑占位、等很久才有图」。 */
+    peekIntraday(key) {
+      try {
+        if (!w.Session) return null;
+        const ph = ((w.Session.state(key) || {}).phase) || '';
+        if (ph === 'regular' || ph === 'reg') return null;
+        return readMinCache(key);
+      } catch (e) { return null; }
+    },
     /* v286：行情可信白名单与校验器（供回归测试 / 外部校验复用） */
     REAL_SOURCES, trusted, finalize
   };
