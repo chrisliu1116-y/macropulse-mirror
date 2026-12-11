@@ -3990,7 +3990,10 @@
       if (Object.keys(data).length) {
         const _ltMap = {};
         for (const kk in snapLT) _ltMap[kk] = snapLT[kk];
-        store.set(SPARK_SNAP_KEY, { at: now, data, n: ns, lt: _ltMap });
+        /* v744：写快照改异步——store.set 内部 JSON.stringify 一个 80 品种的快照对象，
+         * 同步执行会卡住主线程；改 setTimeout(0) 让出当前 tick，错开 thumb-done 收尾。
+         * 体积已由 ≤70 点降采样约束（约几十 KB），非异常偏大。 */
+        setTimeout(() => { try { store.set(SPARK_SNAP_KEY, { at: now, data, n: ns, lt: _ltMap }); } catch (e) {} }, 0);
         _snapLT = _ltMap;
       }
     } catch (e) {}
@@ -4213,10 +4216,17 @@
       const k = keys[i++];
       Promise.resolve(loadMkSpark(k)).then(next, next);
     };
-    /* v735：安全模式下并发 8→3（削启动请求风暴——历次崩溃都集中在打开后 30~60s，
-     * 即队列满速跑动的窗口；轻载让 APP 先可用，根因定位不中断）。 */
-    const CONC = MP_SAFE ? 3 : 8;
-    for (let n = 0; n < Math.min(CONC, keys.length); n++) next();
+    /* v744：并发 8→4 且 rAF 每帧 2 个分批启动——削「thumb-done 瞬间批量重绘/批量取数」
+     * 对 WebView158 GPU 管线的瞬时冲击（OPPO 闪退高度集中在队列跑完窗口）。 */
+    const CONC = MP_SAFE ? 2 : 4;
+    const cap = Math.min(CONC, keys.length);
+    let launched = 0;
+    const kick = () => {
+      const n = Math.min(2, cap - launched);
+      for (let j = 0; j < n; j++) { launched++; next(); }
+      if (launched < cap) requestAnimationFrame(kick);
+    };
+    kick();
   }
 
   function renderMarket() {
@@ -11244,6 +11254,14 @@
     catch (e) { return false; }
   })();
 
+  /* v743 壳内诊断：boot 之前采样 localStorage 与 UA（冷启动缓存是否还在的判据） */
+  w.__mpDiag = {
+    ver: '',
+    uaShell: /MacroPulseShell/.test(navigator.userAgent),
+    cacheAX: (function () { try { return (localStorage.getItem('mp_min_cache_v3:AX') || '').length; } catch (e) { return -1; } })(),
+    at: Date.now()
+  };
+
   function boot() {
     markPhase('boot');
     /* v457【时间bug污染缓存一次性清理】 Worker 时区bug曾把新闻 ts 推后8小时（未来时间），
@@ -11866,8 +11884,46 @@
     });
   }
 
+  /* v743 壳内诊断条：手机肉眼可见的 4 项状态，用于一锤定音「A股 WiFi 拿不到」 */
+  function renderShellDiag() {
+    try {
+      if (!w.__mpDiag || !w.__mpDiag.uaShell) return;
+      let el = $('#mpShellDiag');
+      if (!el) {
+        el = d.createElement('div');
+        el.id = 'mpShellDiag';
+        el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99999;background:rgba(10,14,21,.94);color:#9fb0c3;font:11px/1.5 monospace;padding:8px 10px;border-radius:8px;max-width:94vw;white-space:pre-wrap;word-break:break-all;';
+        d.body.appendChild(el);
+      }
+      const refresh = async () => {
+        let ver = w.__mpDiag.ver;
+        try {
+          const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
+          const m = /macro-pulse-(v\d+)/.exec(t || '');
+          if (m) { ver = m[1]; w.__mpDiag.ver = ver; }
+        } catch (e) {}
+        let line = '…';
+        try {
+          const t0 = Date.now();
+          const r = await w.API.intraday('AX');
+          const f = (w.__mpDiagFetch && w.__mpDiagFetch.lastA) ? w.__mpDiagFetch.lastA() : null;
+          line = (r && r.src ? ('src=' + r.src) : 'fail') + ' ' + (Date.now() - t0) + 'ms'
+               + (f ? ('  通道=' + f.ch + ' ' + f.ms + 'ms ' + (f.ok ? ('HTTP' + f.code) : (f.err || f.code))) : '');
+        } catch (e) { line = 'ERR ' + String((e && e.message) || e); }
+        el.textContent = '版本=' + (ver || '?')
+          + '\n壳UA=' + (w.__mpDiag.uaShell ? 'Y' : 'N')
+          + '\n启动cacheAX=' + w.__mpDiag.cacheAX + '字节'
+          + '\nA股:' + line
+          + '\n(点我重测)';
+      };
+      el.onclick = refresh;
+      refresh();
+    } catch (e) {}
+  }
+
   const _start = () => {
     boot(); initEffectBar();
+    setTimeout(renderShellDiag, 2500);
     /* v358：启动 1.2s 后后台预热 VIX 的 CNBC 报价 + 1D 分钟线（仅 2 个请求，
      * 与东财无关、不影响行情风控）；点进 VIX 详情时直接命中缓存，不再等冷启动。 */
     setTimeout(() => { try { w.API && w.API.warmVix && w.API.warmVix(); } catch (e) {} }, 1200);
