@@ -5251,7 +5251,9 @@
    * 便于周末/跨会话直读；7 天过期保护避免陈旧数据长期挂着。
    * 只在实时源全部失败（r.failed）时启用，成功时永远走实时，不影响正常链路。 */
   const MIN_CACHE_MAX_AGE = 7 * 24 * 3600 * 1000;
-  function minCacheKey(key) { return 'mp_min_cache_v1:' + key; }
+  /* v724：键升 v2 —— 旧 v1 缓存里缺 sess 品种的 full 恒为 1（闸失效期间写入，
+   * 无法区分真假完整），整体作废；修复后首次竞速写入的 v2 缓存带正确 full。 */
+  function minCacheKey(key) { return 'mp_min_cache_v2:' + key; }
   function readMinCache(key) {
     try {
       const raw = (w.localStorage && localStorage.getItem(minCacheKey(key)));
@@ -5280,10 +5282,17 @@
         const _reg = r.points.filter(p => p.seg === 'reg');
         if (_reg.length >= 15) _cachePts = _reg;
       }
-      /* 完整度 = 实际点数 / 全天格数（用 Session.fullMinutes + 点间隔估算） */
+      /* 完整度 = 实际点数 / 全天格数（用 Session.fullMinutes + 点间隔估算）
+       * 【v724 桶B·缓存完整性闸失效根因】sk 之前只读 a.sess——美股指数
+       * （SPX/NDX/SOX/DJI）定义里没有 sess 字段（靠 GROUPS['us'].session 回退），
+       * sk=undefined → fullMinutes(undefined)=0 → total=0 → _full 恒为初始值 1，
+       * 盘中快照（如 FOMC 决议前 01:30 只存半场）在收盘后被 0.6 完整性闸放行，
+       * 直接当「完整上一场」返回——用户 12-11 实测四张美股指数分时全部截断在
+       * 01:30。这里补与 api.js:296 / app.js sparkSnap 同款 grp 回退，全库对齐。 */
       let _full = 1;
       try {
-        const a = U.get(key); const sk = a && a.sess;
+        const a = U.get(key);
+        const sk = (a && a.sess) || (a && U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
         const total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sk) : 0;
         if (total > 0 && _cachePts.length > 1) {
           const gran = Math.max(1, Math.round((_cachePts[_cachePts.length-1].time - _cachePts[0].time) / 60 / (_cachePts.length-1)));
