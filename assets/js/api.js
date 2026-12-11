@@ -135,7 +135,25 @@
     /* v379：腾讯分时（tag='tx'）正常 ~200ms，9s 等待太长 → 3.5s；其余源维持 9s */
     const timer = setTimeout(() => ctrl.abort(), tag === 'tx' ? 5000 : 9000);  /* v384: 3.5s→5s 弱网容错 */
     try {
-      const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store',
+      /* 【v742 壳内 WiFi 数据修复·getJSON 版】A股分时 txMinute 走 getJSON 直连
+       * web.ifzq.gtimg.cn，不经过 proxyText——壳内（WebView158 网络栈）在部分 WiFi
+       * 下直连 CN 源失败，浏览器（Chrome 栈）却通。壳内统一改走同源 /__proxy
+       * （与页面同源、WiFi 可达），直连仅兜底。 */
+      let res;
+      if (/MacroPulseShell/.test(navigator.userAgent)) {
+        try {
+          res = await fetch('/__proxy?u=' + encodeURIComponent(url),
+            { signal: ctrl.signal, cache: 'no-store' });
+        } catch (eProxy) { res = null; }
+        if (res && res.ok) {
+          const d = await res.json();
+          cache.set(url, { t: now, d });
+          if (tag) status[tag] = 'ok';
+          status.lastOk = now;
+          return d;
+        }
+      }
+      res = await fetch(url, { signal: ctrl.signal, cache: 'no-store',
         headers: { 'User-Agent': (w.navigator && w.navigator.userAgent) || 'Mozilla/5.0' } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const d = await res.json();
