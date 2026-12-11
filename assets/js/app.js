@@ -3860,7 +3860,9 @@
    * （用户 12-11 20:50 实测：缩略图尾部上勾=FOMC 决议前反弹段被截断数据铺满
    * 拉伸，详情图已自愈为完整场次），无法甄别，整体作废；打开后走占位→竞速
    * 拉完整场次→重写新快照，首屏秒开特性随后恢复。 */
-  const SPARK_SNAP_KEY = 'mm_khdhx_ttft_x2';
+  /* v731：快照键升 l9 —— v729 事故期间写入的 x8 快照里 ns[k] 可能已是对象
+   * {lt}（loadSparkSnap 会把对象当 fullN → NaN 塌缩），无法甄别，整体作废。 */
+  const SPARK_SNAP_KEY = 'mm_b3xp_quiet_n9';
   /* v729：每品种缩略图数据的「末点时间」（快照同存）——盘中硬闸用：
    * regular 状态下末点日期≠今天的数据（昨场次/混合序列，无论从缓存、快照
    * 还是失败退避冷却哪条缝漏出来）一律占位，不画旧曲线。 */
@@ -3888,7 +3890,7 @@
         _mkSpark.set(k, v);
         if (ns[k]) _mkSparkN.set(k, ns[k]);
         /* v729：快照带末点时间，盘中硬闸用 */
-        if (ns[k] && ns[k].lt) _mkSparkLastT.set(k, ns[k].lt);
+        if (snap.lt && snap.lt[k]) _mkSparkLastT.set(k, snap.lt[k]);
         /* v221：快照只是「首屏秒开」用的旧数据，必须标记成 stale，
          * 让 loadMkSpark 仍然去拉真实分时。原来靠 `vals === undefined` 判断，
          * 快照一填进去就再也不会请求 —— 盘中一直拿昨天的全天曲线，
@@ -3901,6 +3903,9 @@
     });
     return n > 0;
   }
+  /* v731：当前内存中的 lastT 快照引用（节流 60s 内多次调用不丢） */
+  let _snapLT = {};
+  function _snapLTRef() { return _snapLT; }
   function saveSparkSnap() {
     try {
       const now = Date.now();
@@ -3910,6 +3915,7 @@
       if (now - sparkSnapT < 60000) return;   // 节流 60 秒
       sparkSnapT = now;
       const data = {}, ns = {};
+      const snapLT = _snapLTRef();
       _mkSpark.forEach((v, k) => {
         if (!Array.isArray(v)) return;
         /* v715【降采样】缩略图仅 68px 宽，200+ 点已远超像素密度：隔点取样即可，
@@ -3917,11 +3923,19 @@
         data[k] = v.length > 60 ? v.filter((_, i) => (i % 2) === 0 || i === v.length - 1) : v;
         const n = _mkSparkN.get(k);
         if (n) ns[k] = n;
-        /* v729：末点时间一并入快照 */
+        /* v731【修 v729 结构事故】：v729 曾把 lastT 塞进 ns[k]（缺 N 时 ns[k]={lt}
+         * 对象）→ loadSparkSnap 把对象当 fullN → mkSparkSVG 的 Math.max 产生 NaN
+         * → SVG path 全 NaN → 缩略图塌缩成一点（用户 23:01 实测 A股/港股全线
+         * 异常）。lastT 改存快照顶层独立字段 snapLT，ns[k] 恒为数字 N。 */
         const lt = _mkSparkLastT.get(k);
-        if (lt) { if (!ns[k]) ns[k] = {}; ns[k].lt = lt; }
+        if (lt) snapLT[k] = lt;
       });
-      if (Object.keys(data).length) store.set(SPARK_SNAP_KEY, { at: now, data, n: ns });
+      if (Object.keys(data).length) {
+        const _ltMap = {};
+        for (const kk in snapLT) _ltMap[kk] = snapLT[kk];
+        store.set(SPARK_SNAP_KEY, { at: now, data, n: ns, lt: _ltMap });
+        _snapLT = _ltMap;
+      }
     } catch (e) {}
   }
   /* v284：失败退避改成「次数越多等越久」。
