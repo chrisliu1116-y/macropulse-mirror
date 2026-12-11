@@ -100,6 +100,19 @@
         .catch(e => { clearTimeout(timer); _workerDead = true; reject(e); });
     });
   }
+  /* v743 诊断：记录每次取数通道/耗时/状态，供壳内诊断条真机定位「A股 WiFi 拿不到」 */
+  w.__mpDiagFetch = {
+    list: [],
+    push(o) { this.list.push(o); if (this.list.length > 60) this.list.shift(); },
+    lastA() {
+      for (let i = this.list.length - 1; i >= 0; i--) {
+        const x = this.list[i];
+        if (/AX|gtimg|ifzq|sh000001|sz399|hs300|kc50|cyb/i.test(x.url || '')) return x;
+      }
+      return null;
+    }
+  };
+
   async function proxyFetch(target, opts) {
     const q = encodeURIComponent(target);
     const o = Object.assign({ cache: 'no-store' }, opts || {});
@@ -141,21 +154,29 @@
        * （与页面同源、WiFi 可达），直连仅兜底。 */
       let res;
       if (/MacroPulseShell/.test(navigator.userAgent)) {
+        let _t0 = Date.now();
         try {
           res = await fetch('/__proxy?u=' + encodeURIComponent(url),
             { signal: ctrl.signal, cache: 'no-store' });
-        } catch (eProxy) { res = null; }
+        } catch (eProxy) {
+          w.__mpDiagFetch.push({ url, ch: 'proxy', ms: Date.now() - _t0, ok: false, err: String((eProxy && eProxy.message) || eProxy) });
+          res = null;
+        }
         if (res && res.ok) {
           const d = await res.json();
           cache.set(url, { t: now, d });
           if (tag) status[tag] = 'ok';
           status.lastOk = now;
+          w.__mpDiagFetch.push({ url, ch: 'proxy', ms: Date.now() - _t0, ok: true, code: res.status });
           return d;
+        } else if (res) {
+          w.__mpDiagFetch.push({ url, ch: 'proxy', ms: Date.now() - _t0, ok: false, code: res.status });
         }
       }
+      let _t1 = Date.now();
       res = await fetch(url, { signal: ctrl.signal, cache: 'no-store',
         headers: { 'User-Agent': (w.navigator && w.navigator.userAgent) || 'Mozilla/5.0' } });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) { w.__mpDiagFetch.push({ url, ch: 'direct', ms: Date.now() - _t1, ok: false, code: res.status }); throw new Error('HTTP ' + res.status); }
       const d = await res.json();
       cache.set(url, { t: now, d });
       if (cache.size > 400) { // 批量报价的 URL 带时间戳，避免缓存无限膨胀
@@ -164,8 +185,10 @@
       }
       if (tag) status[tag] = 'ok';
       status.lastOk = now;
+      w.__mpDiagFetch.push({ url, ch: 'direct', ms: Date.now() - _t1, ok: true, code: res.status });
       return d;
     } catch (e) {
+      w.__mpDiagFetch.push({ url, ch: 'direct', ms: Date.now() - (_t1 || 0), ok: false, err: String((e && e.message) || e) });
       if (tag) status[tag] = 'fail';
       status.lastErr = (e && e.message) || 'network';
       throw e;
@@ -1172,10 +1195,12 @@
      * 说明同源通道可达。故壳内（MacroPulseShell UA）一律**优先同源 /__proxy**，
      * 直连仅作兜底。这样 A股（腾讯/新浪）数据与页面同源同栈，WiFi 下必通。 */
     if (/MacroPulseShell/.test(navigator.userAgent)) {
+      let _t0 = Date.now();
       try {
         const r = await fetch('/__proxy?u=' + encodeURIComponent(target), { cache: 'no-store' });
-        if (r.ok) return await r.text();
-      } catch (e) { /* 落直连 */ }
+        if (r.ok) { w.__mpDiagFetch.push({ url: target, ch: 'proxy', ms: Date.now() - _t0, ok: true, code: r.status }); return await r.text(); }
+        w.__mpDiagFetch.push({ url: target, ch: 'proxy', ms: Date.now() - _t0, ok: false, code: r.status });
+      } catch (e) { w.__mpDiagFetch.push({ url: target, ch: 'proxy', ms: Date.now() - _t0, ok: false, err: String((e && e.message) || e) }); }
     }
     /* v311【关键回退】原生桥（curl/Java）返回空或失败时，**先尝试直连**：
      * Node 无 CORS、腾讯/币安等浏览器 CORS:* 都可直接 fetch；此前直接落代理，
