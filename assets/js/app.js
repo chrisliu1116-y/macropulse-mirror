@@ -3855,7 +3855,12 @@
    * closed 不校验——收盘后看上一场本就合理），被当可信画上并清掉 stale，
    * 从此永不重试 → 开盘后缩略图停在昨天。10 分钟强制重拉兜底所有这类死角。 */
   const _mkSparkAt = new Map();
-  const SPARK_SNAP_KEY = 'mm_spark_snap_v1';
+  /* v725：快照键升 x2 —— 与 v724 分时缓存 v1→v2 换代对齐。x1 快照里有一批
+   * 「完整性闸失效期（美股指数等无 sess 品种 full 恒 1）拉到的截断分时」
+   * （用户 12-11 20:50 实测：缩略图尾部上勾=FOMC 决议前反弹段被截断数据铺满
+   * 拉伸，详情图已自愈为完整场次），无法甄别，整体作废；打开后走占位→竞速
+   * 拉完整场次→重写新快照，首屏秒开特性随后恢复。 */
+  const SPARK_SNAP_KEY = 'mm_khdhx_ttft_x2';
   let sparkSnapT = 0;
   function loadSparkSnap() {
     let snap = null;
