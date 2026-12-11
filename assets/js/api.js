@@ -4632,8 +4632,8 @@
             /* 【v740 新鲜度闸】盘中末点滞后 >20min = 源在发陈旧骨架，视同失败
              * 落腾讯，不再把「停在过去」的截断线画成缩略图（01:41 实测 SOX/DJI
              * 只有 10% 宽、SPX/NDX 却是 26% 正常宽——同屏进度不一的根因）。 */
-            const _lag = lastPtLagMin(a, ep);
-            if (ep.length >= _bgMb30 && uniq.size > 3 && _lag <= 20) {
+            const _lag = liveLagMin(a, ep);
+            if (ep.length >= _bgMb30 && uniq.size > 3 && _lag <= 25) {
               return { points: ep, preClose: et.preClose || ep[0].close, synthetic: false, src: 'em' };
             }
           }
@@ -4683,8 +4683,8 @@
           const uniq = new Set(ep.map(p => p.close));
           /* 【v740 新鲜度闸·前台同标准】盘中末点滞后 >20min = 陈旧骨架，
            * 视同失败让竞速继续（美股组全挂后落 cnbc 直达，拿到的是新鲜逐分钟）。 */
-          const _lagFg = lastPtLagMin(a, ep);
-          if (ep.length >= _mb30() && uniq.size > 3 && _lagFg <= 20) {
+          const _lagFg = liveLagMin(a, ep);
+          if (ep.length >= _mb30() && uniq.size > 3 && _lagFg <= 25) {
             return { points: ep, preClose: et.preClose || ep[0].close, synthetic: false, src: 'em' };
           }
         }
@@ -5275,27 +5275,24 @@
    * 两副面孔，用户 12-11 21:16 实测费半缩略图上勾）；v726 起美股组兜底不再
    * 固化缓存，但已写坏的 v2 条目无法甄别，整体作废；v3 缓存只会有东财口径。 */
   function minCacheKey(key) { return 'mp_min_cache_v3:' + key; }
-  /* 【v740 盘中新鲜度判据】盘中(regular)序列末点的「交易所当地钟面」滞后当前
-   * 当地钟面超过 lagMin 分钟 → 源在发陈旧/截断数据（用户 01:41 实测：费半/道指
-   * 盘中缩略图只有 40 根、停在开盘后 39 分钟，滞后 1 小时——东财对部分代码
-   * 发滞后整场骨架）。24h/无固定时段品种返回 0（不校验）。 */
-  function lastPtLagMin(a, pts) {
+  /* 【v740 盘中新鲜度判据 · v740b 重写】不再做任何钟面/时区换算——
+   * 东财伪 UTC 的钟面语义各源不一（实测美股=北京钟面、且场次跨零点），
+   * 「当地钟面对比」必然算错（SOX 滞后 174 分钟被判 -N 放行）。
+   * 改用**结构性判据**：已开盘分钟数（复用 minBarsForSession 内部逻辑，
+   * full=1e6 只取 elapsed）− 序列首尾跨度（分钟）。两者同属「交易时段内
+   * 的分钟坐标」，天然免疫时区与跨零点：
+   *   新鲜序列 lag ≈ 0~5（5 分钟粒度源）；滞后骨架 lag 上百。
+   * 仅 regular（盘中）态调用；24h/休市返回 0 不校验。 */
+  function liveLagMin(a, pts) {
     try {
-      if (!pts || !pts.length) return 0;
+      if (!pts || pts.length < 2) return 0;
       const type = (a && a.sess) || (a && U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
       const cfg = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[type] : null;
-      if (!cfg || !cfg.tz || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return 0;
-      const last = pts[pts.length - 1];
-      if (!last || !last.time) return 0;
-      /* 伪UTC 语义：time 的 UTC 钟面 = 交易所当地钟面 */
-      const wall = new Date(last.time * 1000).toISOString().slice(11, 16);
-      const lastMin = (+wall.slice(0, 2)) * 60 + (+wall.slice(3, 5));
-      const fmt = new Intl.DateTimeFormat('en-GB', {
-        timeZone: cfg.tz, hour: '2-digit', minute: '2-digit', hour12: false
-      });
-      const sNow = fmt.format(new Date());
-      const nowMin = (+sNow.slice(0, 2)) * 60 + (+sNow.slice(3, 5));
-      return nowMin - lastMin;   // 常规时段不跨当地午夜，直接相减
+      if (!cfg || !cfg.segs || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return 0;
+      const expected = minBarsForSession(a, 1000000, 0);
+      if (expected > 500000) return 0;                       // 休市：minBars 回落 full，不校验
+      const span = (pts[pts.length - 1].time - pts[0].time) / 60;
+      return expected - span;
     } catch (e) { return 0; }
   }
   /* 【v733 数据合理性闸 · 缓存/竞速统一】只看写入时算的 full 不够——full 本身
@@ -5475,9 +5472,9 @@
      * （不画陈旧线、不固化缓存）。详情与缩略图同标准。 */
     try {
       const _phFr = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
-      if (!r.failed && !r.synthetic && (_phFr === 'regular' || _phFr === 'reg' || _phFr === 'pre' || _phFr === 'post')
+      if (!r.failed && !r.synthetic && (_phFr === 'regular' || _phFr === 'reg')
           && r.points && r.points.length > 5) {
-        const _lagFr = lastPtLagMin(U.get(key), r.points);
+        const _lagFr = liveLagMin(U.get(key), r.points);
         if (_lagFr > 25) {
           r = Object.assign({}, r, { failed: true,
             error: 'stale live series (last pt lag ' + _lagFr + 'min, v740)' });
