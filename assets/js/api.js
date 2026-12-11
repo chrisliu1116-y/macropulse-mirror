@@ -5387,6 +5387,29 @@
         r = Object.assign({}, r, { failed: true, error: 'stale session (prev day)' });
       }
     } catch (eStale) { /* 校验异常不拦正常数据 */ }
+    /* 【v728 盘前段截断 · 口径统一】东财 trends2 在美股盘前时段返回的是
+     * 「昨日常规段 + 今日盘前段」**真实拼接**（费半盘前反弹 +4.92% 实测，
+     * 且东财 quote 同步切盘前口径 → v727 偏差防线放行）——但产品口径是
+     * 「指数只显示正式盘分时」（顶部说明 + 用户 12-11 口径「缩略图不显示
+     * 盘前盘后的」）。盘前段与常规段之间有 ≥4 小时时间空洞（常规段收
+     * 05:00 / 盘前段起 17:00 北京），第一个 >60min 空洞处切断、保留前段
+     * （=纯常规段）。详情/缩略图/「全天涨跌幅」口径统一回收盘口径。
+     * 必须在 v727 偏差防线之前（截断后末点=常规收盘=报价，防线自然放行）。 */
+    try {
+      const _aTr = U.get(key);
+      const _phTr = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
+      if (!r.failed && !r.synthetic && _aTr && (_aTr.grp === 'us' || _aTr.grp === 'usstock')
+          && (_phTr === 'pre' || _phTr === 'post') && r.points && r.points.length > 40) {
+        let cut = -1;
+        for (let i = 1; i < r.points.length; i++) {
+          if (r.points[i].time - r.points[i - 1].time > 3600) { cut = i; break; }
+        }
+        if (cut > 30 && cut < r.points.length) {
+          r = Object.assign({}, r, { points: r.points.slice(0, cut),
+            note: 'pre-market tail trimmed (v728)' });
+        }
+      }
+    } catch (eTr) { /* 截断异常不拦正常数据 */ }
     /* 【v727 盘前混合数据防线 · 用户 12-11 21:42 实锤】东财 trends2 在美股
      * 盘前时段（北京 17:00-22:30，ET 04:00-09:30）给**指数**返回「上一场次
      * 时间骨架 + 今日盘前名义价」的混合序列：时间戳是昨天的、价格混入今天
