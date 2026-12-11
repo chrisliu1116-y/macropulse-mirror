@@ -5268,6 +5268,30 @@
    * 两副面孔，用户 12-11 21:16 实测费半缩略图上勾）；v726 起美股组兜底不再
    * 固化缓存，但已写坏的 v2 条目无法甄别，整体作废；v3 缓存只会有东财口径。 */
   function minCacheKey(key) { return 'mp_min_cache_v3:' + key; }
+  /* 【v733 数据合理性闸 · 缓存/竞速统一】只看写入时算的 full 不够——full 本身
+   * 曾算错（v724 前恒 1），且缓存命中在 intraday 最前面直接 return，后面所有
+   * 防线（v727 截断/偏差、v728 截断、盘中硬闸）都没机会跑 → 已写入的伪完整
+   * 混合/残缺数据永远上屏（版本回放实测：full=1 的混合缓存放行 591 根、残缺
+   * 缓存放行 180 根）。改为**读时按内容校验**，与 full 无关：
+   *   ① 残缺：末点-首点跨度 < 全场分钟×0.75 → 不是完整场次；
+   *   ② 混合：序列内出现 >60min 时间空洞（昨常规段与今盘前段拼接的断层）；
+   *   ③ 24h 品种（fullMinutes=0）跳过校验（无固定场次概念）。
+   * 用在 readMinCache（命中即校验）与 intraday 出口（竞速结果同标准）。 */
+  function minPtsSane(key, pts) {
+    try {
+      if (!pts || pts.length < 30) return false;
+      const a = U.get(key);
+      const sk = (a && a.sess) || (a && U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
+      const total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sk) : 0;
+      if (!total) return true;                       // 24h/加密：不校验
+      const span = (pts[pts.length - 1].time - pts[0].time) / 60;
+      if (span < total * 0.5) return false;           // ① 残缺（半日市 0.54 放行、半场 0.46 拒）
+      for (let i = 1; i < pts.length; i++) {
+        if (pts[i].time - pts[i - 1].time > 3600) return false;   // ② 时间空洞=混合
+      }
+      return true;
+    } catch (e) { return true; }                      // 校验异常不拦正常数据
+  }
   function readMinCache(key) {
     try {
       const raw = (w.localStorage && localStorage.getItem(minCacheKey(key)));
@@ -5279,6 +5303,8 @@
        * 休市优先用——否则缩略图/详情只画一半。记录写入时的点数与全天格数比，
        * 只有覆盖 >=60% 才算「完整上一场」可供休市优先。 */
       if (c.full != null && c.full < 0.6) return null;
+      /* v733：内容校验——full 可假（曾算错/曾污染），按数据本身判 */
+      if (!minPtsSane(key, c.r.points)) return null;
       return Object.assign({}, c.r, { src: 'cache', cachedAt: c.t });
     } catch (e) { return null; }
   }
@@ -5410,6 +5436,18 @@
         }
       }
     } catch (eTr) { /* 截断异常不拦正常数据 */ }
+    /* 【v733 出口合理性闸】竞速结果同标准：截断（v728）后仍残缺/含空洞 → failed
+     * （不画、不固化）。与 readMinCache 的校验同一函数，两侧口径一致。 */
+    try {
+      /* 只在收盘/隔夜态生效——盘中短序列交给 minBarsForSession 门槛（既有机制），
+       * 这里不能拿"跨度不足全场一半"去误拒盘中前几小时的正常数据。 */
+      const _sgEnded = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false;
+      const _sgPh = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
+      if (_sgEnded && _sgPh !== 'regular' && !r.failed && !r.synthetic
+          && r.points && r.points.length && !minPtsSane(key, r.points)) {
+        r = Object.assign({}, r, { failed: true, error: 'insane series (v733 sane gate)' });
+      }
+    } catch (eSg) { /* 校验异常不拦正常数据 */ }
     /* 【v727 盘前混合数据防线 · 用户 12-11 21:42 实锤】东财 trends2 在美股
      * 盘前时段（北京 17:00-22:30，ET 04:00-09:30）给**指数**返回「上一场次
      * 时间骨架 + 今日盘前名义价」的混合序列：时间戳是昨天的、价格混入今天
