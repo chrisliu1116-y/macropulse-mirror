@@ -1089,8 +1089,10 @@ body.light .run-tag.exp{color:#b4530c;background:#fff3e6;border-color:rgba(180,8
 .mk-sp.down{color:var(--down)}
 .mk-sp.flat{color:var(--flat)}
 .mk-sp-ph{flex:0 0 68px;width:68px;height:30px;align-self:center;border-radius:4px;background:var(--wash)}
-.mk-row.no-sp .mk-sp,.mk-row.no-sp .mk-sp-ph{display:none}
-.mk-row.no-sp .mk-l{flex:1 1 auto}
+/* v758：no-sp 类实际加在 #marketBody 容器上（renderMarket body.classList.toggle），
+ * 原选择器 .mk-row.no-sp 匹配不到导致「分时预览关不掉」。补容器级后代选择器。 */
+.mk-row.no-sp .mk-sp,.mk-row.no-sp .mk-sp-ph,#marketBody.no-sp .mk-sp,#marketBody.no-sp .mk-sp-ph{display:none}
+.mk-row.no-sp .mk-l,#marketBody.no-sp .mk-l{flex:1 1 auto}
 
 .mkt-bar{
   position:sticky;top:var(--topH,86px);z-index:39;
