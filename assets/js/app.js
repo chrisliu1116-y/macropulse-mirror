@@ -653,7 +653,8 @@
     queue: new Set(),
     async refresh(keys, force) {
       markTask('QuoteHub刷新');
-      keys.forEach(k => { const c = this.cache[k]; if (c) paintQuote(k, c); });
+      /* v763：批量重绘改 rAF 分片（每帧 12），削同步 DOM 尖峰 */
+      _paintBatch(keys);
       /* force：行情页高频轮询用，不等 25 秒 TTL 直接拉最新。 */
       const need = force ? keys.slice() : keys.filter(k => {
         const c = this.cache[k];
@@ -669,10 +670,10 @@
           const batch = Array.from(this.queue).slice(0, 60);
           batch.forEach(k => this.queue.delete(k));
           const res = await w.API.batchQuote(batch);
-          Object.keys(res).forEach(k => {
-            this.cache[k] = res[k];
-            paintQuote(k, res[k]);
-          });
+          /* v763：先同步写缓存（快），DOM 重绘改分片 */
+          const rk = Object.keys(res);
+          rk.forEach(k => { this.cache[k] = res[k]; });
+          _paintBatch(rk);
         }
         saveQuoteSnap();
       } catch (e) { /* ignore */ }
@@ -682,10 +683,46 @@
      * 让「延迟」标记能在价格停止更新后自己出现，而不是等下一次整页重绘。 */
     repaintAll() {
       markTask('QuoteHub.repaintAll');
-      Object.keys(this.cache).forEach(k => paintQuote(k, this.cache[k]));
+      /* v763：批量重绘改 rAF 分片 */
+      _paintBatch(Object.keys(this.cache));
     },
     get(k) { return this.cache[k]; }
   };
+
+  /* v763：行情 DOM 索引缓存——renderMarket 重建后一次构建 Map<key,{qp,qpx,qrow}>，
+   * paintQuote 直接取节点，消灭每品种 3 次全文档 querySelectorAll（真机 12.9s 阻塞根因）。 */
+  let _quoteIdx = new Map();
+  function _buildQuoteIdx() {
+    _quoteIdx = new Map();
+    const body = $('#marketBody');
+    if (!body) return;
+    body.querySelectorAll('.qp[data-k], .qpx[data-k], .qrow[data-k]').forEach(el => {
+      const k = el.dataset.k;
+      if (!k) return;
+      let e = _quoteIdx.get(k);
+      if (!e) { e = { qp: [], qpx: [], qrow: [] }; _quoteIdx.set(k, e); }
+      if (el.classList.contains('qp')) e.qp.push(el);
+      else if (el.classList.contains('qpx')) e.qpx.push(el);
+      else if (el.classList.contains('qrow')) e.qrow.push(el);
+    });
+  }
+  /* v763：批量 paintQuote rAF 分片（每帧 12 品种），削同步 DOM 更新尖峰 */
+  function _paintBatch(keysArr, perFrame) {
+    const pf = perFrame || 12;
+    if (!keysArr || !keysArr.length) return;
+    let i = 0;
+    const step = () => {
+      const end = Math.min(i + pf, keysArr.length);
+      for (; i < end; i++) {
+        try { paintQuote(keysArr[i], QuoteHub.get(keysArr[i])); } catch (e) {}
+      }
+      if (i < keysArr.length) {
+        if (w.requestAnimationFrame) w.requestAnimationFrame(step);
+        else setTimeout(step, 16);
+      }
+    };
+    step();
+  }
 
   function paintQuote(k, q) {
     if (!q || q.price == null) return;
@@ -699,7 +736,10 @@
      * 现在：>3 分钟没更新 → 标「延迟」（比「上次」更明确，且会随时间自动出现）。 */
     const age = q.at ? (Date.now() - q.at) : 0;
     const stale = age > 180000;
-    $$(`.qp[data-k="${cssq(k)}"]`).forEach(el => {
+    /* v763：优先走索引缓存（0 次 querySelectorAll），未建索引时降级回全文档查询 */
+    const _idx = _quoteIdx.get(k);
+    const qpEls = _idx ? _idx.qp : $$(`.qp[data-k="${cssq(k)}"]`);
+    qpEls.forEach(el => {
       el.textContent = U.changeLabel(k, q);
       /* v241【关键 bug】原来只清 up/down，忘了清 snap ——
        * 实时报价回来后 class 仍是 "qp snap up"，.qp.snap::after 继续显示「上次」，
@@ -719,7 +759,8 @@
         + (!_closedNow && (q.snapped || stale) ? (stale ? ' snap-old' : ' snap') : '');
       el.title = stale ? ('上次更新 ' + hhmm(q.at) + '（已 ' + Math.round(age / 60000) + ' 分钟未刷新）') : '';
     });
-    $$(`.qpx[data-k="${cssq(k)}"]`).forEach(el => { el.textContent = U.fmt(k, q.price); });
+    const qpxEls = _idx ? _idx.qpx : $$(`.qpx[data-k="${cssq(k)}"]`);
+    qpxEls.forEach(el => { el.textContent = U.fmt(k, q.price); });
     /* 暗盘价先到、主报价后到时，基差会是空的；这里补算一次，
      * 否则用户看到的永远是「暗盘 20.00」而没有对比。 */
     const altNow = S.alt[k];
@@ -731,7 +772,8 @@
         if (Math.abs(sp) <= 8) { altNow.spread = sp; patchAlt(k); }
       }
     }
-    $$(`.qrow[data-k="${cssq(k)}"]`).forEach(el => {
+    const qrowEls = _idx ? _idx.qrow : $$(`.qrow[data-k="${cssq(k)}"]`);
+    qrowEls.forEach(el => {
       el.classList.toggle('is-up', up);
       el.classList.toggle('is-down', !up);
       // 合成价逐条标注：抓不到该品种实时报价时，用相关标的推算出的价格。
@@ -4697,6 +4739,8 @@
       }).join('');
     }
     QuoteHub.refresh(keys);
+    /* v763：行情 DOM 重建后立即重建索引缓存，paintQuote 后续直接取节点 */
+    try { _buildQuoteIdx(); } catch (eIdx) {}
     refreshAlt(keys);
     refreshExt(keys);
     /* v758：fillMkSparks 用 try/catch 保证执行——前置 renderMktCats/市场行组装异常
@@ -4910,7 +4954,6 @@
   let extBusy = false;
   async function refreshExt(keys) {
     markTask('延展价refreshExt');
-    const _extT0 = (w.performance && performance.now) ? performance.now() : Date.now();
     if (extBusy || !w.API || typeof w.API.extQuotes !== 'function') return;
     const us = (keys || []).filter(k => {
       const a = U.get(k);
@@ -4927,6 +4970,8 @@
     extBusy = true;
     try {
       const map = await w.API.extQuotes(us);
+      /* v763：计时移到 await 之后——严格只测同步处理段，绝不把网络等待算进 extMax */
+      const _extT0 = (w.performance && performance.now) ? performance.now() : Date.now();
       /* v762【降载】结果处理 + patchExt 改 rAF 分片（每帧 10 品种），
        * 削同步 DOM 更新尖峰（真机曾 10.5s 阻塞）。 */
       let _ei = 0;
@@ -4950,12 +4995,12 @@
         }
       };
       _applyChunk();
+      /* v763：记录首片同步处理耗时（await 后到第一片 10 品种处理完） */
+      try {
+        const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _extT0);
+        if (_ms > (w.__mpExtMaxMs || 0)) w.__mpExtMaxMs = _ms;
+      } catch (eExtMs) {}
     } catch (e) { extBusy = false; }
-    /* v762：记录 refreshExt 单次真实同步耗时（await 网络 + 首段同步处理） */
-    try {
-      const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _extT0);
-      if (_ms > (w.__mpExtMaxMs || 0)) w.__mpExtMaxMs = _ms;
-    } catch (eExtMs) {}
   }
 
   /* v318 用户口径：头部不再单独显示盘前/盘后价格块 —— 它取 CNBC 延展报价、
@@ -11688,9 +11733,32 @@
     try { w.__mpLastTask = name; w.__mpLastTaskAt = Date.now(); } catch (e) {}
   }
 
+  /* v763：真实同步耗时榜——严格只测单次同步执行段（绝不跨 await），
+   * dt>=200ms 记入 __mpSyncTop Top3，终结「taskAge 把 1ms 函数当替罪羊」的误判。 */
+  function _recordSyncTop(name, ms) {
+    if (!(ms >= 200)) return;
+    try {
+      const top = w.__mpSyncTop || (w.__mpSyncTop = []);
+      top.push({ name: String(name || '?').slice(0, 34), ms: ms, at: Math.round(Date.now() / 1000) });
+      top.sort((a, b) => b.ms - a.ms);
+      if (top.length > 3) top.length = 3;
+    } catch (e) {}
+  }
+  function _syncTimed(name, fn) {
+    const _t0 = (w.performance && performance.now) ? performance.now() : Date.now();
+    try { return fn(); }
+    finally {
+      try {
+        const _dt = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _t0);
+        _recordSyncTop(name, _dt);
+      } catch (eT) {}
+    }
+  }
+
   /* v758 P0u：全局 setInterval 兜底追踪——任何漏手工打点的定时器，回调执行前若当前
    * __mpLastTask 为 idle，临时标为 timer:<函数名>，与 markTask 同用时间戳方案（探针
-   * 按时间戳判定归属，无需清除）。彻底杜绝「阻塞来自未知定时器」的盲区。 */
+   * 按时间戳判定归属，无需清除）。彻底杜绝「阻塞来自未知定时器」的盲区。
+   * v763：追加单次同步耗时测量（_syncTimed），>=200ms 记 syncTop。 */
   (function wrapSetInterval() {
     try {
       const _orig = w.setInterval;
@@ -11712,12 +11780,30 @@
               w.__mpLastTaskAt = Date.now();
             }
           } catch (eW) {}
-          return (typeof fn === 'function') ? fn.apply(this, _args) : undefined;
+          return _syncTimed('timer:' + _name, () => (typeof fn === 'function') ? fn.apply(this, _args) : undefined);
         };
         return _orig.call(w, _wrapped, delay);
       };
       _wrap.__mpWrapped = true;
       w.setInterval = _wrap;
+    } catch (e) {}
+  })();
+
+  /* v763：包装 setTimeout 同样测单次同步耗时（启动期的 setTimeout 回调是重灾区） */
+  (function wrapSetTimeout() {
+    try {
+      const _orig = w.setTimeout;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (fn, delay) {
+        const _args = Array.prototype.slice.call(arguments, 2);
+        let _name = 'timeout';
+        try { _name = (fn && fn.name) || 'timeout'; } catch (eN) {}
+        return _orig.call(w, function () {
+          return _syncTimed('timeout:' + _name, () => (typeof fn === 'function') ? fn.apply(this, _args) : undefined);
+        }, delay);
+      };
+      _wrap.__mpWrapped = true;
+      w.setTimeout = _wrap;
     } catch (e) {}
   })();
 
@@ -12594,6 +12680,11 @@
           + (_ls ? (_ls.key + ':' + _ls.ms + 'ms/' + _ls.kb + 'KB') : '无')
           + ' lt=' + ((w.__mpLongTaskMaxMs | 0) || 0) + 'ms bridge='
           + ((w.__mpBridgeName || '无') + ':' + ((w.__mpBridgeMs | 0) || 0) + 'ms');
+        /* v763：真实同步耗时榜（严格只测同步段、绝不跨 await，>=200ms 才记） */
+        const _st = w.__mpSyncTop || [];
+        const syncTopLine = 'syncTop: ' + (_st.length
+          ? _st.map(x => x.name + ':' + x.ms + 'ms@' + x.at + 's').join(' | ')
+          : '无');
         /* v757 P0p：缩略图全链路计数（真机全黑定位用）
          * v758 P0s：追加预览开关态 + fillMkSparks 入口四计数 */
         const _ss = w.__mpSparkStat || {};
@@ -12651,6 +12742,7 @@
           + '<br>' + evLine
           + '<br>' + feedMaxLine
           + '<br>' + costLine
+          + '<br>' + syncTopLine
           + '<br>' + sparkLine
           + '<br>' + healthLine
           + '<br>A股:' + line
