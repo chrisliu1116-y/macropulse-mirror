@@ -12145,6 +12145,7 @@
      * 每 60 秒最多 3 条、不重绘列表（列表只看标题，标题本来就中文），不打扰阅读。
      * 详情页另有「点开即译」兜底，用户不必等这批。 */
     let _zhBfBusy = false;
+    let _zhSyncTimer = 0;   // v766：翻译回填 poolSync 防抖
     async function backfillZhPool() {
       markTask('补翻backfillZhPool');
       if (_zhBfBusy) return;
@@ -12169,12 +12170,21 @@
               changed++;
             }
           } catch (e) {}
+          /* v766：每条翻译后让出主线程，再处理下一条（避免多条返回连成微任务链） */
+          await new Promise(r => setTimeout(r, 100));
         }
-        if (changed) { try { poolSync(); } catch (e) {} }
+        /* v766：翻译回填后不每条都 poolSync——改成 10s 防抖合并，避免频繁全池 merge+sortDesc */
+        if (changed) {
+          if (!_zhSyncTimer) {
+            _zhSyncTimer = 1;
+            setTimeout(() => { _zhSyncTimer = 0; try { poolSync(); } catch (e) {} }, 10000);
+          }
+        }
       } finally { _zhBfBusy = false; }
     }
     try {
-      setTimeout(backfillZhPool, 8000);
+      /* v766：冷启动让路——补翻延后到启动 45s 后，避免在首屏加载窗口抢占主线程 */
+      setTimeout(backfillZhPool, 45000);
       setInterval(backfillZhPool, 60000);
     } catch (e) {}
     /* v627【运行时版本自检】终止「左上角 vN 是新的、app.js 还是旧缓存」的分裂状态：
