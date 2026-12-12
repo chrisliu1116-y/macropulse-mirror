@@ -1777,8 +1777,15 @@
     _feed.raf = requestAnimationFrame(feedScrollTick);
   }
 
+  /* v756 P3：renderFeed 单次同步耗时独立计时（探针曾点名 16392ms）。 */
+  let _feedDirty = false;   // v756 P0n：非快讯页被跳过时置脏，切回 feed 时补渲染
   function renderFeed(keepScroll) {
     markTask('快讯渲染renderFeed');
+    const _feedT0 = (w.performance && performance.now) ? performance.now() : Date.now();
+    /* v756 P0n：当前不在快讯页（feed 容器不可见）→ 跳过 16s 级全量重建，只标脏。
+     * 切回快讯 Tab 时由 switchTab 触发补渲染。这是根治「行情页/详情页被快讯渲染
+     * 16.4s 阻塞」的核心——不可见时根本不该渲染。 */
+    if (S.tab !== 'feed') { _feedDirty = true; return; }
     renderGradeFilters();
     renderTopicFilters();
     const list = $('#feedList');
@@ -1918,9 +1925,12 @@
       _feed.hs = [];               // 内容变了 → 高度重新估算
       _feed.lastScroll = w.scrollY || 0;
     }
-    const mainHtml = (FEED_VIRTUAL && paged)
-      ? feedRenderWindow(visible, grpHtml)
-      : visible.map(grpHtml).join('');
+    /* v756 P0n：分片渲染——虚拟滚动路径（窗口化）已是小块；非虚拟路径不再一次性
+     * join 全量 innerHTML（真机 renderFeed 16.4s 阻塞主因之一），改为首屏 24 组 +
+     * rAF 每帧 8 组分批追加，把数百张卡的 DOM 插入摊薄到多帧。 */
+    const virtualHtml = (FEED_VIRTUAL && paged) ? feedRenderWindow(visible, grpHtml) : null;
+    const groups = virtualHtml != null ? null : visible.map(grpHtml);
+    const FIRST_CHUNK = 24, CHUNK_STEP = 8;
 
     if (!items.length) {
       const hints = [];
@@ -1975,13 +1985,48 @@
     renderFeed._painted = true;
     if (firstPaint) list.classList.add('anim-in');
     else list.classList.remove('anim-in');
-    list.innerHTML = srcBar + mainHtml + moreHtml;
+    /* v756 P0n：首屏先渲染前 24 组 + 分片追加剩余（moreHtml 留待分片尾加）。 */
+    let firstHtml = null, restGroups = null;
+    if (virtualHtml != null) {
+      firstHtml = virtualHtml;
+    } else if (groups.length > FIRST_CHUNK) {
+      firstHtml = groups.slice(0, FIRST_CHUNK).join('');
+      restGroups = groups.slice(FIRST_CHUNK);
+    } else {
+      firstHtml = groups.join('');
+    }
+    list.innerHTML = srcBar + firstHtml + (restGroups ? '' : moreHtml);
+    /* v756 P3：记录 renderFeed 单次同步段真实耗时（探针曾点名 16392ms） */
+    try {
+      const _feedMs = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _feedT0);
+      if (_feedMs > (w.__mpFeedMaxMs || 0)) w.__mpFeedMaxMs = _feedMs;
+    } catch (eFeedMs) {}
 
-    /* v723：窗口化渲染后测量实际高度校正估算，并挂滚动监听动态更新窗口
-     * v735：FEED_VIRTUAL=false 时整段不执行（全量渲染无需测量/监听） */
-    if (FEED_VIRTUAL && paged) {
-      try { feedMeasure(list, visible); } catch (eFeedM) {}
-      feedArmScroll();
+    /* v756 P0n：剩余组按 rAF 每帧 8 组追加，末尾再补 moreHtml + 窗口测量 */
+    const _feedFinish = () => {
+      if (FEED_VIRTUAL && paged) {
+        try { feedMeasure(list, visible); } catch (eFeedM) {}
+        feedArmScroll();
+      }
+    };
+    if (restGroups && restGroups.length) {
+      let _fi = 0;
+      const _append = () => {
+        const _end = Math.min(_fi + CHUNK_STEP, restGroups.length);
+        list.insertAdjacentHTML('beforeend', restGroups.slice(_fi, _end).join(''));
+        _fi = _end;
+        if (_fi < restGroups.length) {
+          if (w.requestAnimationFrame) w.requestAnimationFrame(_append);
+          else setTimeout(_append, 16);
+        } else {
+          list.insertAdjacentHTML('beforeend', moreHtml);
+          _feedFinish();
+        }
+      };
+      if (w.requestAnimationFrame) w.requestAnimationFrame(_append);
+      else setTimeout(_append, 16);
+    } else {
+      _feedFinish();
     }
 
     if (keepScroll !== false && !firstPaint) {
@@ -4078,6 +4123,7 @@
    * 堵死主线程（「卡住十几秒」最强嫌疑之一）。这里把渲染排队，每帧最多落地 3 个，
    * 同 key 后到覆盖先到（只画最新）。 */
   const _sparkRenderQueue = new Map();
+  const _sparkRetry = new Map();   // v756 P0o：槽位缺失重入计数（防死循环）
   let _sparkRenderFlushScheduled = false;
   function _flushSparkRender() {
     _sparkRenderFlushScheduled = false;
@@ -4101,7 +4147,15 @@
     if (!_sparkRenderFlushScheduled) {
       _sparkRenderFlushScheduled = true;
       if (w.requestAnimationFrame) w.requestAnimationFrame(_flushSparkRender);
-      else setTimeout(_flushSparkRender, 16);
+      else _flushSparkRender();
+      /* v756 P0o：双驱动兜底——真机 WebView 巨阻塞后 rAF 渲染管线失速时，
+       * 200ms 后 setTimeout 强制 flush 剩余队列，防缩略图滞留全黑。 */
+      setTimeout(() => {
+        if (_sparkRenderQueue.size > 0) {
+          _sparkRenderFlushScheduled = false;
+          _flushSparkRender();
+        }
+      }, 200);
     }
   }
   function _paintSparkNow(k, valsV) {
@@ -4109,7 +4163,22 @@
     if (!body) return;
     let slot = null;
     body.querySelectorAll('[data-mksp]').forEach(el => { if (el.dataset.mksp === k) slot = el; });
-    if (!slot) return;
+    if (!slot) {
+      /* v756 P0o：槽位缺失（renderMarket 重建窗口）不再静默丢弃——数据本就在 _mkSpark
+       * 内存，重入队列一次等下一帧/重建后补画；_sparkRetry 上限 2 防死循环。 */
+      const r = (_sparkRetry.get(k) || 0) + 1;
+      if (r <= 2) {
+        _sparkRetry.set(k, r);
+        _sparkRenderQueue.set(k, valsV);
+        if (!_sparkRenderFlushScheduled) {
+          _sparkRenderFlushScheduled = true;
+          if (w.requestAnimationFrame) w.requestAnimationFrame(_flushSparkRender);
+          else setTimeout(_flushSparkRender, 16);
+        }
+      }
+      return;
+    }
+    _sparkRetry.delete(k);
     const q = QuoteHub.get(k);
     const tmp = d.createElement('div');
     /* v288：颜色一律按涨跌幅数值判定，不再用分时线首尾比较 —— 后者会把
@@ -9759,7 +9828,11 @@
     $$('.view').forEach(v => v.classList.remove('on'));
     const v = $('#view-' + tab);
     if (v) v.classList.add('on');
-    if (tab === 'feed') { S.feedNewS = 0; updateFeedDot(); }
+    if (tab === 'feed') {
+      S.feedNewS = 0; updateFeedDot();
+      /* v756 P0n：非快讯页期间 renderFeed 被跳过标脏，切回快讯页时补渲染 */
+      if (_feedDirty) { _feedDirty = false; try { renderFeed(); } catch (eFeed) {} }
+    }
     if (tab === 'market') renderMarket();
     if (tab === 'set') renderSettings();
     if (tab === 'event') {
@@ -11418,9 +11491,20 @@
     try { const np = w.NativePulse; if (np && np.markPhase) np.markPhase(p); } catch (e) {}
   }
   /* v754【P0i 任务入口打点】零 DOM 开销的轻量内存变量，探针抓到阻塞时点名元凶任务。
-   * 在各高频/大块异步任务入口调用。 */
+   * 在各高频/大块异步任务入口调用。
+   * v756 P3：赋值后安排微任务自动清除——同步阻塞期间微任务不执行，解冻后探针读到的
+   * 仍是该任务名（正确点名）；正常完成则微任务把 task 清为 idle，避免后续非打点函数
+   * 卡死时误报上一个已结束的任务名（token 匹配防串台）。 */
   function markTask(name) {
     try { w.__mpLastTask = name; } catch (e) {}
+    try {
+      const token = name;
+      if (w.Promise) {
+        w.Promise.resolve().then(() => {
+          try { if (w.__mpLastTask === token) w.__mpLastTask = 'idle(非打点任务)'; } catch (e2) {}
+        });
+      }
+    } catch (e) {}
   }
   const MP_SAFE = (() => {
     try { const np = w.NativePulse; return !!(np && np.getSafeMode && np.getSafeMode()); }
@@ -12205,6 +12289,8 @@
           ? ('最近阻塞: @' + ev.at + 's ' + ev.ms + 'ms'
               + (ev.task ? ' (' + ev.task + ')' : ''))
           : '最近阻塞: 无';
+        /* v756 P3：renderFeed 单次同步耗时峰值（真机曾 16392ms） */
+        const feedMaxLine = 'feedMax: ' + ((w.__mpFeedMaxMs | 0) || 0) + 'ms';
         let ver = w.__mpDiag.ver;
         try {
           const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
@@ -12228,6 +12314,7 @@
           + '<br>' + bootLine
           + '<br>' + longLine
           + '<br>' + evLine
+          + '<br>' + feedMaxLine
           + '<br>A股:' + line
           + '<br>(点角标收起 · 点面板重测)</div>';
       };
