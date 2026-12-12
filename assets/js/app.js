@@ -11990,6 +11990,29 @@
     } catch (e) {}
   })();
 
+  /* v769：包装 DOMParser.prototype.parseFromString——RSS/XML/HTML 大文本同步解析
+   * （WebView 的 XML/HTML 解析器，不走 JSON.parse，是 14.8s 的头号盲区） */
+  (function wrapDOMParser() {
+    try {
+      const _orig = w.DOMParser && w.DOMParser.prototype && w.DOMParser.prototype.parseFromString;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (str, mime) {
+        const _len = (typeof str === 'string') ? str.length : 0;
+        if (_len <= 20000) return _orig.call(this, str, mime);
+        const _t0 = (w.performance && performance.now) ? performance.now() : Date.now();
+        try { return _orig.call(this, str, mime); }
+        finally {
+          try {
+            const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _t0);
+            _recordSyncTop('px:parse:' + String(mime || 'xml') + '(' + Math.round(_len / 1024) + 'KB)', _ms);
+          } catch (eP) {}
+        }
+      };
+      _wrap.__mpWrapped = true;
+      w.DOMParser.prototype.parseFromString = _wrap;
+    } catch (e) {}
+  })();
+
   /* v765：包装 JSON.parse——输入 >20KB 时测真实同步耗时，>200ms 上榜 syncTop（parse:<KB>KB） */
   (function wrapJSONParse() {
     try {
