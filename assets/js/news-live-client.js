@@ -6541,23 +6541,29 @@
       return ta - tb;
     });
     if (todo.length > ZH_CAP) todo.length = ZH_CAP;
-    const work = Promise.all(todo.map(async (r) => {
-      const src = String(r.title);
-      if (Z.isEn(src)) {
-        const zh = await zhOne(Z, src);
-        if (zh && cjkCount(zh) >= 2) {
-          /* 订阅源（推文）抓下来时 titleEn 已经是**整段原文**，而这里拿来翻的是
-           * 截到 90 字带「…」的标题。若无条件覆盖，中英对照的英文那半边就只剩开头
-           * 一句了 —— 用户要看的就是完整原话。所以已有 titleEn 时保留不覆盖。 */
-          if (!r.titleEn) r.titleEn = src;
-          r.title = zh;
+    /* v766：并发改串行 + 帧间让出——6 并发 /__tr/ 同秒返回会把 6 个翻译回调 +
+     * 后续 collect 的 enrich 全量处理连成一个超长微任务链（真机 14.2s 根因）。
+     * 改 for...of 严格串行，每条翻译后 setTimeout(100) 让出主线程。 */
+    const work = (async () => {
+      for (const r of todo) {
+        const src = String(r.title);
+        if (Z.isEn(src)) {
+          const zh = await zhOne(Z, src);
+          if (zh && cjkCount(zh) >= 2) {
+            /* 订阅源（推文）抓下来时 titleEn 已经是**整段原文**，而这里拿来翻的是
+             * 截到 90 字带「…」的标题。若无条件覆盖，中英对照的英文那半边就只剩开头
+             * 一句了 —— 用户要看的就是完整原话。所以已有 titleEn 时保留不覆盖。 */
+            if (!r.titleEn) r.titleEn = src;
+            r.title = zh;
+          }
         }
+        if (r.brief && Z.isEn(String(r.brief).slice(0, 120))) {
+          const zb = await zhOne(Z, String(r.brief));
+          if (zb && cjkCount(zb) >= 2) { r.briefEn = r.brief; r.brief = zb; }
+        }
+        await new Promise(res => setTimeout(res, 100));
       }
-      if (r.brief && Z.isEn(String(r.brief).slice(0, 120))) {
-        const zb = await zhOne(Z, String(r.brief));
-        if (zb && cjkCount(zb) >= 2) { r.briefEn = r.brief; r.brief = zb; }
-      }
-    }));
+    })();
     /* v541 提速①（安全版）：给整轮翻译加时间预算，超时就先返回让 enrich 继续跑，
      * 未翻完的条目保留原文（英文），**并且跳过下面的「英文主导即删除」闸** ——
      * 否则超时会把还没翻到的英文条目误删，直接造成条数骤降（用户最敏感的回归）。
