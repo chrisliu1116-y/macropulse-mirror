@@ -11539,20 +11539,16 @@
    * 仍是该任务名（正确点名）；正常完成则微任务把 task 清为 idle，避免后续非打点函数
    * 卡死时误报上一个已结束的任务名（token 匹配防串台）。 */
   function markTask(name) {
-    try { w.__mpLastTask = name; } catch (e) {}
-    try {
-      const token = name;
-      if (w.Promise) {
-        w.Promise.resolve().then(() => {
-          try { if (w.__mpLastTask === token) w.__mpLastTask = 'idle(非打点任务)'; } catch (e2) {}
-        });
-      }
-    } catch (e) {}
+    /* v758【修 v756 时序 bug】原微任务清除(Promise.then)会在探针的宏任务 tick 之前执行，
+     * 导致阻塞解冻后探针永远读到已清除的 idle——「idle(非打点任务)」其实是探测机制自废，
+     * 不是元凶在打点之外。改为「只记 name + 时间戳」，探针读 task 时用时间戳判定归属
+     * （taskAge <= drift + 容差 = 阻塞窗口内设置 = 可信；否则 = 残留旧任务 → idle）。 */
+    try { w.__mpLastTask = name; w.__mpLastTaskAt = Date.now(); } catch (e) {}
   }
 
   /* v758 P0u：全局 setInterval 兜底追踪——任何漏手工打点的定时器，回调执行前若当前
-   * __mpLastTask 为 idle，临时标为 timer:<函数名>，微任务后恢复 idle。彻底杜绝
-   * 「17.9s/10.5s 阻塞来自未知定时器」的盲区（12 个手工打点 + 6 处新打点仍未命中时兜底）。 */
+   * __mpLastTask 为 idle，临时标为 timer:<函数名>，与 markTask 同用时间戳方案（探针
+   * 按时间戳判定归属，无需清除）。彻底杜绝「阻塞来自未知定时器」的盲区。 */
   (function wrapSetInterval() {
     try {
       const _orig = w.setInterval;
@@ -11567,11 +11563,8 @@
         const _wrapped = function () {
           try {
             if (!w.__mpLastTask || w.__mpLastTask === 'idle(非打点任务)') {
-              const _t = 'timer:' + _name;
-              w.__mpLastTask = _t;
-              if (w.Promise) w.Promise.resolve().then(() => {
-                try { if (w.__mpLastTask === _t) w.__mpLastTask = 'idle(非打点任务)'; } catch (e2) {}
-              });
+              w.__mpLastTask = 'timer:' + _name;
+              w.__mpLastTaskAt = Date.now();
             }
           } catch (eW) {}
           return (typeof fn === 'function') ? fn.apply(this, _args) : undefined;
@@ -12273,7 +12266,13 @@
             if (drift > st.max) {
               st.max = Math.round(drift);
               st.at = Math.round((now - t0) / 1000);   // 距启动秒数（墙钟）
-              st.task = w.__mpLastTask || w.__mpLastPhase || '';
+              /* v758：task 归属用时间戳判定——阻塞窗口内设置的 task 才可信
+               * （taskAge <= drift + 容差），阻塞前残留的旧 task 判 idle。 */
+              const _ta = w.__mpLastTaskAt || 0;
+              const _age = now - _ta;
+              st.task = (_age <= drift + 500)
+                ? (w.__mpLastTask || w.__mpLastPhase || '')
+                : 'idle(非打点任务)';
             }
             /* P0j：>=5000ms 阻塞 → 角标变红提示「已抓到卡顿」 */
             if (drift >= 5000) { try { flagBlockBadge(); } catch (e) {} }
