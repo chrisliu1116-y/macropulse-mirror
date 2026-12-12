@@ -8764,84 +8764,85 @@
     let added = 0, newS = null, merged = 0;
     const freshItems = [];
     const LN = w.LiveNews;
-    res.items.forEach(it => {
-      if (!it || !it.id || !it.title) return;
-      const norm = normItem(it);
-      if (!norm) return;           // 兜底：normItem 有权拒收不合格条目
-      const idx = S.news.findIndex(n => n.id === it.id);
-      if (idx >= 0) {
-        // 保留上一次的行情验证结果，别被重新拉取的原始条目冲掉
-        const prev = S.news[idx];
-        S.news[idx] = Object.assign(norm, {
-          spike: (prev && prev.spike) || norm.spike || null,
-          /* v464【AI标/S级跳变根因】norm 是刚抓的源条目(aiGraded=false、级别=本地规则)，
-           * 直接覆盖会冲掉上一轮 overlay/fast-grade 贴好的 AI 标和 LLM 级别，
-           * 于是 25s 一轮：贴标→被冲掉→再贴→再冲掉，用户看到「标/S级变来变去」。
-           * 必须保留 prev 的 aiGraded 和 LLM 判过的 level/cat。 */
-          aiGraded: (prev && prev.aiGraded) || norm.aiGraded || false,
-          level: (prev && prev.aiGraded && prev.level) || norm.level,
-          cat: (prev && prev.aiGraded && prev.cat) || norm.cat,
-          fixed: (prev && prev.aiGraded && prev.fixed) || norm.fixed || false,
-          /* v476：AI判级保护锁（与用户改判 fixed 完全独立，仅防本地规则重算冲掉AI标） */
-          aiLocked: (prev && prev.aiGraded && prev.aiLocked) || norm.aiLocked || false,
-          /* 【关键】fromCache 必须一起保留。
-           * 这批条目最早是 hydrateFromPool() 从本地缓存灌进来的（fromCache=true），
-           * 结果 norm 里没有这个字段，一覆盖就丢了「这是缓存里的旧条目」标记 ——
-           * 于是老 S 级快讯被当成「本轮新抓到」，冷启动时又顶一次横幅。
-           * 这正是用户反馈的「关掉 app 再打开，S 级预警又跑出来」。 */
-          fromCache: (prev && prev.fromCache) || false
-        });
-        return;
-      }
-      if (liveIds.has(it.id)) return;
-      /* 【跨轮去重】
-       * 不同源报同一件事：id 全不一样，标题还常带【】前缀或长短差异。
-       * 所以除了 id，还要按「同一事件」判一次 —— 6 小时内命中就合并来源，
-       * 而不是再插一条。用户看到的「前两分钟显示过、后两分钟又出现」
-       * 就是缺了这一步。 */
-      if (LN && LN.findDup) {
-        const dup = LN.findDup(S.news, norm, 6 * 3600 * 1000);
-        if (dup) {
-          LN.mergeNews(dup, norm);
-          /* 合并会把级别按规则重算 —— 用户手工改判过的要立刻盖回来，
-           * 否则「改判 B→A」遇到另一家媒体报同一件事就悄悄退回 B。 */
-          fixApply(dup);
-          // 合并后按显示标题重算成 C 的，等同于「这条不该进流」，撤掉
-          if (dup.level === 'C') {
-            const di = S.news.indexOf(dup);
-            if (di >= 0) S.news.splice(di, 1);
+    const _syncT = (n, f) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(n, f) : f());
+    /* v767：id→index 缓存，替代每条 findIndex O(n)（首轮 368 条 × 全池 = 数万次查找） */
+    const _idxMap = new Map();
+    S.news.forEach((n, i) => { if (n && n.id) _idxMap.set(n.id, i); });
+    const _pollItems = res.items || [];
+    /* v767【分片】首轮 300~400 条新快讯禁止一口气同步 forEach——原每条 findDup 对
+     * 全池 O(n) 去重 + _grade，368 条串行 = 数万次正则，真机 11.6s 阻塞。
+     * 改每片 10 条、片间 setTimeout(0) 让出主线程。 */
+    for (let _pi = 0; _pi < _pollItems.length; _pi += 10) {
+      const _chunk = _pollItems.slice(_pi, _pi + 10);
+      const _t0 = (w.performance && performance.now) ? performance.now() : Date.now();
+      _syncT('poll:parse', () => {
+        for (const it of _chunk) {
+          if (!it || !it.id || !it.title) continue;
+          const norm = normItem(it);
+          if (!norm) continue;           // 兜底：normItem 有权拒收不合格条目
+          const idx = _idxMap.get(it.id);
+          if (idx !== undefined) {
+            // 保留上一次的行情验证结果，别被重新拉取的原始条目冲掉
+            const prev = S.news[idx];
+            S.news[idx] = Object.assign(norm, {
+              spike: (prev && prev.spike) || norm.spike || null,
+              /* v464【AI标/S级跳变根因】norm 是刚抓的源条目(aiGraded=false、级别=本地规则)，
+               * 直接覆盖会冲掉上一轮 overlay/fast-grade 贴好的 AI 标和 LLM 级别，
+               * 于是 25s 一轮：贴标→被冲掉→再贴→再冲掉，用户看到「标/S级变来变去」。
+               * 必须保留 prev 的 aiGraded 和 LLM 判过的 level/cat。 */
+              aiGraded: (prev && prev.aiGraded) || norm.aiGraded || false,
+              level: (prev && prev.aiGraded && prev.level) || norm.level,
+              cat: (prev && prev.aiGraded && prev.cat) || norm.cat,
+              fixed: (prev && prev.aiGraded && prev.fixed) || norm.fixed || false,
+              /* v476：AI判级保护锁（与用户改判 fixed 完全独立，仅防本地规则重算冲掉AI标） */
+              aiLocked: (prev && prev.aiGraded && prev.aiLocked) || norm.aiLocked || false,
+              /* 【关键】fromCache 必须一起保留。 */
+              fromCache: (prev && prev.fromCache) || false
+            });
+            continue;
           }
-          liveIds.add(it.id);   // 记住这个 id，避免每轮重复合并
-          merged++;
-          return;
-        }
-      }
-      /* 【v716 云端一律B→本地规则纠偏】v492 起云端 worker 的 AI 贴标停用，
-       * 新增条目**一律 B 级入池**（FOMC 加息25bp 这样当日最重要新闻也被压成 B，
-       * 用户 12-10 实测「A级里居然没有今天的加息25bp」）。本地规则判它是 A。
-       * 这里只对**本轮新增条目**做一次轻量 _grade（只判级不跑 _enrich，成本可忽略）：
-       * 本地级别高于云端 → 就地升级。不降用户改判/AI 标，不动已存在的存量条目
-       * （存量由 hydrate 重算器与 v709 S 自愈负责），零信号池改动。 */
-      try {
-        if (norm && !norm.aiGraded && !norm.aiLocked && !norm.fixed
-            && w.LiveNews && typeof w.LiveNews._grade === 'function') {
-          const _gNew = w.LiveNews._grade(norm.title, norm.brief, !!norm.important, norm.stocks, norm.src);
-          const _ranks = { C: 1, B: 2, A: 3, S: 4 };
-          if (_gNew && (_ranks[_gNew[0]] || 0) > (_ranks[norm.level] || 0)) {
-            norm.level = _gNew[0];
-            norm.cat = _gNew[1] || norm.cat;
-            norm.gv = GV;
+          if (liveIds.has(it.id)) continue;
+          /* 【跨轮去重】 */
+          if (LN && LN.findDup) {
+            const dup = LN.findDup(S.news, norm, 6 * 3600 * 1000);
+            if (dup) {
+              LN.mergeNews(dup, norm);
+              fixApply(dup);
+              if (dup.level === 'C') {
+                const di = S.news.indexOf(dup);
+                if (di >= 0) { S.news.splice(di, 1); _idxMap.delete(dup.id); }
+              }
+              liveIds.add(it.id);   // 记住这个 id，避免每轮重复合并
+              merged++;
+              continue;
+            }
           }
+          /* 【v716 云端一律B→本地规则纠偏】新增条目一律 B 级入池，本地规则判 A/S 就地升级。 */
+          try {
+            if (norm && !norm.aiGraded && !norm.aiLocked && !norm.fixed
+                && w.LiveNews && typeof w.LiveNews._grade === 'function') {
+              const _gNew = w.LiveNews._grade(norm.title, norm.brief, !!norm.important, norm.stocks, norm.src);
+              const _ranks = { C: 1, B: 2, A: 3, S: 4 };
+              if (_gNew && (_ranks[_gNew[0]] || 0) > (_ranks[norm.level] || 0)) {
+                norm.level = _gNew[0];
+                norm.cat = _gNew[1] || norm.cat;
+                norm.gv = GV;
+              }
+            }
+          } catch (eNewGrade) {}
+          liveIds.add(it.id);
+          S.news.push(norm);
+          _idxMap.set(norm.id, S.news.length - 1);
+          freshItems.push(norm);
+          added++;
+          if (norm.level === 'S' && !firstPoll) newS = norm;
         }
-      } catch (eNewGrade) {}
-      liveIds.add(it.id);
-      S.news.push(norm);
-      freshItems.push(norm);
-      added++;
-      if (norm.level === 'S' && !firstPoll) newS = norm;
-    });
+      });
+      /* 片间让出主线程（单片 10 条，含 findDup 重活） */
+      if (_pi + 10 < _pollItems.length) await new Promise(r => setTimeout(r, 0));
+    }
 
-    S.news.sort((a, b) => b.ts - a.ts);
+    _syncT('poll:sort', () => { S.news.sort((a, b) => b.ts - a.ts); });
     /* 【v709 存量S全量自愈】上面同 id 分支只覆盖"本轮云端仍抓到"的条目；
      * 用户实测那条已被云端池移除、只剩本地池旧 S —— 同 id 分支永远不命中。
      * 这里每轮 poll 对**内存里全部 S 条目**做一次轻量 _grade 校验（S 极少，
@@ -8851,6 +8852,7 @@
     try {
       let _healed = 0;
       if (w.LiveNews && typeof w.LiveNews._grade === 'function') {
+        _syncT('poll:dedup', () => {
         const _oldLen = S.news.length;
         const _cut = Date.now() - 24 * 3600 * 1000;
         let _bChecked = 0;
@@ -8880,10 +8882,11 @@
           return true;
         });
         if (S.news.length !== _oldLen || _healed) { if (typeof renderFeed === 'function') renderFeed(); }
+        });
       }
     } catch (eHeal2) {}
     if (added || merged) renderFeed();
-    poolSync();
+    _syncT('poll:merge', () => { poolSync(); });
     if (showStatus) { renderSNR(); renderSrcGrid(); }
     if (S.tab === 'set') renderSettings();
     // 事件页的「相关报道」要跟着快讯实时增长
