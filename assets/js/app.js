@@ -3980,7 +3980,7 @@
     });
   } catch (eSnapEv) { /* 环境不支持不影响功能 */ }
   /* v757 P0p：缩略图全链路计数器（零 DOM 开销），诊断面板 spark 行用。 */
-  w.__mpSparkStat = w.__mpSparkStat || { load: 0, fetch: 0, paint: 0, skipStale: 0, noSlot: 0, fail: 0, called: 0, skipBusy: 0, sparkOff: 0, noPh: 0 };
+  w.__mpSparkStat = w.__mpSparkStat || { load: 0, fetch: 0, paint: 0, skipStale: 0, noSlot: 0, fail: 0, called: 0, skipBusy: 0, sparkOff: 0, noPh: 0, failNet: 0, failSrc: 0, failGate: 0 };
   function _sparkStatInc(field) {
     try { const s = w.__mpSparkStat; if (s) s[field]++; } catch (e) {}
   }
@@ -4108,9 +4108,25 @@
     if (!f) return false;
     return Date.now() - f.at < Math.min(120000, 12000 * (f.n || 1));
   }
+  /* v759 P0w：全局失败熔断——60s 窗口失败 >60 次 → 暂停缩略图网络补拉 90s
+   * （缓存秒开照常），根治「80 品种 × 冷却期到就重试一次失败」的请求风暴。 */
+  let _sparkMeltUntil = 0;
+  let _sparkFailWinT0 = 0;
+  let _sparkFailWinN = 0;
+  function sparkMeltActive() {
+    const now = Date.now();
+    if (now < _sparkMeltUntil) return true;   // 熔断中
+    if (now - _sparkFailWinT0 > 60000) { _sparkFailWinT0 = now; _sparkFailWinN = 0; }
+    return false;
+  }
   function sparkFailMark(k) {
     const f = _mkSparkFail.get(k);
     _mkSparkFail.set(k, { at: Date.now(), n: ((f && f.n) || 0) + 1 });
+    /* v759 P0w：失败窗口累加 + 触发熔断 */
+    const now = Date.now();
+    if (now - _sparkFailWinT0 > 60000) { _sparkFailWinT0 = now; _sparkFailWinN = 0; }
+    _sparkFailWinN++;
+    if (_sparkFailWinN > 60) _sparkMeltUntil = now + 90000;
   }
   const _mkSparkHold = new Map();   // v34：k -> 到期时间戳（期间不再发网络请求）
   /* v746【详情↔列表同步】详情分时取数成功（charts.js 调用）后，用同一份数据立即
@@ -4310,7 +4326,7 @@
       } catch (ePaint0) { /* 绘制异常不影响后续刷新 */ }
     }
     const held = (_mkSparkHold.get(k) || 0) > Date.now();
-    if (_sparkNetReady && !cooling && !held && (vals === undefined || stale || _aged)) {
+    if (_sparkNetReady && !cooling && !held && !sparkMeltActive() && (vals === undefined || stale || _aged)) {
       _sparkStatInc('fetch');
       try {
         /* v368：缩略图属「后台预热」，标记后走低优先级串行队列 —— 用户在
@@ -4330,6 +4346,13 @@
           : !(r && (r.failed || r.synthetic)));
         if (!trustOk) {
           _sparkStatInc('fail');
+          /* v759：失败三类归因——按 r.error 分类到 网/源/闸 */
+          try {
+            const _err = String((r && r.error) || '').toLowerCase();
+            if (/timeout|超时|failed to fetch|http|403|proxy|代理|abort/i.test(_err)) _sparkStatInc('failNet');
+            else if (/stale|insane|退化|sane|snapshot/i.test(_err)) _sparkStatInc('failGate');
+            else _sparkStatInc('failSrc');
+          } catch (eC) {}
           /* v624【缩略图永久停在昨天】v596 后 intraday 遇「数据源返回昨日整场」
            * 会判 failed 并落 readMinCache（昨天）兜底。缩略图这里拿到 failed
            * 后原逻辑只在 vals===undefined 时标失败；若已有旧 vals（首屏快照/
@@ -4353,6 +4376,7 @@
           /* v750：退化序列拦截（黄金细竖条）——拒用本次数据覆盖，保留旧快照/占位 */
           if (degenerateSpark(nv)) {
             _sparkStatInc('fail');
+            _sparkStatInc('failGate');   // v759：退化=APP 闸拦截
             _mkSparkStale.add(k);
             sparkFailMark(k);
             return;
@@ -4371,12 +4395,13 @@
           scheduleSparkSnap();             // v738：尾随防抖，静默 3 秒后整批写盘
         } else if (vals === undefined) {
           _sparkStatInc('fail');
+          _sparkStatInc('failSrc');   // v759：点数不足=数据源无数据
           /* v242：只记失败，不永久写 null。
            * 原来失败即 set(k,null)，之后 vals===undefined 不成立、stale 也不成立，
            * 这一行再也不会重试 —— 网络抖一下就永久空白（用户截图里的灰块）。 */
           sparkFailMark(k);
         }
-      } catch (e) { if (vals === undefined) { _sparkStatInc('fail'); sparkFailMark(k); } }
+      } catch (e) { if (vals === undefined) { _sparkStatInc('fail'); _sparkStatInc('failSrc'); sparkFailMark(k); } }
       finally { if (w.API && w.API.bgEnd) w.API.bgEnd(); }
     }
     if (!vals) return;
@@ -4433,8 +4458,23 @@
     } catch (e) {}
   });
 
+  /* v759 P0v/P0y：补轮指数退避 + 入口节流 + 每轮绘制计数（根治 11.4 万次死循环） */
+  let _sparkBackoffStep = 0;      // 退避档位 0..4
+  let _sparkBackoffTimer = 0;
+  let _sparkThrottleAt = 0;       // 入口 200ms 节流
+  let _sparkRoundPaintBase = 0;   // 本轮开始时的 paint 计数（算本轮成功绘制数）
+  function _scheduleSparkBackoff(ms) {
+    try {
+      if (_sparkBackoffTimer) { clearTimeout(_sparkBackoffTimer); _sparkBackoffTimer = 0; }
+      _sparkBackoffTimer = setTimeout(() => { _sparkBackoffTimer = 0; try { fillMkSparks(); } catch (e) {} }, ms);
+    } catch (e) {}
+  }
   function fillMkSparks() {
     markTask('缩略图fillMkSparks');
+    /* v759 P0y：入口 200ms 节流，合并高频重复调用（114030 → 最多 5 次/秒） */
+    const _nowTh = Date.now();
+    if (_nowTh - _sparkThrottleAt < 200) return;
+    _sparkThrottleAt = _nowTh;
     _sparkStatInc('called');
     const body = $('#marketBody');
     if (!body || !w.API || !w.API.intraday) return;
@@ -4460,6 +4500,7 @@
     if (!keys.length) { _sparkStatInc('noPh'); return; }
     _mkSparkBusy = true;
     _mkSparkBusyAt = Date.now();
+    _sparkRoundPaintBase = w.__mpSparkStat ? (w.__mpSparkStat.paint | 0) : 0;
     markPhase('thumb-queue');
     let i = 0;
     const next = () => {
@@ -4467,8 +4508,21 @@
         _mkSparkBusy = false;
         _mkSparkBusyAt = 0;
         markPhase('thumb-done');
-        /* DOM 在队列跑动中被重建时（新占位出现）再补一轮 */
-        if (body.querySelector('.mk-sp-ph[data-mksp]')) setTimeout(fillMkSparks, 400);
+        /* v759 P0v：补轮改指数退避 + 连续失败熔断——不再 400ms 无限补轮。
+         * 本轮成功绘制数 = 当前 paint - 本轮起始 paint。 */
+        const hasPh = body.querySelector('.mk-sp-ph[data-mksp]');
+        const painted = (w.__mpSparkStat ? (w.__mpSparkStat.paint | 0) : 0) - _sparkRoundPaintBase;
+        if (hasPh && painted > 0) {
+          /* 本轮有进展 → 重置退避，快速补一轮 */
+          _sparkBackoffStep = 0;
+          _scheduleSparkBackoff(400);
+        } else if (hasPh && _sparkBackoffStep < 4) {
+          /* 本轮零进展 → 退避递增（400ms→1.6s→6.4s→25s 封顶） */
+          _sparkBackoffStep++;
+          const delays = [400, 1600, 6400, 25000];
+          _scheduleSparkBackoff(delays[Math.min(_sparkBackoffStep, 3)]);
+        }
+        /* _sparkBackoffStep 到 4 且仍零进展 → 停止自动补轮，交 12s 定时器 */
         return;
       }
       const k = keys[i++];
@@ -12382,7 +12436,8 @@
           + ' 缺槽=' + (_ss.noSlot | 0) + ' 失败=' + (_ss.fail | 0)
           + ' 预览=' + (mktSparkOn ? '开' : '关')
           + ' 调=' + (_ss.called | 0) + ' 忙跳=' + (_ss.skipBusy | 0)
-          + ' 关跳=' + (_ss.sparkOff | 0) + ' 无槽=' + (_ss.noPh | 0);
+          + ' 关跳=' + (_ss.sparkOff | 0) + ' 无槽=' + (_ss.noPh | 0)
+          + ' 败因(网/源/闸)=' + (_ss.failNet | 0) + '/' + (_ss.failSrc | 0) + '/' + (_ss.failGate | 0);
         let ver = w.__mpDiag.ver;
         try {
           const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
@@ -12397,6 +12452,28 @@
           line = (r && r.src ? ('src=' + r.src) : 'fail') + ' ' + (Date.now() - t0) + 'ms'
                + (f ? ('  通道=' + f.ch + ' ' + f.ms + 'ms ' + (f.ok ? ('HTTP' + f.code) : (f.err || f.code))) : '');
         } catch (e) { line = 'ERR ' + String((e && e.message) || e); }
+        /* v759：三方体检——点开面板时轻量测一次（3.5s 超时兜底），区分 APP/网络/源 */
+        let healthLine = '体检: 测中…';
+        try {
+          const _app = (w.__mpBlocks && (w.__mpBlocks.max | 0) > 0) ? ('阻塞' + (w.__mpBlocks.max | 0) + 'ms') : '正常';
+          const _probe = async () => {
+            let proxy = '…', tencent = '…', github = '…';
+            try {
+              const _u = encodeURIComponent('https://qt.gtimg.cn/q=sh000001');
+              const r = await fetch('/__proxy?u=' + _u, { cache: 'no-store' });
+              proxy = r.ok ? '通' : '断';
+              tencent = r.ok ? '通' : '断';
+            } catch (e) { proxy = '断'; tencent = '断'; }
+            try {
+              const r = await fetch('https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/breadth.json?t=' + Date.now(), { cache: 'no-store' });
+              github = r.ok ? '通' : '断';
+            } catch (e) { github = '断'; }
+            return '体检: APP=' + _app + ' 代理=' + proxy + ' 腾讯=' + tencent + ' GitHub=' + github;
+          };
+          const _tmo = new Promise((_, rej) => setTimeout(() => rej(new Error('t')), 3500));
+          healthLine = await Promise.race([_probe(), _tmo])
+            .catch(() => ('体检: APP=' + _app + ' 代理=超时 腾讯=超时 GitHub=超时'));
+        } catch (eH) { healthLine = '体检: 测失败'; }
         el.innerHTML = '<div style="background:rgba(10,14,21,.94);color:#9fb0c3;padding:8px 10px;'
           + 'border-radius:8px;white-space:pre-wrap;word-break:break-all;max-width:94vw;'
           + 'border:1px solid rgba(159,176,195,.25);">'
@@ -12408,10 +12485,13 @@
           + '<br>' + evLine
           + '<br>' + feedMaxLine
           + '<br>' + sparkLine
+          + '<br>' + healthLine
           + '<br>A股:' + line
           + '<br>(点角标收起 · 点面板重测)</div>';
       };
-      el.onclick = () => {
+      /* v759：角标触发改用 pointerdown（兼容 click）——主线程风暴时 click 合成事件
+       * 可能因移动延迟而「点不动」，pointerdown 更早触发。 */
+      const _toggleDiag = () => {
         if (el.dataset.open === '1') {
           /* v754：收起不再 innerHTML=''（那会让角标彻底隐形），改画回折叠角标（红/灰按状态） */
           el.dataset.open = '0';
@@ -12421,6 +12501,8 @@
           try { renderPanel(); } catch (ePanel) {}
         }
       };
+      el.onclick = _toggleDiag;
+      try { el.addEventListener('pointerdown', (e) => { if (el.dataset.open !== '1') { e.preventDefault(); _toggleDiag(); } }); } catch (ePd) {}
       /* 默认折叠为左下角极小角标（红=已抓到卡顿 / 灰=常态） */
       paintBadgeDot(el);
       el.dataset.open = '0';
