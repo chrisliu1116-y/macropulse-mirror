@@ -3940,7 +3940,7 @@
      * （用户 00:16 实测「打开全是黑的、等很久」）。改为逐条校验内容（见下）。 */
     let n = 0;
     const ns = snap.n || {};
-    let dropped = 0;
+    let dropped = 0, dirty = false;
     Object.keys(snap.data).forEach(k => {
       const v = snap.data[k];
       /* v734：逐条内容校验——只接受「全是有限正数」的序列；N 必须是有限正数
@@ -3950,6 +3950,16 @@
         && v.every(x => typeof x === 'number' && isFinite(x) && x > 0);
       const nv0 = ns[k];
       const okN = (nv0 == null) || (typeof nv0 === 'number' && isFinite(nv0) && nv0 > 0);
+      /* v751【P2b 退化条目清洗】历史落盘的退化序列（黄金细竖条）在加载时拦截并删除，
+       * 触发后续正常网络重拉，不再被秒开路径直接画出。 */
+      if (okVals && okN && degenerateSpark(v)) {
+        dropped++;
+        dirty = true;
+        delete snap.data[k];
+        if (ns[k] != null) delete ns[k];
+        if (snap.lt && snap.lt[k] != null) delete snap.lt[k];
+        return;
+      }
       if (!okVals || !okN) { dropped++; return; }
       if (_mkSpark.get(k) === undefined) {
         _mkSpark.set(k, v);
@@ -3966,6 +3976,8 @@
         n++;
       }
     });
+    /* v751：清洗后写回（删除退化条目），下次启动不再读到脏数据 */
+    if (dirty) { try { store.set(SPARK_SNAP_KEY, snap); } catch (e) {} }
     if (dropped) console.warn('[spark] 快照脏条目丢弃', dropped);
     return n > 0;
   }
@@ -4135,16 +4147,21 @@
           const pts0 = (regPts0.length > 3 ? regPts0 : pc.points);
           const pv = sparkValsFromPts(pts0);
           if (pv.length >= 4) {
-            vals = pv;
-            _mkSpark.set(k, pv);
-            _mkSparkN.set(k, sparkFullN(k, pts0));
-            if (pts0.length) _mkSparkLastT.set(k, pts0[pts0.length - 1].time);
-            _mkSparkAt.set(k, Date.now());
-            _mkSparkStale.delete(k);
-            paintSparkSlot(k, vals);
-            /* 收市品种的「上一场次完整分时」正是此刻该显示的内容 → 20 分钟内
-             * 不再发请求（盘中品种 peekIntraday 直接 null，仍走实时竞速）。 */
-            _mkSparkHold.set(k, Date.now() + 20 * 60000);
+            /* v751【P2b 秒开也拦退化】缓存秒开若命中退化序列（黄金竖条），不画、不置 hold，
+             * 直接落下继续走网络竞速拉真实数据。 */
+            if (degenerateSpark(pv)) { /* 跳过秒开，走网络 */ }
+            else {
+              vals = pv;
+              _mkSpark.set(k, pv);
+              _mkSparkN.set(k, sparkFullN(k, pts0));
+              if (pts0.length) _mkSparkLastT.set(k, pts0[pts0.length - 1].time);
+              _mkSparkAt.set(k, Date.now());
+              _mkSparkStale.delete(k);
+              paintSparkSlot(k, vals);
+              /* 收市品种的「上一场次完整分时」正是此刻该显示的内容 → 20 分钟内
+               * 不再发请求（盘中品种 peekIntraday 直接 null，仍走实时竞速）。 */
+              _mkSparkHold.set(k, Date.now() + 20 * 60000);
+            }
           }
         }
       } catch (ePeek) { /* 缓存读异常不影响网络路径 */ }
@@ -11340,6 +11357,7 @@
    * SAFE = 上次可见期被杀 → 本次启动轻载模式：缩略图并发 8→3（削启动风暴），
    * 下一次正常退出由原生自动解除。 */
   function markPhase(p) {
+    try { w.__mpLastPhase = p; } catch (e) {}
     try { const np = w.NativePulse; if (np && np.markPhase) np.markPhase(p); } catch (e) {}
   }
   const MP_SAFE = (() => {
@@ -11992,27 +12010,73 @@
     });
   }
 
-  /* v743 壳内诊断条：手机肉眼可见的 4 项状态，用于一锤定音「A股 WiFi 拿不到」 */
+  /* v751【P0a 长帧监控】启动后 30s 内用 rAF 连续监测帧间隔，统计所有 >100ms 长帧：
+   *  总次数 n、最大间隔 max(ms)、最大长帧发生时刻(距启动秒)、当时 markPhase 阶段。
+   *  用于裁决「10~20s 卡顿」是 JS 主线程长帧(H-A) 还是 WebView158 原生层冻结(H-B)。 */
+  function startLongFrameMonitor() {
+    try {
+      if (!w.requestAnimationFrame) return;
+      const st = { n: 0, max: 0, at: 0, phase: '' };
+      w.__mpLongFrames = st;
+      const t0 = Date.now();
+      let last = 0, first = true;
+      const loop = (ts) => {
+        try {
+          if (!first) {
+            const gap = ts - last;
+            if (gap > 100) {
+              st.n++;
+              if (gap > st.max) {
+                st.max = Math.round(gap);
+                st.at = Math.round((ts - t0) / 10) / 100;   // 秒，两位小数
+                st.phase = w.__mpLastPhase || '';
+              }
+            }
+          }
+          first = false;
+          last = ts;
+        } catch (e) {}
+        if (Date.now() - t0 < 30000) w.requestAnimationFrame(loop);
+      };
+      w.requestAnimationFrame(loop);
+    } catch (e) {}
+  }
+
+  /* v743 壳内诊断条：手机肉眼可见的状态，用于一锤定音排查（v751 起含长帧统计）。
+   * v751【固化】角标由 setInterval 兜底重挂——页面 reload/DOM 重建后 2s 内自愈，
+   * 不再出现「启动十几秒后角标消失、点不到」。 */
   function renderShellDiag() {
     try {
       if (!w.__mpDiag || !w.__mpDiag.uaShell) return;
       let el = $('#mpShellDiag');
-      if (!el) {
-        el = d.createElement('div');
-        el.id = 'mpShellDiag';
-        el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99999;font:11px/1.5 monospace;';
-        d.body.appendChild(el);
-      }
-      /* v750：壳版本（appVer 桥；非壳环境回退 web） */
+      if (el) return;    // 已存在（折叠或展开态都保留），不重复创建/不打断用户查看
+      el = d.createElement('div');
+      el.id = 'mpShellDiag';
+      el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:999999;font:11px/1.5 monospace;pointer-events:auto;';
+      d.body.appendChild(el);
+      /* v751：壳版本格式化——appVer 桥返回 JSON {"name":"2.1.0","code":121} → 2.1.0(121) */
       const shellVer = (() => {
-        try { return (w.NativePulse && w.NativePulse.appVer) ? w.NativePulse.appVer() : 'web'; }
-        catch (e) { return 'web'; }
+        try {
+          const v = (w.NativePulse && w.NativePulse.appVer) ? w.NativePulse.appVer() : null;
+          if (!v) return 'web';
+          if (typeof v === 'string' && v.trim().charAt(0) === '{') {
+            const o = JSON.parse(v);
+            return (o.name || '?') + '(' + (o.code != null ? o.code : '?') + ')';
+          }
+          return String(v);
+        } catch (e) { return 'web'; }
       })();
       const boot = w.__mpDiag.boot || null;
       const bootLine = boot && boot.total != null
         ? ('boot: hydrate=' + (boot.hydrate | 0) + 'ms render=' + (boot.render | 0)
             + 'ms total=' + (boot.total | 0) + 'ms')
         : 'boot: 未打点';
+      const longLine = (() => {
+        const lf = w.__mpLongFrames;
+        if (!lf || lf.n == null) return 'longFrames: 未监控';
+        return 'longFrames: ' + lf.n + '次 max=' + (lf.max | 0) + 'ms @' + lf.at + 's'
+          + (lf.phase ? ' (' + lf.phase + ')' : '');
+      })();
       const renderPanel = async () => {
         let ver = w.__mpDiag.ver;
         try {
@@ -12035,6 +12099,7 @@
           + '<br>壳=' + shellVer
           + '<br>启动cacheAX=' + w.__mpDiag.cacheAX + '字节'
           + '<br>' + bootLine
+          + '<br>' + longLine
           + '<br>A股:' + line
           + '<br>(点角标收起 · 点面板重测)</div>';
       };
@@ -12047,16 +12112,20 @@
           try { renderPanel(); } catch (ePanel) {}
         }
       };
-      /* v750：默认折叠为左下角极小角标，不再常驻遮挡 */
+      /* 默认折叠为左下角极小角标 */
       el.innerHTML = '<div style="background:rgba(10,14,21,.9);color:#9fb0c3;width:10px;'
-        + 'height:10px;border-radius:50%;border:1px solid #9fb0c3;opacity:.85;"></div>';
+        + 'height:10px;border-radius:50%;border:1px solid #9fb0c3;opacity:.9;"></div>';
       el.dataset.open = '0';
     } catch (e) {}
   }
 
   const _start = () => {
     boot(); initEffectBar();
-    setTimeout(renderShellDiag, 2500);
+    /* v751【长帧监控 + 角标固化】长帧监控立即起（覆盖启动后 30s 窗口）；
+     * 角标立即挂 + 2s interval 兜底重挂（reload/DOM 重建后自愈，不再消失）。 */
+    try { startLongFrameMonitor(); } catch (e) {}
+    try { renderShellDiag(); } catch (e) {}
+    setInterval(() => { try { renderShellDiag(); } catch (e) {} }, 2000);
     /* v358：启动 1.2s 后后台预热 VIX 的 CNBC 报价 + 1D 分钟线（仅 2 个请求，
      * 与东财无关、不影响行情风控）；点进 VIX 详情时直接命中缓存，不再等冷启动。 */
     setTimeout(() => { try { w.API && w.API.warmVix && w.API.warmVix(); } catch (e) {} }, 1200);
