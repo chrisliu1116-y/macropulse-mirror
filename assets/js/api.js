@@ -113,15 +113,27 @@
     }
   };
 
+  /* v748：同源 /__proxy 存活状态跟踪——冷启动时 server.py 可能 >5~9s 才醒，
+   * 首轮批量取数全失败并进退避冷却；server.py 唤醒后同源恢复成功的第一次，
+   * 广播 mp_proxy_recovered，让缩略图队列清冷却全量补拉（否则失败品种
+   * 要等 12s~120s 退避才重试，用户看到的就是「一批品种一直黑」）。 */
+  w.__mpProxyState = { down: false };
   async function proxyFetch(target, opts) {
     const q = encodeURIComponent(target);
     const o = Object.assign({ cache: 'no-store' }, opts || {});
     let firstErr = null;
     try {
       const r = await fetch('/__proxy?u=' + q, o);
-      if (r.ok) return r;
+      if (r.ok) {
+        if (w.__mpProxyState.down) {
+          w.__mpProxyState.down = false;
+          try { w.dispatchEvent(new Event('mp_proxy_recovered')); } catch (e) {}
+        }
+        return r;
+      }
+      w.__mpProxyState.down = true;
       firstErr = new Error('same-origin HTTP ' + r.status);
-    } catch (e) { firstErr = e; }
+    } catch (e) { w.__mpProxyState.down = true; firstErr = e; }
     /* v573【Pages 网关代理·国内可达】workers.dev 被污染（v303：12s 超时+熔断），
      * 同源又是静态 404 —— 无 CORS 头的源（韩股盘后分时 Naver fchart 实测无 ACAO）
      * 在国内两条路全断。pages.dev 与卡片接口同域名、国内可达，这里插一条：
