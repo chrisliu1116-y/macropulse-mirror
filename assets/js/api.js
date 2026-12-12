@@ -77,6 +77,20 @@
 
   /* ---------------- 基础工具 ---------------- */
 
+  /* v753【P0f Intl 实例缓存】Intl.DateTimeFormat 构造极耗主线程（每品种分时/竞速校验
+   * 都会 new），这里按时区+locale+选项串缓存，禁止重复构造（session.js 已有 fmtCache，
+   * 此处补 api.js 侧散落的 5 处）。 */
+  const _intlFmtCache = {};
+  function fmtOf(locale, tz, opts) {
+    const key = locale + '|' + (tz || '') + '|' + JSON.stringify(opts || {});
+    let f = _intlFmtCache[key];
+    if (!f) {
+      f = _intlFmtCache[key] = new Intl.DateTimeFormat(locale,
+        Object.assign({ timeZone: tz }, opts || {}));
+    }
+    return f;
+  }
+
   /* v301【代理双通道】线上静态托管没有 server.py，同源 /__proxy 恒 404；
    * 这里统一封装：先试同源，失败再试 Cloudflare Worker 的 /__proxy。
    * Worker 已加同路由（白名单放行行情源），两条路任一可用即可。 */
@@ -346,7 +360,7 @@
         if (_ph !== 'regular' && _ph !== 'reg') return false;
       }
       const _tz = (_cfg && _cfg.tz) || 'America/New_York';
-      const _fmt = new Intl.DateTimeFormat('en-CA', { timeZone: _tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+      const _fmt = fmtOf('en-CA', _tz, { year: 'numeric', month: '2-digit', day: '2-digit' });
       const _today = _fmt.format(new Date());
       /* 【v713 reg段当日性】用户 12-10 00:17 截图（v712）：美股盘中，NVDA/MU/ASML/
        * AMD/TSM/SKHY/ANT 等缩列图全部"铺满"（冷门票正常短曲线）。根因=源在盘中
@@ -3806,9 +3820,7 @@
       const type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
       const cfg = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[type] : null;
       const tz = (cfg && cfg.tz) || 'America/New_York';
-      const fmt = new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit'
-      });
+      const fmt = fmtOf('en-CA', tz, { year: 'numeric', month: '2-digit', day: '2-digit' });
       const days = pts.map(p => fmt.format(new Date(p.time * 1000 - 8 * 3600e3)));
       let latest = days[days.length - 1];
       /* v394【常规分时看「上一个完整交易日」】盘前时段"今天"只有盘前几根，
@@ -3818,9 +3830,7 @@
        * 美股 570=09:30）→ 当天常规还没开 → 回退到前一个交易日。
        * 24h 品种（fx/rate，segs[0][0]=0）永不满足，不受影响。 */
       try {
-        const hm = new Intl.DateTimeFormat('en-GB', {
-          timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false
-        });
+        const hm = fmtOf('en-GB', tz, { hour: '2-digit', minute: '2-digit', hour12: false });
         const lastT = pts[pts.length - 1].time;
         const s = hm.format(new Date(lastT * 1000 - 8 * 3600e3));
         const mm = (+s.slice(0, 2)) * 60 + (+s.slice(3, 5));
@@ -3851,9 +3861,7 @@
       if (!cfg || !cfg.segs || !cfg.tz || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return full;
       /* 只处理常规时段有明确开盘点的市场（cn/hk/jp/kr/tw/apac/us）；
        * 24h 品种本来就不走这条竞速分支，保持原门槛。 */
-      const fmt = new Intl.DateTimeFormat('en-GB', {
-        timeZone: cfg.tz, hour: '2-digit', minute: '2-digit', hour12: false
-      });
+      const fmt = fmtOf('en-GB', cfg.tz, { hour: '2-digit', minute: '2-digit', hour12: false });
       const s = fmt.format(new Date());
       const now = (+s.slice(0, 2)) * 60 + (+s.slice(3, 5));
       /* 找当前所处的交易段；用交易所当地分钟 - 该段开盘分钟 + 1 作已开盘分钟数。
@@ -4888,9 +4896,7 @@
              * 优先仍是实时报价 prev（与头部同源）。 */
             let prevDayClose = 0;
             try {
-              const df = new Intl.DateTimeFormat('en-CA', {
-                timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit'
-              });
+              const df = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' });
               const lastDay = df.format(new Date((pts[pts.length - 1].time - 8 * 3600) * 1000));
               for (let j = pts.length - 2; j >= 0; j--) {
                 if (df.format(new Date((pts[j].time - 8 * 3600) * 1000)) !== lastDay) {
