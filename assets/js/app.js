@@ -12080,7 +12080,7 @@
               st.n++;
               if (gap > st.max) {
                 st.max = Math.round(gap);
-                st.at = Math.round((ts - t0) / 10) / 100;   // 秒，两位小数
+                st.at = Math.round((Date.now() - t0) / 10) / 100;   // v753：距启动秒数（墙钟），修 v751 ts(performance.now) 与 t0(Date.now) 量纲混用
                 st.phase = w.__mpLastPhase || '';
               }
             }
