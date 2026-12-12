@@ -4143,7 +4143,7 @@
       } catch (ePaint0) { /* 绘制异常不影响后续刷新 */ }
     }
     const held = (_mkSparkHold.get(k) || 0) > Date.now();
-    if (!cooling && !held && (vals === undefined || stale || _aged)) {
+    if (_sparkNetReady && !cooling && !held && (vals === undefined || stale || _aged)) {
       try {
         /* v368：缩略图属「后台预热」，标记后走低优先级串行队列 —— 用户在
          * 详情页点开的请求会插队，不会被这 80 多个预热请求堵住。 */
@@ -4207,6 +4207,11 @@
    * 完成即补位）。只保留一个「防队列叠加」的锁 —— renderMarket 多次调用时
    * 不会重复建队列（这是纯收益，不降速）。v367/v368/v369 的串行+间隔全部撤掉。 */
   let _mkSparkBusy = false;
+  /* v749【缩略图网络补拉延后】冷启动首屏先只做缓存秒开（零网络），网络补拉
+   * 延后到首屏挂载后的 requestIdleCallback/500ms 再跑一轮 —— 避免几十个并发请求
+   * 与首屏渲染抢主线程（OPPO WebView158 冷启动卡顿的残余源之一）。 */
+  let _sparkNetReady = false;
+  let _sparkNetScheduled = false;
   /* v736：缩略图诊断口（只读，无副作用）——无头/APP 内可查「快照装载数、内存值数、
    * hold 数、失败退避数」，用于定位「打开一片黑」到底卡在哪一层。 */
   w.SparkDbg = function () {
@@ -4229,11 +4234,37 @@
   w.addEventListener('mp_proxy_recovered', () => {
     try { _mkSparkFail.clear(); } catch (e) {}
     setTimeout(() => { try { fillMkSparks(); } catch (e) {} }, 300);
+    /* v749【详情页也挂恢复补拉】server.py 冷启动首轮失败 → 详情图显示「取数失败」；
+     * 代理恢复的第一次成功广播此事件。此时若详情正开着且是分时模式并处于失败态，
+     * 立即清失败并重拉（校验当前激活 key，防切换品种/关闭详情后串台）。 */
+    try {
+      const _dk = S.sheetKey;
+      if (_dk && S.sheetMode === 'min' && chart && chart.render) {
+        const failedNow = !!(chart._failEl && chart._failEl.parentNode);
+        if (failedNow) {
+          const _p = chart.render(_dk, 'min');
+          if (_p && typeof _p.then === 'function') {
+            _p.then(() => { if (S.sheetKey === _dk) { try { syncMinBar(); syncChartBar(); } catch (e) {} } })
+              .catch(() => {});
+          }
+        }
+      }
+    } catch (e) {}
   });
 
   function fillMkSparks() {
     const body = $('#marketBody');
     if (!body || !w.API || !w.API.intraday) return;
+    /* v749：第一次进入只做缓存秒开（loadMkSpark 内网络段被 _sparkNetReady 拦住），
+     * 并把真正的网络补拉延后到 idle/500ms 再跑一轮。 */
+    if (!_sparkNetScheduled) {
+      _sparkNetScheduled = true;
+      const _kickNet = () => { _sparkNetReady = true; try { fillMkSparks(); } catch (e) {} };
+      try {
+        if (w.requestIdleCallback) w.requestIdleCallback(() => _kickNet(), { timeout: 800 });
+        else setTimeout(_kickNet, 500);
+      } catch (e) { setTimeout(_kickNet, 500); }
+    }
     if (_mkSparkBusy) return;
     const keys = [...body.querySelectorAll('.mk-sp-ph[data-mksp]')]
       .map(el => el.dataset.mksp).filter(Boolean);
