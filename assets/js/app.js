@@ -11934,7 +11934,8 @@
   })();
 
   /* v762：长任务兜底监控——PerformanceObserver longtask 记录最长单次 JS 长任务
-   * v765：顺带记录 entry.name + attribution[0].containerType（self/iframe），面板显示 lt=<M>ms(<ctx>) */
+   * v765：顺带记录 entry.name + attribution[0].containerType（self/iframe），面板显示 lt=<M>ms(<ctx>)
+   * v768：补全完整归属（name + containerType + containerId + containerSrc），区分纯 JS 执行 vs 引擎层/iframe */
   (function watchLongTask() {
     try {
       if (!w.PerformanceObserver) return;
@@ -11945,17 +11946,47 @@
             const _d = _es[i].duration;
             if (_d > (w.__mpLongTaskMaxMs | 0)) {
               w.__mpLongTaskMaxMs = Math.round(_d);
-              /* v765：上下文归属 */
+              /* v768：完整归属——name/containerType/containerId/containerSrc */
               try {
-                const _attr = _es[i].attribution;
-                const _ct = (_attr && _attr[0] && _attr[0].containerType) || (_es[i].name || '');
-                if (_ct) w.__mpLongTaskCtx = String(_ct).slice(0, 16);
+                const _e = _es[i];
+                const _attr = _e.attribution;
+                const _a0 = (_attr && _attr[0]) || {};
+                const _name = String(_e.name || '');
+                const _ct = String(_a0.containerType || '');
+                const _cid = String(_a0.containerId || '');
+                const _csrc = String(_a0.containerSrc || '').replace(/^https?:\/\//, '').slice(0, 40);
+                /* 纯 JS 主线程长任务：attribution 有 script containerSrc；无 attribution 或
+                 * containerType 非 window = 引擎层绘制/iframe 冻结 */
+                const _parts = [_name, _ct, _cid, _csrc].filter(Boolean);
+                w.__mpLongTaskCtx = _parts.join('/') || _name || _ct || '';
+                w.__mpLongTaskDetail = { name: _name, type: _ct, id: _cid, src: _csrc };
               } catch (eCtx) {}
             }
           }
         } catch (eL) {}
       });
       try { _po.observe({ type: 'longtask', buffered: true }); } catch (eO) {}
+    } catch (e) {}
+  })();
+
+  /* v768：包装 Response.prototype.text——大文本（>20KB）返回时记录源（供定位大文本解析），
+   * 且 >=200ms 的同步段仍走 _syncTimed 上榜（text:<host>(KB)） */
+  (function wrapResponseText() {
+    try {
+      const _orig = w.Response && w.Response.prototype && w.Response.prototype.text;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function () {
+        const _self = this;
+        let _host = '?';
+        try { if (_self && _self.url) _host = String(_self.url).replace(/^https?:\/\//, '').split('?')[0].slice(0, 60); } catch (eU) {}
+        return _orig.call(_self).then(function (txt) {
+          const _kb = Math.round((txt ? txt.length : 0) / 1024);
+          if (_kb < 20) return txt;
+          return _syncTimed('text:' + _host + '(' + _kb + 'KB)', function () { return txt; });
+        });
+      };
+      _wrap.__mpWrapped = true;
+      w.Response.prototype.text = _wrap;
     } catch (e) {}
   })();
 
@@ -12692,18 +12723,21 @@
     }
     if (full) full.onclick = toggleEffectFS;
     w.addEventListener('message', (e) => {
-      const m = e.data || {};
-      if (typeof m.mm_compare_state === 'boolean') {
-        _effCompareOn = m.mm_compare_state;
-        if (cmp) cmp.classList.toggle('on', _effCompareOn);
-        d.body.classList.toggle('eff-cmp-on', _effCompareOn);
-      }
-      if (m.mm_theme_req) effectPost({ mm_theme: S.theme });
-      if (m.mm_status) {
-        const st = $('#effStatusText'), dot = $('#effDot');
-        if (st) st.textContent = m.mm_status.text || '';
-        if (dot) dot.classList.toggle('old', !m.mm_status.fresh);
-      }
+      /* v768：message 回调包 _syncTimed 封死盲区（跨 iframe 通信数据处理） */
+      _syncTimed('msg:iframe', () => {
+        const m = e.data || {};
+        if (typeof m.mm_compare_state === 'boolean') {
+          _effCompareOn = m.mm_compare_state;
+          if (cmp) cmp.classList.toggle('on', _effCompareOn);
+          d.body.classList.toggle('eff-cmp-on', _effCompareOn);
+        }
+        if (m.mm_theme_req) effectPost({ mm_theme: S.theme });
+        if (m.mm_status) {
+          const st = $('#effStatusText'), dot = $('#effDot');
+          if (st) st.textContent = m.mm_status.text || '';
+          if (dot) dot.classList.toggle('old', !m.mm_status.fresh);
+        }
+      });
     });
     d.addEventListener('fullscreenchange', () => {
       const on = !!(d.fullscreenElement || d.webkitFullscreenElement);
