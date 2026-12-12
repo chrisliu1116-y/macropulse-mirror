@@ -8489,6 +8489,8 @@
       const SLICE_MS = 12;
       const GAP_MS = 220;
       let _pi = 0;
+      let _syncAcc = 0;       // v763：poolSync 节流累计计数
+      let _syncLastT = 0;     // v763：上次 poolSync 落盘时刻
       const _byId = new Map();
       try { out.forEach(x => { if (x && x.id) _byId.set(x.id, x); }); } catch (e) {}
       const _recalcOne = (it) => {
@@ -8538,12 +8540,23 @@
           _pi++; n++;
           if (Date.now() - t0 >= SLICE_MS) break;   // 每条后都查，单片硬上限
         }
-        /* v646：每片重算完立即写回池子——否则更正后的级别只在内存 S.news，
-         * 一旦重载又被池子里的旧级覆盖。写回是本地 localStorage 同步操作，
-         * 单片 2 条、耗时可忽略（远小于 12ms 预算）。 */
-        if (n > 0) { try { poolSync(); } catch (eSync) {} }
+        /* v646：每片重算完写回池子——否则更正后级别只在内存 S.news、重载被旧级覆盖。
+         * v763【poolSync 节流】原每片都 poolSync，2000 条 pending = 1000 片 = 1000 次
+         * poolSync（每次 merge+sortDesc 2000 条约 268ms）→ 主线程每 1s 被占一次、持续卡顿。
+         * 改「每累计 20 条或距上次落盘 >10s 才写回」——写回频率降 ~50 倍，级别仍不丢。 */
+        if (n > 0) {
+          _syncAcc = (_syncAcc || 0) + n;
+          const _nowT = Date.now();
+          if (_syncAcc >= 20 || _nowT - (_syncLastT || 0) > 10000) {
+            _syncAcc = 0; _syncLastT = _nowT;
+            try { poolSync(); } catch (eSync) {}
+          }
+        }
         if (_pi < pending.length) {
           _idle(_step, GAP_MS);   // 片间让出，且只在空闲时继续
+        } else if ((_syncAcc || 0) > 0) {
+          /* 全部重算完，把最后一批写回（不丢尾片） */
+          try { _syncAcc = 0; poolSync(); } catch (eSync2) {}
         }
       };
       _idle(_step, 800);   // 首屏渲染完且真空闲后再开始
