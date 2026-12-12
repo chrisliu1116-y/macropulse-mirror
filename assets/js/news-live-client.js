@@ -3396,6 +3396,12 @@
    * 前端 `.c-review` 那一块保留未删：它只在池子里真有 C 时才渲染，现在是死代码。
    */
   function enrich(raw) {
+    /* v764：正则匹配前截断到前 600 字符，防超长快讯（正文贴长文/广告）触发
+     * 灾难性正则回溯（gradeCoreRules 581+ 正则 + tagAssets/tagCN/geoAssets 多次全文匹配）。 */
+    if (raw) {
+      if (raw.title != null) raw.title = String(raw.title).slice(0, 600);
+      if (raw.brief != null) raw.brief = String(raw.brief).slice(0, 600);
+    }
     const g = grade(raw.title, raw.brief, raw.important, raw.stocks, raw.src);
     let lv = g[0];
     let cat = g[1];
