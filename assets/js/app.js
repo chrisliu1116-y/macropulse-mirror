@@ -627,6 +627,7 @@
     } catch (e) {}
   }
   function loadQuoteSnap() {
+    markTask('报价快照loadQuoteSnap');
     let snap = null;
     try { snap = store.get(QUOTE_SNAP_KEY, null); } catch (e) {}
     if (!snap || !snap.data) return false;
@@ -3979,7 +3980,7 @@
     });
   } catch (eSnapEv) { /* 环境不支持不影响功能 */ }
   /* v757 P0p：缩略图全链路计数器（零 DOM 开销），诊断面板 spark 行用。 */
-  w.__mpSparkStat = w.__mpSparkStat || { load: 0, fetch: 0, paint: 0, skipStale: 0, noSlot: 0, fail: 0 };
+  w.__mpSparkStat = w.__mpSparkStat || { load: 0, fetch: 0, paint: 0, skipStale: 0, noSlot: 0, fail: 0, called: 0, skipBusy: 0, sparkOff: 0, noPh: 0 };
   function _sparkStatInc(field) {
     try { const s = w.__mpSparkStat; if (s) s[field]++; } catch (e) {}
   }
@@ -4386,6 +4387,7 @@
    * 完成即补位）。只保留一个「防队列叠加」的锁 —— renderMarket 多次调用时
    * 不会重复建队列（这是纯收益，不降速）。v367/v368/v369 的串行+间隔全部撤掉。 */
   let _mkSparkBusy = false;
+  let _mkSparkBusyAt = 0;   // v758：busy 置位时刻，30s 超时自愈用（防异常中断死锁）
   /* v749【缩略图网络补拉延后】冷启动首屏先只做缓存秒开（零网络），网络补拉
    * 延后到首屏挂载后的 requestIdleCallback/500ms 再跑一轮 —— 避免几十个并发请求
    * 与首屏渲染抢主线程（OPPO WebView158 冷启动卡顿的残余源之一）。 */
@@ -4433,8 +4435,16 @@
 
   function fillMkSparks() {
     markTask('缩略图fillMkSparks');
+    _sparkStatInc('called');
     const body = $('#marketBody');
     if (!body || !w.API || !w.API.intraday) return;
+    /* v758：开关关闭直接跳过（renderMarket 不再调，这里双保险 + 计数） */
+    if (!mktSparkOn) { _sparkStatInc('sparkOff'); return; }
+    /* v758：busy 死锁自愈——异常中断导致 busy 卡住超 30s 则强制解锁 */
+    if (_mkSparkBusy) {
+      if (Date.now() - _mkSparkBusyAt > 30000) { _mkSparkBusy = false; _mkSparkBusyAt = 0; }
+      else { _sparkStatInc('skipBusy'); return; }
+    }
     /* v749：第一次进入只做缓存秒开（loadMkSpark 内网络段被 _sparkNetReady 拦住），
      * 并把真正的网络补拉延后到 idle/500ms 再跑一轮。 */
     if (!_sparkNetScheduled) {
@@ -4445,16 +4455,17 @@
         else setTimeout(_kickNet, 500);
       } catch (e) { setTimeout(_kickNet, 500); }
     }
-    if (_mkSparkBusy) return;
     const keys = [...body.querySelectorAll('.mk-sp-ph[data-mksp]')]
       .map(el => el.dataset.mksp).filter(Boolean);
-    if (!keys.length) return;
+    if (!keys.length) { _sparkStatInc('noPh'); return; }
     _mkSparkBusy = true;
+    _mkSparkBusyAt = Date.now();
     markPhase('thumb-queue');
     let i = 0;
     const next = () => {
       if (i >= keys.length) {
         _mkSparkBusy = false;
+        _mkSparkBusyAt = 0;
         markPhase('thumb-done');
         /* DOM 在队列跑动中被重建时（新占位出现）再补一轮 */
         if (body.querySelector('.mk-sp-ph[data-mksp]')) setTimeout(fillMkSparks, 400);
@@ -4477,6 +4488,7 @@
   }
 
   function renderMarket() {
+    markTask('行情渲染renderMarket');
     try { ensureUsNightCaps(); } catch (e) { }
     const body = $('#marketBody');
     renderMktCats();
@@ -4563,7 +4575,9 @@
     QuoteHub.refresh(keys);
     refreshAlt(keys);
     refreshExt(keys);
-    if (mktSparkOn) fillMkSparks();
+    /* v758：fillMkSparks 用 try/catch 保证执行——前置 renderMktCats/市场行组装异常
+     * 不阻断缩略图秒画（此前曾出现 spark 全 0 = fillMkSparks 未达）。 */
+    try { if (mktSparkOn) fillMkSparks(); } catch (eFill) { /* 缩略图绘制异常不阻断行情列表 */ }
   }
 
   /* 非交易时段的替代价：
@@ -4576,6 +4590,7 @@
    * 一旦该品种不在交易时段，就补一条链上价。 */
   let altBusy = false;
   async function refreshAlt(keys) {
+    markTask('链上价refreshAlt');
     if (altBusy) return;
     altBusy = true;
     try {
@@ -4770,6 +4785,7 @@
 
   let extBusy = false;
   async function refreshExt(keys) {
+    markTask('延展价refreshExt');
     if (extBusy || !w.API || typeof w.API.extQuotes !== 'function') return;
     const us = (keys || []).filter(k => {
       const a = U.get(k);
@@ -11533,6 +11549,39 @@
       }
     } catch (e) {}
   }
+
+  /* v758 P0u：全局 setInterval 兜底追踪——任何漏手工打点的定时器，回调执行前若当前
+   * __mpLastTask 为 idle，临时标为 timer:<函数名>，微任务后恢复 idle。彻底杜绝
+   * 「17.9s/10.5s 阻塞来自未知定时器」的盲区（12 个手工打点 + 6 处新打点仍未命中时兜底）。 */
+  (function wrapSetInterval() {
+    try {
+      const _orig = w.setInterval;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (fn, delay) {
+        const _args = Array.prototype.slice.call(arguments, 2);
+        let _name = 'timer';
+        try {
+          if (fn && fn.name) _name = fn.name;
+          else { const s = String(fn || ''); _name = s.replace(/\s+/g, ' ').slice(0, 40); }
+        } catch (eN) {}
+        const _wrapped = function () {
+          try {
+            if (!w.__mpLastTask || w.__mpLastTask === 'idle(非打点任务)') {
+              const _t = 'timer:' + _name;
+              w.__mpLastTask = _t;
+              if (w.Promise) w.Promise.resolve().then(() => {
+                try { if (w.__mpLastTask === _t) w.__mpLastTask = 'idle(非打点任务)'; } catch (e2) {}
+              });
+            }
+          } catch (eW) {}
+          return (typeof fn === 'function') ? fn.apply(this, _args) : undefined;
+        };
+        return _orig.call(w, _wrapped, delay);
+      };
+      _wrap.__mpWrapped = true;
+      w.setInterval = _wrap;
+    } catch (e) {}
+  })();
   const MP_SAFE = (() => {
     try { const np = w.NativePulse; return !!(np && np.getSafeMode && np.getSafeMode()); }
     catch (e) { return false; }
@@ -11643,6 +11692,7 @@
      * 详情页另有「点开即译」兜底，用户不必等这批。 */
     let _zhBfBusy = false;
     async function backfillZhPool() {
+      markTask('补翻backfillZhPool');
       if (_zhBfBusy) return;
       const Z = w.NewsZH;
       if (!Z || typeof Z.toZh !== 'function') return;
@@ -12013,6 +12063,7 @@
     // 链上价平时只有休市才调用，不主动探的话永远不知道通不通。
     setTimeout(() => {
       if (!w.API || typeof w.API.probeSources !== 'function') return;
+      markTask('通道探测probeSources');
       w.API.probeSources().then(r => {
         S.probe = r;
         if (S.tab === 'set') renderSettings();
@@ -12020,6 +12071,7 @@
     }, 2000);
     setInterval(() => {
       if (!w.API || typeof w.API.probeSources !== 'function') return;
+      markTask('通道探测probeSources');
       w.API.probeSources().then(r => {
         S.probe = r;
         if (S.tab === 'set') renderSettings();
@@ -12319,11 +12371,15 @@
           : '最近阻塞: 无';
         /* v756 P3：renderFeed 单次同步耗时峰值（真机曾 16392ms） */
         const feedMaxLine = 'feedMax: ' + ((w.__mpFeedMaxMs | 0) || 0) + 'ms';
-        /* v757 P0p：缩略图全链路计数（真机全黑定位用） */
+        /* v757 P0p：缩略图全链路计数（真机全黑定位用）
+         * v758 P0s：追加预览开关态 + fillMkSparks 入口四计数 */
         const _ss = w.__mpSparkStat || {};
         const sparkLine = 'spark: 载入' + (_ss.load | 0) + ' 补拉' + (_ss.fetch | 0)
           + ' 画' + (_ss.paint | 0) + ' 拒stale=' + (_ss.skipStale | 0)
-          + ' 缺槽=' + (_ss.noSlot | 0) + ' 失败=' + (_ss.fail | 0);
+          + ' 缺槽=' + (_ss.noSlot | 0) + ' 失败=' + (_ss.fail | 0)
+          + ' 预览=' + (mktSparkOn ? '开' : '关')
+          + ' 调=' + (_ss.called | 0) + ' 忙跳=' + (_ss.skipBusy | 0)
+          + ' 关跳=' + (_ss.sparkOff | 0) + ' 无槽=' + (_ss.noPh | 0);
         let ver = w.__mpDiag.ver;
         try {
           const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
