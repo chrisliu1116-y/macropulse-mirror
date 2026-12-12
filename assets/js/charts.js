@@ -914,14 +914,21 @@
             ? ('数据来源未通过校验（' + ((data && data.src) || '无源') + '）')
             : '数据源无响应';
         const pretty = reason.replace(/Failed to fetch/gi, '连接被断开');
+        /* v759【三类归因】终结盲猜——把失败原因归类为 [网络/代理] / [数据源无数据] / [APP校验拦截] */
+        const _rl = String(reason || '').toLowerCase();
+        const errCls = /timeout|超时|failed to fetch|连接|网络|http\s*[45]|403|proxy|代理|abort/i.test(_rl)
+          ? '[网络/代理]'
+          : (/stale|insane|退化|sane|校验|白名单|未通过|snapshot/i.test(_rl)
+            ? '[APP校验拦截]'
+            : '[数据源无数据]');
         const why = (data && data.failed) || rejected
-          ? ('取数失败：' + pretty + '（稍后会自动重试）')
+          ? ('取数失败' + errCls + '：' + pretty + '（稍后会自动重试）')
           : ('暂无' + (isMin ? '分时' : 'K线') + '数据');
         if (this.legendEl) {
           this.legendEl.innerHTML = '';
           const s = document.createElement('span');
           s.className = 'lg-err';
-          s.textContent = (data && data.failed) || rejected ? '取数失败' : '暂无数据';
+          s.textContent = ((data && data.failed) || rejected ? '取数失败' : '暂无数据') + ' ' + errCls;
           s.title = why;
           this.legendEl.appendChild(s);
         }
