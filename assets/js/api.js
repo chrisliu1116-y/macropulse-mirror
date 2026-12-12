@@ -146,7 +146,12 @@
     if (hit && now - hit.t < ttl) return hit.d;
     const ctrl = new AbortController();
     /* v379：腾讯分时（tag='tx'）正常 ~200ms，9s 等待太长 → 3.5s；其余源维持 9s */
-    const timer = setTimeout(() => ctrl.abort(), tag === 'tx' ? 5000 : 9000);  /* v384: 3.5s→5s 弱网容错 */
+    /* v745：壳内走同源 /__proxy 时不吃 5s tx 硬闸——主站 server.py 冷启动首请求
+     * 可能 >5s（用户 12:49 实测 5000ms aborted），同源通道与页面同生命周期，
+     * 给足 9s；直连兜底仍按源超时。 */
+    const _isShellUa = /MacroPulseShell/.test(navigator.userAgent);
+    const timer = setTimeout(() => ctrl.abort(),
+      _isShellUa ? 9000 : (tag === 'tx' ? 5000 : 9000));  /* v384: 3.5s→5s 弱网容错 */
     try {
       /* 【v742 壳内 WiFi 数据修复·getJSON 版】A股分时 txMinute 走 getJSON 直连
        * web.ifzq.gtimg.cn，不经过 proxyText——壳内（WebView158 网络栈）在部分 WiFi
