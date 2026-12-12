@@ -3161,6 +3161,21 @@
     const b = String(sym || '').toUpperCase().replace(/USDT$/, '');
     return b ? b + '-USDT' : '';
   }
+  /* v752【P2c】OKX K线（crypto 分时兜底）。OKX candles 返回倒序（最新在前），
+   * 反转为正序；ts 为真实 UTC 毫秒，返回 unix 秒（调用处再 shift 转北京分量）。 */
+  async function okxKline(sym, limit) {
+    const inst = okxInst(sym);
+    if (!inst) throw new Error('no okx inst');
+    const d = await getJSON('https://www.okx.com/api/v5/market/candles?instId='
+      + encodeURIComponent(inst) + '&bar=5m&limit=' + (limit || 288), 9000, null);
+    const rows = d && d.data;
+    if (!Array.isArray(rows) || !rows.length) throw new Error('bad okx payload');
+    return rows.slice().reverse().map(k => ({
+      time: Math.floor(+k[0] / 1000),
+      open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] || 0,
+      amount: +k[6] || 0
+    }));
+  }
 
   async function altTickers(syms) {
     const out = [];
@@ -4975,9 +4990,16 @@
         return { points: y.points, preClose: y.prevClose || y.points[0].close, synthetic: false, src: 'yahoo' };
       }
       if (a.src === 'binance') {
-        const pts = shift(await bnKline(a.sym, '5m', 288), 28800);
+        /* v752【P2c】币安单域失败 → OKX 兜底，免疫单交易所域名波动导致全黑 */
+        let pts = null, src = 'binance';
+        try {
+          pts = shift(await bnKline(a.sym, '5m', 288), 28800);
+        } catch (eBin) {
+          try { pts = shift(await okxKline(a.sym, 288), 28800); src = 'okx'; }
+          catch (eOkx) { throw eBin; }
+        }
         if (!pts.length) throw new Error('empty');
-        return { points: pts, preClose: pts[0].close, synthetic: false, src: 'binance' };
+        return { points: pts, preClose: pts[0].close, synthetic: false, src: src };
       }
       /* v382：A股/港股分时的腾讯/同花顺/新浪已上移到顺位 1 与东财**并行竞速**
        * （见上方 emFirstMinKey 分支），此处不再串行重试。 */
@@ -5402,9 +5424,10 @@
       const N = (snap.n && snap.n[key]) || 0;
       const lt = (snap.lt && snap.lt[key]) || 0;
       const m = vals.length;
-      /* v751【完整度门槛】快照条目 <30 点，或格数 N 与全天格数偏差 >30% → 拒绝兜底，
-       * 宁可 failed 也不画稀疏折线（半导体 ~6 点画 30% 宽的根因，让位给网络取完整场）。 */
-      if (m < 30) return null;
+      /* v752【P1d 门槛分级】<8 点拒绝；8~29 点允许但图例标「快照(稀疏)」；N 与全天格数
+       * 偏差 >30% 仍拒。避免 v751 一刀切 <30 导致「网络超时后完全无图」。 */
+      if (m < 8) return null;
+      const sparse = m < 30;
       try {
         const a = U.get(key);
         const sk = (a && a.sess) || (a && U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
@@ -5413,7 +5436,7 @@
           const dev = Math.abs(N - total) / total;
           if (dev > 0.3) return null;
         }
-      } catch (eDev) { /* 格数校验失败不拦（仍有 m>=30 门槛兜底） */ }
+      } catch (eDev) { /* 格数校验失败不拦（仍有 m>=8 门槛兜底） */ }
       /* 重建时间轴：末点 lt 往前均匀 N 格（分钟）。快照只有 close 序列无逐点 time，
        * 用格数均匀反推近似时间轴——画出的「上一场形态」准确，仅图例分钟刻度近似。 */
       const gran = N > 0 ? Math.max(1, Math.round(N / m)) : 1;
@@ -5422,7 +5445,8 @@
         pts[i] = { time: lt - (m - 1 - i) * gran * 60, close: vals[i] };
       }
       return { points: pts, preClose: vals[0], regClose: vals[m - 1], src: 'cache',
-               snapshot: true, note: 'snapshot fallback (v751)' };
+               snapshot: true, sparse: sparse,
+               note: sparse ? 'snapshot fallback (sparse, v752)' : 'snapshot fallback (v752)' };
     } catch (e) { return null; }
   }
   function writeMinCache(key, r) {
@@ -5495,7 +5519,18 @@
     } catch (eP) {}
     let _cacheHit = null;
     if (_cacheOK) { _cacheHit = readMinCache(key); if (_cacheHit) return _cacheHit; }
-    let r = finalize(await withLiveTip(key, await intradayRaw(key)), 'intraday');
+    /* v752【P0b 前台总超时】竞速链无总上限会挂死慢源（半导体/黄金「永久加载中」）。
+     * 5s 兜底：超时按 failed 处理，立即流转到下方快照兜底/明确报错，杜绝无限转圈。 */
+    let r;
+    try {
+      const _raw = await Promise.race([
+        intradayRaw(key),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('intraday timeout 5s')), 5000))
+      ]);
+      r = finalize(await withLiveTip(key, _raw), 'intraday');
+    } catch (eTimeout) {
+      r = failedRes('intraday timeout 5s');
+    }
     /* v751【快照兜底修订】先走网络竞速（成功即写 min cache），网络 failed 后才回退
      * 快照；触发条件从「_cacheOK」放宽到「phase≠regular」（黄金 cmdty/cme 的 dayEnded
      * 恒 false，v750 进不了兜底，周末黑屏）。完整度门槛在 readSparkSnapFallback 内。 */
@@ -5931,6 +5966,8 @@
       } catch (e) { return null; }
     },
     /* v286：行情可信白名单与校验器（供回归测试 / 外部校验复用） */
-    REAL_SOURCES, trusted, finalize
+    REAL_SOURCES, trusted, finalize,
+    /* v752【P1c】导出 writeMinCache：缩略图链成功后写入分时缓存，打通缩略图↔详情。 */
+    writeMinCache
   };
 })(window);
