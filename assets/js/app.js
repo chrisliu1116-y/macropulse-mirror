@@ -4056,7 +4056,8 @@
       if (!okVals || !okN) { dropped++; return; }
       if (_mkSpark.get(k) === undefined || _force) {
         _mkSpark.set(k, v);
-        if (nv0) _mkSparkN.set(k, nv0);
+        /* v762：装载时清洗历史脏 N（N>vals*3 = 历史未按降采样缩放的脏值）→ 校正为 vals 实长 */
+        if (nv0) _mkSparkN.set(k, (nv0 > v.length * 3) ? v.length : nv0);
         /* v729：快照带末点时间，盘中硬闸用 */
         if (snap.lt && snap.lt[k]) _mkSparkLastT.set(k, snap.lt[k]);
         /* v221：快照只是「首屏秒开」用的旧数据，必须标记成 stale，
@@ -4094,7 +4095,12 @@
           const ls = store.get(SPARK_SNAP_KEY, null);
           const lsValid = !!ls && !!ls.data && (Date.now() - (ls.at || 0) <= 12 * 3600 * 1000);
           /* localStorage 旧快照失效或 IndexedDB 更新 → 用 IndexedDB 覆盖装载 */
-          if (!lsValid || (snap.at > (ls.at || 0))) loadSparkSnap(snap, true);
+          if (!lsValid || (snap.at > (ls.at || 0))) {
+            if (loadSparkSnap(snap, true)) {
+              /* v762：IndexedDB 覆盖装载后立即触发重画，效果与手动关开「分时预览」100% 一致 */
+              try { if (S.tab === 'market' && mktSparkOn) fillMkSparks(); } catch (eR) {}
+            }
+          }
         } catch (e) {}
       }).catch(function () {});
     } catch (e) {}
@@ -4115,12 +4121,18 @@
       _mkSpark.forEach((v, k) => {
         if (!Array.isArray(v)) return;
         /* v761：缩略图宽 68px，50 点已远超像素密度，单条体积再降 30% */
-        const step = Math.max(1, Math.ceil(v.length / 50));
-        data[k] = step > 1
-          ? v.filter((_, i) => (i % step) === 0 || i === v.length - 1)
+        const rawLen = v.length;
+        const step = Math.max(1, Math.ceil(rawLen / 50));
+        const dv = step > 1
+          ? v.filter((_, i) => (i % step) === 0 || i === rawLen - 1)
           : v;
+        data[k] = dv;
         const n = _mkSparkN.get(k);
-        if (n) ns[k] = n;
+        if (n) {
+          /* v762【修降采样格数错位】降采样到 dv.length 点后，格数必须按比例缩放，
+           * 否则「50 点画在 240/288 格里」→ 左侧细竖条。 */
+          ns[k] = Math.max(dv.length, Math.round(dv.length * n / Math.max(1, rawLen)));
+        }
         const lt = _mkSparkLastT.get(k);
         if (lt) snapLT[k] = lt;
       });
@@ -4276,9 +4288,18 @@
      * 不再每行每渲染都调 Session.state/dayEnded（OPPO 慢机降负载）。 */
     let _inPlayStale = false;
     let _endedK = false;
+    let _phK = '';
+    let _is24h = false;
     try {
-      const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
+      _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
       _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+      /* v762：7×24 滚动品种判定（crypto / session=always）——这类无「交易日结束」
+       * 概念，必须无条件铺满，绝不读 _mkSparkN（dayEnded 对它们恒 false）。 */
+      try {
+        const _a = U.get(k);
+        const _sk = (_a && (_a.sess || (U.GROUPS[_a.grp] && U.GROUPS[_a.grp].session))) || '';
+        _is24h = !!(_a && (_a.grp === 'crypto' || _sk === 'always'));
+      } catch (e24) {}
       /* v714：stale 标记 + 盘中 → 占位 */
       if (_mkSparkStale.has(k)) {
         _inPlayStale = !_endedK && (_phK === 'regular' || _phK === 'reg');
@@ -4309,9 +4330,17 @@
      * 收盘/休市态铺满格数一律用 vals 实长（这条序列就是完整一场）；盘中仍用
      * 全天格数（宽度=已开盘进度，既有设计）。 */
     if (_inPlayStale) _sparkStatInc('skipStale');
+    /* v762【全品种铺满根治】只有「真·盘中（regular 且本场未结束）且非 24h」才用 N
+     * 表达「已开盘进度」宽度；休市/收盘/盘前/周末、crypto/always 一律 valsV.length 铺满。
+     * 盘中脏 N（历史未按降采样缩放的 N > vals*3）就地校正为 vals.length。 */
+    const _inPlayReg = (_phK === 'regular' || _phK === 'reg') && !_endedK && !_is24h;
+    const _nRaw = _mkSparkN.get(k);
+    const _nUse = _inPlayReg
+      ? ((_nRaw && _nRaw > valsV.length * 3) ? valsV.length : _nRaw)
+      : valsV.length;
     tmp.innerHTML = _inPlayStale
       ? '<span class="mk-sp-ph" data-mksp></span>'
-      : mkSparkSVG(valsV, up, _endedK ? valsV.length : _mkSparkN.get(k));
+      : mkSparkSVG(valsV, up, _nUse);
     const node = tmp.firstChild;
     if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); _sparkStatInc('paint'); }
   }
@@ -4881,6 +4910,7 @@
   let extBusy = false;
   async function refreshExt(keys) {
     markTask('延展价refreshExt');
+    const _extT0 = (w.performance && performance.now) ? performance.now() : Date.now();
     if (extBusy || !w.API || typeof w.API.extQuotes !== 'function') return;
     const us = (keys || []).filter(k => {
       const a = U.get(k);
@@ -4897,18 +4927,35 @@
     extBusy = true;
     try {
       const map = await w.API.extQuotes(us);
-      us.forEach(k => {
-        const rec = map[k] || null;
-        if (!rec) {
-          if (S.ext[k]) { delete S.ext[k]; patchExt(k); }
-          return;
+      /* v762【降载】结果处理 + patchExt 改 rAF 分片（每帧 10 品种），
+       * 削同步 DOM 更新尖峰（真机曾 10.5s 阻塞）。 */
+      let _ei = 0;
+      const _applyChunk = () => {
+        const _end = Math.min(_ei + 10, us.length);
+        for (; _ei < _end; _ei++) {
+          const k = us[_ei];
+          const rec = map[k] || null;
+          if (!rec) {
+            if (S.ext[k]) { delete S.ext[k]; patchExt(k); }
+            continue;
+          }
+          S.ext[k] = rec;
+          patchExt(k);
         }
-        S.ext[k] = rec;
-        patchExt(k);
-      });
-    } catch (e) { /* 取不到就保持原样，行情页退化成「只有常规收盘价」 */ } finally {
-      extBusy = false;
-    }
+        if (_ei < us.length) {
+          if (w.requestAnimationFrame) w.requestAnimationFrame(_applyChunk);
+          else setTimeout(_applyChunk, 16);
+        } else {
+          extBusy = false;
+        }
+      };
+      _applyChunk();
+    } catch (e) { extBusy = false; }
+    /* v762：记录 refreshExt 单次真实同步耗时（await 网络 + 首段同步处理） */
+    try {
+      const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _extT0);
+      if (_ms > (w.__mpExtMaxMs || 0)) w.__mpExtMaxMs = _ms;
+    } catch (eExtMs) {}
   }
 
   /* v318 用户口径：头部不再单独显示盘前/盘后价格块 —— 它取 CNBC 延展报价、
@@ -11702,6 +11749,46 @@
       np.__mpWrapped = true;
     } catch (e) {}
   }
+
+  /* v762：同步写盘监控——包装 Storage.prototype.setItem，记录除已迁走快照外最慢的一次
+   * 同步写入（key/kb/ms），定位残余 localStorage 同步写卡顿。 */
+  (function wrapSetItem() {
+    try {
+      const _orig = w.Storage && w.Storage.prototype && w.Storage.prototype.setItem;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (k, v) {
+        const _t0 = (w.performance && performance.now) ? performance.now() : Date.now();
+        try {
+          return _orig.call(this, k, v);
+        } finally {
+          try {
+            const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _t0);
+            const _kb = Math.round((typeof v === 'string' ? v.length : 0) / 1024);
+            const _prev = w.__mpLsMax;
+            if (_ms > ((_prev && _prev.ms) || 0)) w.__mpLsMax = { key: String(k).slice(0, 24), kb: _kb, ms: _ms };
+          } catch (eL) {}
+        }
+      };
+      _wrap.__mpWrapped = true;
+      w.Storage.prototype.setItem = _wrap;
+    } catch (e) {}
+  })();
+
+  /* v762：长任务兜底监控——PerformanceObserver longtask 记录最长单次 JS 长任务 */
+  (function watchLongTask() {
+    try {
+      if (!w.PerformanceObserver) return;
+      const _po = new w.PerformanceObserver(function (list) {
+        try {
+          const _es = list.getEntries();
+          for (let i = 0; i < _es.length; i++) {
+            if (_es[i].duration > (w.__mpLongTaskMaxMs | 0)) w.__mpLongTaskMaxMs = Math.round(_es[i].duration);
+          }
+        } catch (eL) {}
+      });
+      try { _po.observe({ type: 'longtask', buffered: true }); } catch (eO) {}
+    } catch (e) {}
+  })();
   const MP_SAFE = (() => {
     try { const np = w.NativePulse; return !!(np && np.getSafeMode && np.getSafeMode()); }
     catch (e) { return false; }
@@ -12500,9 +12587,12 @@
           : '最近阻塞: 无';
         /* v756 P3：renderFeed 单次同步耗时峰值（真机曾 16392ms） */
         const feedMaxLine = 'feedMax: ' + ((w.__mpFeedMaxMs | 0) || 0) + 'ms';
-        /* v761：耗时行——snap（saveSparkSnap 同步段）/ feed（renderFeed）/ bridge（最慢桥） */
+        /* v761/v762：耗时行——snap/feed/ext/lsMax/lt/bridge */
+        const _ls = w.__mpLsMax;
         const costLine = '耗时: snap=' + ((w.__mpSnapMaxMs | 0) || 0) + 'ms feed='
-          + ((w.__mpFeedMaxMs | 0) || 0) + 'ms bridge='
+          + ((w.__mpFeedMaxMs | 0) || 0) + 'ms ext=' + ((w.__mpExtMaxMs | 0) || 0) + 'ms lsMax='
+          + (_ls ? (_ls.key + ':' + _ls.ms + 'ms/' + _ls.kb + 'KB') : '无')
+          + ' lt=' + ((w.__mpLongTaskMaxMs | 0) || 0) + 'ms bridge='
           + ((w.__mpBridgeName || '无') + ':' + ((w.__mpBridgeMs | 0) || 0) + 'ms');
         /* v757 P0p：缩略图全链路计数（真机全黑定位用）
          * v758 P0s：追加预览开关态 + fillMkSparks 入口四计数 */
