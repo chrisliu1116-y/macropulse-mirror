@@ -5382,6 +5382,37 @@
       return Object.assign({}, c.r, { src: 'cache', cachedAt: c.t });
     } catch (e) { return null; }
   }
+  /* v750【收盘态缩略图快照兜底】冷门品种（半导体 H30184 / 铠侠 285A）min cache
+   * 从未写成（历史上只在缩略图链成功过），休市/收盘时详情读 readMinCache 恒 miss、
+   * 网络竞速又失败 → 详情一直「加载中」/报 empty。缩略图却因 SPARK_SNAP_KEY 有图。
+   * 这里把缩略图快照（降采样 close 序列 + 末点时间 + 格数）重建为 points 返回，
+   * src='cache'（REAL_SOURCES 白名单已有），供详情直接绘图并标注「快照数据」。
+   * 与 app.js 的 SPARK_SNAP_KEY 同一 localStorage 键，读的是同一份数据。 */
+  function readSparkSnapFallback(key) {
+    try {
+      if (!w.localStorage) return null;
+      const raw = localStorage.getItem('mm_b3xp_quiet_n9');   // = app.js SPARK_SNAP_KEY
+      if (!raw) return null;
+      const snap = JSON.parse(raw);
+      if (!snap || !snap.data || !snap.data[key]) return null;
+      const vals = snap.data[key];
+      if (!Array.isArray(vals) || vals.length < 4) return null;
+      /* 快照已按「全有限正数」校验过（loadSparkSnap），这里再兜一层防脏数据 */
+      if (!vals.every(x => typeof x === 'number' && isFinite(x) && x > 0)) return null;
+      const N = (snap.n && snap.n[key]) || 0;
+      const lt = (snap.lt && snap.lt[key]) || 0;
+      const m = vals.length;
+      /* 重建时间轴：末点 lt 往前均匀 N 格（分钟）。快照只有 close 序列无逐点 time，
+       * 用格数均匀反推近似时间轴——画出的「上一场形态」准确，仅图例分钟刻度近似。 */
+      const gran = N > 0 ? Math.max(1, Math.round(N / m)) : 1;
+      const pts = new Array(m);
+      for (let i = 0; i < m; i++) {
+        pts[i] = { time: lt - (m - 1 - i) * gran * 60, close: vals[i] };
+      }
+      return { points: pts, preClose: vals[0], regClose: vals[m - 1], src: 'cache',
+               snapshot: true, note: 'snapshot fallback (v750)' };
+    } catch (e) { return null; }
+  }
   function writeMinCache(key, r) {
     try {
       if (!w.localStorage || !r || r.failed || r.synthetic || !r.points || r.points.length < 15) return;
@@ -5451,7 +5482,17 @@
       _cacheOK = _ended && _ph !== 'pre' && _ph !== 'post';
     } catch (eP) {}
     let _cacheHit = null;
-    if (_cacheOK) { _cacheHit = readMinCache(key); if (_cacheHit) return _cacheHit; }
+    if (_cacheOK) {
+      _cacheHit = readMinCache(key);
+      if (_cacheHit) return _cacheHit;
+      /* v750【收盘态快照兜底】min cache miss 但缩略图快照有该品种 → 直接秒进
+       * （与 readMinCache 命中同路径，不走后续 v310 校准/防线）。覆盖冷门品种
+       * 「缩略图有图、详情黑屏」，也让详情不再等网络超时。 */
+      try {
+        const _snap0 = readSparkSnapFallback(key);
+        if (_snap0) return _snap0;
+      } catch (eSnap0) { /* 快照读失败不拦网络路径 */ }
+    }
     let r = finalize(await withLiveTip(key, await intradayRaw(key)), 'intraday');
     /* v659【盘前/盘后：蓝色reg段优先缓存，黄色pre/post段实时】用户口径：
      * 缓存只缓存「正式盘中那条」(蓝色 reg)，盘前/盘后段(黄色)必须实时。
