@@ -651,6 +651,7 @@
     busy: false,
     queue: new Set(),
     async refresh(keys, force) {
+      markTask('QuoteHub刷新');
       keys.forEach(k => { const c = this.cache[k]; if (c) paintQuote(k, c); });
       /* force：行情页高频轮询用，不等 25 秒 TTL 直接拉最新。 */
       const need = force ? keys.slice() : keys.filter(k => {
@@ -2103,6 +2104,7 @@
   }
 
   async function runVerify(items) {
+    markTask('行情验证runVerify');
     // 只验证真实抓取的快讯：演示条目没有真实发布时间，
     // 去对行情做「消息后 5 分钟」归因只会得出编造的因果关系
     const todo = items.filter(n => n.live === true && !n.noAsset && (n.direct || []).length).slice(0, 8);
@@ -3976,6 +3978,11 @@
       saveSparkSnap(true);
     });
   } catch (eSnapEv) { /* 环境不支持不影响功能 */ }
+  /* v757 P0p：缩略图全链路计数器（零 DOM 开销），诊断面板 spark 行用。 */
+  w.__mpSparkStat = w.__mpSparkStat || { load: 0, fetch: 0, paint: 0, skipStale: 0, noSlot: 0, fail: 0 };
+  function _sparkStatInc(field) {
+    try { const s = w.__mpSparkStat; if (s) s[field]++; } catch (e) {}
+  }
   function loadSparkSnap() {
     let snap = null;
     try { snap = store.get(SPARK_SNAP_KEY, null); } catch (e) {}
@@ -4021,10 +4028,20 @@
         /* v221：快照只是「首屏秒开」用的旧数据，必须标记成 stale，
          * 让 loadMkSpark 仍然去拉真实分时。原来靠 `vals === undefined` 判断，
          * 快照一填进去就再也不会请求 —— 盘中一直拿昨天的全天曲线，
-         * 缩略图自然是「铺满整格」（用户：缩略图还是老样子）。 */
-        _mkSparkStale.add(k);
+         * 缩略图自然是「铺满整格」（用户：缩略图还是老样子）。
+         * v757 P0r：crypto（7×24）快照末点 <10 分钟 → 当新鲜数据秒画，不标 stale
+         * （否则恒盘中态被 v714 短路拒画，必须等补拉才出图，真机缩略图全黑）。 */
+        let _fresh7x24 = false;
+        try {
+          const _a = U.get(k);
+          if (_a && _a.grp === 'crypto' && snap.lt && snap.lt[k]) {
+            _fresh7x24 = (Date.now() - snap.lt[k] * 1000) < 10 * 60000;
+          }
+        } catch (e7) {}
+        if (!_fresh7x24) _mkSparkStale.add(k);
         /* v636：快照数据也记「数据时间」= 快照保存时刻，10 分钟后照常强制刷新 */
         if (snap.at) _mkSparkAt.set(k, snap.at);
+        _sparkStatInc('load');
         n++;
       }
     });
@@ -4037,6 +4054,7 @@
   let _snapLT = {};
   function _snapLTRef() { return _snapLT; }
   function saveSparkSnap(force) {
+    markTask('快照写盘saveSparkSnap');
     try {
       const now = Date.now();
       /* 【v737 节流 60s → 8s】v715 为降负载把快照写入节流到 60 秒，但 saveSparkSnap
@@ -4164,6 +4182,7 @@
     let slot = null;
     body.querySelectorAll('[data-mksp]').forEach(el => { if (el.dataset.mksp === k) slot = el; });
     if (!slot) {
+      _sparkStatInc('noSlot');
       /* v756 P0o：槽位缺失（renderMarket 重建窗口）不再静默丢弃——数据本就在 _mkSpark
        * 内存，重入队列一次等下一帧/重建后补画；_sparkRetry 上限 2 防死循环。 */
       const r = (_sparkRetry.get(k) || 0) + 1;
@@ -4231,11 +4250,12 @@
      * 画新 vals → 曲线只占 30% 宽（用户 12:49 实测 A股缩略图全是左边小曲线）。
      * 收盘/休市态铺满格数一律用 vals 实长（这条序列就是完整一场）；盘中仍用
      * 全天格数（宽度=已开盘进度，既有设计）。 */
+    if (_inPlayStale) _sparkStatInc('skipStale');
     tmp.innerHTML = _inPlayStale
       ? '<span class="mk-sp-ph" data-mksp></span>'
       : mkSparkSVG(valsV, up, _endedK ? valsV.length : _mkSparkN.get(k));
     const node = tmp.firstChild;
-    if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); }
+    if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); _sparkStatInc('paint'); }
   }
 
   async function loadMkSpark(k) {
@@ -4290,6 +4310,7 @@
     }
     const held = (_mkSparkHold.get(k) || 0) > Date.now();
     if (_sparkNetReady && !cooling && !held && (vals === undefined || stale || _aged)) {
+      _sparkStatInc('fetch');
       try {
         /* v368：缩略图属「后台预热」，标记后走低优先级串行队列 —— 用户在
          * 详情页点开的请求会插队，不会被这 80 多个预热请求堵住。 */
@@ -4307,6 +4328,7 @@
           ? !!w.API.trusted(r)
           : !(r && (r.failed || r.synthetic)));
         if (!trustOk) {
+          _sparkStatInc('fail');
           /* v624【缩略图永久停在昨天】v596 后 intraday 遇「数据源返回昨日整场」
            * 会判 failed 并落 readMinCache（昨天）兜底。缩略图这里拿到 failed
            * 后原逻辑只在 vals===undefined 时标失败；若已有旧 vals（首屏快照/
@@ -4329,6 +4351,7 @@
         if (nv.length >= 4) {
           /* v750：退化序列拦截（黄金细竖条）——拒用本次数据覆盖，保留旧快照/占位 */
           if (degenerateSpark(nv)) {
+            _sparkStatInc('fail');
             _mkSparkStale.add(k);
             sparkFailMark(k);
             return;
@@ -4346,12 +4369,13 @@
           try { if (w.API && w.API.writeMinCache) w.API.writeMinCache(k, r); } catch (eW) { /* 写缓存失败不拦缩略图 */ }
           scheduleSparkSnap();             // v738：尾随防抖，静默 3 秒后整批写盘
         } else if (vals === undefined) {
+          _sparkStatInc('fail');
           /* v242：只记失败，不永久写 null。
            * 原来失败即 set(k,null)，之后 vals===undefined 不成立、stale 也不成立，
            * 这一行再也不会重试 —— 网络抖一下就永久空白（用户截图里的灰块）。 */
           sparkFailMark(k);
         }
-      } catch (e) { if (vals === undefined) sparkFailMark(k); }
+      } catch (e) { if (vals === undefined) { _sparkStatInc('fail'); sparkFailMark(k); } }
       finally { if (w.API && w.API.bgEnd) w.API.bgEnd(); }
     }
     if (!vals) return;
@@ -7725,6 +7749,7 @@
     }
 
     const tick = async () => {
+      markTask('预警扫描alertTick');
       try {
         const keys = w.Alert.activeKeys();
         if (!keys.length) return;
@@ -8354,6 +8379,7 @@
 
   /** 把当前信息流回写进池子（pool 内部 5 秒合并一次落盘，配额不足自动降级） */
   function poolSync() {
+    markTask('池子同步poolSync');
     const P = w.NewsPool;
     if (!P) return;
     try {
@@ -8405,6 +8431,7 @@
   }
 
   async function pollFlash(soft) {
+    markTask('快讯轮询pollFlash');
     const firstPoll = !pollFlash._inited;
     pollFlash._inited = true;
     /* 冷启动（清过缓存/首次打开）先把状态置成「正在接入」，别让顶部显示「未接入」
@@ -11967,6 +11994,7 @@
     // 摊薄每 30s 一次的全量 Session 重算尖峰（Intl 已缓存，重算为纯内存，仍削峰值）。
     let _sessShard = 0;
     setInterval(() => {
+      markTask('session30s重算');
       try {
         const ks = Object.keys(S.session);
         if (!ks.length) return;
@@ -12291,6 +12319,11 @@
           : '最近阻塞: 无';
         /* v756 P3：renderFeed 单次同步耗时峰值（真机曾 16392ms） */
         const feedMaxLine = 'feedMax: ' + ((w.__mpFeedMaxMs | 0) || 0) + 'ms';
+        /* v757 P0p：缩略图全链路计数（真机全黑定位用） */
+        const _ss = w.__mpSparkStat || {};
+        const sparkLine = 'spark: 载入' + (_ss.load | 0) + ' 补拉' + (_ss.fetch | 0)
+          + ' 画' + (_ss.paint | 0) + ' 拒stale=' + (_ss.skipStale | 0)
+          + ' 缺槽=' + (_ss.noSlot | 0) + ' 失败=' + (_ss.fail | 0);
         let ver = w.__mpDiag.ver;
         try {
           const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
@@ -12315,6 +12348,7 @@
           + '<br>' + longLine
           + '<br>' + evLine
           + '<br>' + feedMaxLine
+          + '<br>' + sparkLine
           + '<br>A股:' + line
           + '<br>(点角标收起 · 点面板重测)</div>';
       };
