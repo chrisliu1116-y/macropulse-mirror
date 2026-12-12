@@ -319,8 +319,15 @@
   function scheduleSave() {
     try {
       if (timer) clearTimeout(timer);
-      timer = setTimeout(function () { save(); }, SAVE_DELAY);
-    } catch (e) { /* 定时器都挂了就放弃落盘，内存照用 */ }
+      /* v763【启动期大对象序列化让路】save() 会同步 JSON.stringify 整个池子
+       * （72h 全量可 1500~2500 条 ≈ 数百 KB）+ setItem，在启动 60s 内触发会卡主线程。
+       * 改 requestIdleCallback：空闲才落盘；空闲不可用时 setTimeout 5s 兜底。 */
+      if (typeof requestIdleCallback === 'function') {
+        timer = requestIdleCallback(function () { save(); }, { timeout: 8000 });
+      } else {
+        timer = setTimeout(function () { save(); }, SAVE_DELAY);
+      }
+    } catch (e) { try { timer = setTimeout(function () { save(); }, SAVE_DELAY); } catch (e2) {} }
   }
 
   function stats() {
