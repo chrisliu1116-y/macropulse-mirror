@@ -4109,7 +4109,10 @@
         const _lt = _mkSparkLastT.get(k);
         if (_lt && w.Session && w.Session.stateAt) {
           const _dLast = (() => { try {
-            const z = new Date(_lt * 1000 + 8 * 3600 * 1000);   // 伪UTC→北京时间
+            /* v752【P2d】分时点 time 已是「伪UTC=北京钟面」口径（tMin/bnKline shift(+8h) 统一），
+             * 其 UTC 日期分量即北京日期——旧代码再加 +8h 累计 +16h，导致每天北京 16:00 后
+             * 末点被算成「明天」而误判占位（crypto 7×24 每天 16:00 后缩略图必黑）。去掉 +8h。 */
+            const z = new Date(_lt * 1000);
             return z.toISOString().slice(0, 10);
           } catch (e) { return ''; } })();
           const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -4232,6 +4235,9 @@
           if (pts.length) _mkSparkLastT.set(k, pts[pts.length - 1].time);
           _mkSparkStale.delete(k);
           _mkSparkAt.set(k, Date.now());   // v636
+          /* v752【P1c】缩略图链成功后写分时缓存，打通缩略图↔详情——半导体类
+           * 「缩略图有图、详情缓存 miss」的结构性根因（此前 writeMinCache 只在详情出口调用）。 */
+          try { if (w.API && w.API.writeMinCache) w.API.writeMinCache(k, r); } catch (eW) { /* 写缓存失败不拦缩略图 */ }
           scheduleSparkSnap();             // v738：尾随防抖，静默 3 秒后整批写盘
         } else if (vals === undefined) {
           /* v242：只记失败，不永久写 null。
