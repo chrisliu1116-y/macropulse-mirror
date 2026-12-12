@@ -3676,6 +3676,24 @@
     const out = raw.filter(v => v >= med * 0.5 && v <= med * 2);   // ② 离群防护
     return out.length >= 4 ? out : raw;
   }
+  /* v750【缩略图退化序列拦截】周末上游（sina/em）给「填充序列」：末点与上一条
+   * 报价拼接、价位几乎无变化 → 缩略图被画成一根细竖条（黄金/美债/原油实测）。
+   * 清洗后若去重收盘价 ≤3 或相对跨度 <0.1%，判退化 → 拒用本次数据覆盖，
+   * 保留旧快照/占位。 */
+  function degenerateSpark(vals) {
+    try {
+      if (!Array.isArray(vals) || vals.length < 4) return true;
+      const uniq = new Set(vals.map(x => Math.round(x * 1000))).size;
+      if (uniq <= 3) return true;
+      let mn = Infinity, mx = -Infinity;
+      for (let i = 0; i < vals.length; i++) {
+        if (vals[i] < mn) mn = vals[i];
+        if (vals[i] > mx) mx = vals[i];
+      }
+      if (!(mn > 0)) return true;
+      return (mx - mn) / mn < 0.001;
+    } catch (e) { return false; }
+  }
 
   function sparkFullN(k, pts) {
     const n = pts.length;
@@ -4024,6 +4042,8 @@
       const pts = (regPts.length > 3 ? regPts : data.points);
       const nv = sparkValsFromPts(pts);
       if (nv.length < 4) return;
+      /* v750：退化序列（细竖条）不覆盖列表缩略图，保留旧快照 */
+      if (degenerateSpark(nv)) return;
       _mkSpark.set(key, nv);
       _mkSparkN.set(key, sparkFullN(key, pts));
       if (pts.length) _mkSparkLastT.set(key, pts[pts.length - 1].time);
@@ -4181,6 +4201,12 @@
         const pts = (regPts.length > 3 ? regPts : allPts);
         const nv = sparkValsFromPts(pts);   // v644：清洗 0 值/离群（末尾垂直跳水根因）
         if (nv.length >= 4) {
+          /* v750：退化序列拦截（黄金细竖条）——拒用本次数据覆盖，保留旧快照/占位 */
+          if (degenerateSpark(nv)) {
+            _mkSparkStale.add(k);
+            sparkFailMark(k);
+            return;
+          }
           vals = nv;
           _mkSpark.set(k, vals);
           _mkSparkFail.delete(k);
@@ -11331,6 +11357,11 @@
 
   function boot() {
     markPhase('boot');
+    /* v750【冷启动分段耗时打点】诊断条 boot 行用。performance.now() 精确到亚毫秒，
+     * 只测主线程同步段，用于判断 10~20s 卡顿是否发生在 H5 主线程。 */
+    const _now0 = (w.performance && performance.now) ? performance.now() : 0;
+    const _bootStat = { hydrate: 0, render: 0, session: 0, total: 0 };
+    try { w.__mpDiag.boot = _bootStat; } catch (eBoot) {}
     /* v457【时间bug污染缓存一次性清理】 Worker 时区bug曾把新闻 ts 推后8小时（未来时间），
      * v452纯读KV那版把脏时间写进了本地 NewsPool。这里一次性检测并清空被污染的池子，
      * 让下次抓取重建正确时间的新闻。只执行一次（localStorage 标记），不反复清用户数据。 */
@@ -11508,6 +11539,8 @@
       store.set('mm_data_ver', dv);
     } catch (e) { /* 存储不可用（隐私模式）→ 跳过，不影响正常抓取 */ }
     buildNews();
+    /* v750：hydrate 段（buildNews 内含 hydrateFromPool 同步灌池） */
+    try { _bootStat.hydrate = Math.round((w.performance && performance.now ? performance.now() : 0) - _now0); } catch (eBoot2) {}
     /* 【改造1·首屏快照】在首次渲染行情前，回填上次的报价 + 分时线，
      * 让打开瞬间即有价格和分时，不等首轮网络。随后 refresh 会静默覆盖。 */
     try { loadQuoteSnap(); } catch (e) {}
@@ -11527,11 +11560,19 @@
     renderSNR();
     renderSrcGrid();
     renderFeed();
+    /* v750：render 段（首屏列表渲染完成） */
+    try { _bootStat.render = Math.round((w.performance && performance.now ? performance.now() : 0) - _now0); } catch (eBoot3) {}
     renderSettings();
     updateShellPill();
 
     Object.keys(U.ASSETS).forEach(k => { S.session[k] = null; });
     Object.keys(U.ASSETS).forEach(k => sessionOf(k));
+    /* v750：session 段（时段判定循环，增量）+ total */
+    try {
+      const _now2 = (w.performance && performance.now) ? performance.now() : 0;
+      _bootStat.session = Math.max(0, Math.round(_now2 - _now0 - (_bootStat.render || 0)));
+      _bootStat.total = Math.round(_now2 - _now0);
+    } catch (eBoot4) {}
 
     radar = new w.Radar({
       // 归因只认「事件型」快讯；行情播报（跌超/跳水/跌幅扩大）是结果，不是原因
@@ -11959,10 +12000,20 @@
       if (!el) {
         el = d.createElement('div');
         el.id = 'mpShellDiag';
-        el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99999;background:rgba(10,14,21,.94);color:#9fb0c3;font:11px/1.5 monospace;padding:8px 10px;border-radius:8px;max-width:94vw;white-space:pre-wrap;word-break:break-all;';
+        el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99999;font:11px/1.5 monospace;';
         d.body.appendChild(el);
       }
-      const refresh = async () => {
+      /* v750：壳版本（appVer 桥；非壳环境回退 web） */
+      const shellVer = (() => {
+        try { return (w.NativePulse && w.NativePulse.appVer) ? w.NativePulse.appVer() : 'web'; }
+        catch (e) { return 'web'; }
+      })();
+      const boot = w.__mpDiag.boot || null;
+      const bootLine = boot && boot.total != null
+        ? ('boot: hydrate=' + (boot.hydrate | 0) + 'ms render=' + (boot.render | 0)
+            + 'ms total=' + (boot.total | 0) + 'ms')
+        : 'boot: 未打点';
+      const renderPanel = async () => {
         let ver = w.__mpDiag.ver;
         try {
           const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
@@ -11977,14 +12028,29 @@
           line = (r && r.src ? ('src=' + r.src) : 'fail') + ' ' + (Date.now() - t0) + 'ms'
                + (f ? ('  通道=' + f.ch + ' ' + f.ms + 'ms ' + (f.ok ? ('HTTP' + f.code) : (f.err || f.code))) : '');
         } catch (e) { line = 'ERR ' + String((e && e.message) || e); }
-        el.textContent = '版本=' + (ver || '?')
-          + '\n壳UA=' + (w.__mpDiag.uaShell ? 'Y' : 'N')
-          + '\n启动cacheAX=' + w.__mpDiag.cacheAX + '字节'
-          + '\nA股:' + line
-          + '\n(点我重测)';
+        el.innerHTML = '<div style="background:rgba(10,14,21,.94);color:#9fb0c3;padding:8px 10px;'
+          + 'border-radius:8px;white-space:pre-wrap;word-break:break-all;max-width:94vw;'
+          + 'border:1px solid rgba(159,176,195,.25);">'
+          + '版本=' + (ver || '?')
+          + '<br>壳=' + shellVer
+          + '<br>启动cacheAX=' + w.__mpDiag.cacheAX + '字节'
+          + '<br>' + bootLine
+          + '<br>A股:' + line
+          + '<br>(点角标收起 · 点面板重测)</div>';
       };
-      el.onclick = refresh;
-      refresh();
+      el.onclick = () => {
+        if (el.dataset.open === '1') {
+          el.innerHTML = '';
+          el.dataset.open = '0';
+        } else {
+          el.dataset.open = '1';
+          try { renderPanel(); } catch (ePanel) {}
+        }
+      };
+      /* v750：默认折叠为左下角极小角标，不再常驻遮挡 */
+      el.innerHTML = '<div style="background:rgba(10,14,21,.9);color:#9fb0c3;width:10px;'
+        + 'height:10px;border-radius:50%;border:1px solid #9fb0c3;opacity:.85;"></div>';
+      el.dataset.open = '0';
     } catch (e) {}
   }
 
