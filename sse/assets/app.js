@@ -475,7 +475,6 @@
     updateCards(S.cursor >= 0 ? S.cursor : S.axis.length - 1);
     renderAll();
     postStatus();
-    effectCacheSet('mm_effect_breadth_v1', b);   // v759：轮询刷新成功落盘
     return true;
   }
   function startRemoteRefresh() {
@@ -1688,51 +1687,25 @@
       applyTheme(next);
     });
 
-    /* v759【缓存优先·用户规划】赚钱效应只拉 GitHub 静态 JSON，应严格执行：
-     * ① 本地有有效缓存 → 秒读缓存渲染，不等网络；② 无缓存 → 实时拉取并落盘；
-     * ③ 进入下一交易日 + 到更新时间 → 才自动实时拉取刷新。缓存 6h 内有效。 */
-    function effectCacheGet(key) {
-      try {
-        var raw = localStorage.getItem(key);
-        if (!raw) return null;
-        var c = JSON.parse(raw);
-        if (!c || !c.at || !c.data) return null;
-        if (Date.now() - c.at > 6 * 3600 * 1000) return null;   // 超 6h 失效
-        return c.data;
-      } catch (e) { return null; }
-    }
-    function effectCacheSet(key, data) {
-      try {
-        if (!data || !data.dates || !data.dates.length) return;
-        localStorage.setItem(key, JSON.stringify({ at: Date.now(), data: data }));
-      } catch (e) {}
-    }
-
     /* v563【首屏直落最新】原来先用本地 data/breadth.json（可能停在前一交易日），
      * 再靠 startRemoteRefresh() 异步竞速云端才有最新 —— 用户打开头几秒看到的
      * 是昨天那根（截图 11-20），要等一会才跳到最新。现在反过来：
-     * 先给远程 2.5s 窗口拿最新，拿到直接用；超时/失败再落本地快照，不阻塞首屏太久。 */
+     * 先给远程 2.5s 窗口拿最新，拿到直接用；超时/失败再落本地快照，不阻塞首屏太久。
+     * v760：撤销 v759 的 6h localStorage 缓存——用户口径：数据每交易日 15:00 由 cron-job
+     * 更新一次、到下一交易日 15:00 前都该用同一份，6h 失效既不符合「交易日到点」逻辑
+     * 又白占 localStorage（breadth+sse 共 ~2MB）；JSON 获取本身很快，赚钱效应卡的真凶是
+     * 主站 fillMkSparks 风暴（v759 已根治），不是缓存。恢复 v563 原样。 */
     var localB = loadJSON('data/breadth.json');
-    /* v759：缓存优先——有 6h 内缓存直接秒读，不等远程（修「赚钱效应半天出不来」） */
-    var _cB = effectCacheGet('mm_effect_breadth_v1');
-    var firstB;
-    if (_cB) {
-      firstB = Promise.resolve(_cB);
-    } else {
-      var remoteFirst = new Promise(function (resolve) {
-        var done = false;
-        var t = setTimeout(function () { if (!done) { done = true; resolve(null); } }, 2500);
-        remoteBreadth().then(function (rb) {
-          if (!done) { done = true; clearTimeout(t); resolve(rb || null); }
-        }, function () { if (!done) { done = true; clearTimeout(t); resolve(null); } });
-      });
-      firstB = remoteFirst.then(function (rb) {
-        if (rb) { effectCacheSet('mm_effect_breadth_v1', rb); return rb; }
-        return null;
-      }).then(function (rb) {
-        return rb || localB;
-      }).catch(function () { return localB; });
-    }
+    var remoteFirst = new Promise(function (resolve) {
+      var done = false;
+      var t = setTimeout(function () { if (!done) { done = true; resolve(null); } }, 2500);
+      remoteBreadth().then(function (rb) {
+        if (!done) { done = true; clearTimeout(t); resolve(rb || null); }
+      }, function () { if (!done) { done = true; clearTimeout(t); resolve(null); } });
+    });
+    var firstB = remoteFirst.then(function (rb) {
+      return rb || localB;   // 远程拿到（已按末日选最优源）→ 直接用；否则本地
+    }).catch(function () { return localB; });
     firstB
       .then(function (b) {
         if (!b || !b.dates || !b.dates.length) throw new Error('breadth empty');
@@ -1760,25 +1733,9 @@
         $('dot').classList.add('old');
       });
 
-    /* v759：sse 缓存优先——有 6h 内缓存直接秒读，后台静默刷新落盘 */
-    var _cS = effectCacheGet('mm_effect_sse_v1');
-    var sseSrc;
-    if (_cS) {
-      sseSrc = Promise.resolve(_cS);
-      /* 后台静默刷新（不阻塞首屏），成功落盘 + 原地换数据 */
-      loadRemoteS().then(function (k) {
-        if (k && sseOK(k)) {
-          effectCacheSet('mm_effect_sse_v1', k);
-          if (S.B) { applySse(k); renderAll(); }
-        }
-      }).catch(function () {});
-    } else {
-      sseSrc = loadRemoteS();
-    }
-    sseSrc
+    loadRemoteS()
       .then(function (k) {
         if (!sseOK(k)) throw new Error('sse-symbol-check');
-        effectCacheSet('mm_effect_sse_v1', k);
         applySse(k);
         if (S.B) cmp.disabled = false;
         cmp.title = '';
