@@ -2750,7 +2750,9 @@
     return null;
   }
   function gradeCoreRules(title, brief, important, stocks) {
-    title = desig(title); brief = desig(brief);
+    /* v767：判级前统一截断前 600 字符（防超长正文触发 581 正则灾难性回溯，
+     * 与 v764 enrich 入口截断同口径，覆盖 _grade 全部入口不遗漏） */
+    title = desig(title).slice(0, 600); brief = desig(brief).slice(0, 600);
     const text = title + ' ' + brief;
     const head = title;
     const scope = String(head || '').trim().length >= THRESHOLDS.HEAD_MIN_LEN ? head : text;
