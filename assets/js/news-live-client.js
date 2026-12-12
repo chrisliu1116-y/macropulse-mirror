@@ -5775,22 +5775,29 @@
         if (doc.querySelector('parsererror')) throw new Error('XML 解析失败');
         const items = doc.querySelectorAll('item');
         if (!items.length) throw new Error('无条目');
-        for (const it of items) {
-          const title = clean(it.querySelector('title') ? it.querySelector('title').textContent : '');
-          if (!title) continue;
-          const desc = clean(it.querySelector('description') ? it.querySelector('description').textContent : '');
-          const link = clean(it.querySelector('link') ? it.querySelector('link').textContent : '');
-          const pub = it.querySelector('pubDate') ? it.querySelector('pubDate').textContent : '';
-          out.push({
-            id: 'feed-' + Math.abs(hashStr(feed.name + title + pub)),
-            ts: parseRssTime(pub),
-            title: title,
-            brief: desc || title,
-            src: feed.name,
-            url: link,
-            important: false,
-            stocks: [],
-          });
+        /* v769：RSS 条目循环改分片（每片 10 条 + setTimeout(0) 让出主线程），
+         * 避免多源并发返回几百条后同步解析连成超长微任务链 */
+        const _itemArr = Array.from(items);
+        for (let _i = 0; _i < _itemArr.length; _i += 10) {
+          const _chunk = _itemArr.slice(_i, _i + 10);
+          for (const it of _chunk) {
+            const title = clean(it.querySelector('title') ? it.querySelector('title').textContent : '');
+            if (!title) continue;
+            const desc = clean(it.querySelector('description') ? it.querySelector('description').textContent : '');
+            const link = clean(it.querySelector('link') ? it.querySelector('link').textContent : '');
+            const pub = it.querySelector('pubDate') ? it.querySelector('pubDate').textContent : '';
+            out.push({
+              id: 'feed-' + Math.abs(hashStr(feed.name + title + pub)),
+              ts: parseRssTime(pub),
+              title: title,
+              brief: desc || title,
+              src: feed.name,
+              url: link,
+              important: false,
+              stocks: [],
+            });
+          }
+          if (_i + 10 < _itemArr.length) await new Promise(r => setTimeout(r, 0));
         }
       } catch (e) {
         errors.push(feed.name + ': ' + String((e && e.message) || e));
@@ -6547,6 +6554,7 @@
      * 后续 collect 的 enrich 全量处理连成一个超长微任务链（真机 14.2s 根因）。
      * 改 for...of 严格串行，每条翻译后 setTimeout(100) 让出主线程。 */
     const work = (async () => {
+      const _t = (n, f) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(n, f) : f());
       for (const r of todo) {
         const src = String(r.title);
         if (Z.isEn(src)) {
@@ -6555,13 +6563,17 @@
             /* 订阅源（推文）抓下来时 titleEn 已经是**整段原文**，而这里拿来翻的是
              * 截到 90 字带「…」的标题。若无条件覆盖，中英对照的英文那半边就只剩开头
              * 一句了 —— 用户要看的就是完整原话。所以已有 titleEn 时保留不覆盖。 */
-            if (!r.titleEn) r.titleEn = src;
-            r.title = zh;
+            _t('tr:apply', () => {
+              if (!r.titleEn) r.titleEn = src;
+              r.title = zh;
+            });
           }
         }
         if (r.brief && Z.isEn(String(r.brief).slice(0, 120))) {
           const zb = await zhOne(Z, String(r.brief));
-          if (zb && cjkCount(zb) >= 2) { r.briefEn = r.brief; r.brief = zb; }
+          if (zb && cjkCount(zb) >= 2) {
+            _t('tr:apply', () => { r.briefEn = r.brief; r.brief = zb; });
+          }
         }
         await new Promise(res => setTimeout(res, 100));
       }
