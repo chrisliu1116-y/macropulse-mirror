@@ -4223,6 +4223,14 @@
       snapN
     };
   };
+  /* v748：同源代理恢复 → 清全部缩略图失败冷却并立刻补拉一轮
+   * （冷启动 server.py 未醒时首轮全败进退避；唤醒后没有这个联动，
+   * 失败品种要等 12s~120s 才重试——用户看到「一批品种一直黑」）。 */
+  w.addEventListener('mp_proxy_recovered', () => {
+    try { _mkSparkFail.clear(); } catch (e) {}
+    setTimeout(() => { try { fillMkSparks(); } catch (e) {} }, 300);
+  });
+
   function fillMkSparks() {
     const body = $('#marketBody');
     if (!body || !w.API || !w.API.intraday) return;
