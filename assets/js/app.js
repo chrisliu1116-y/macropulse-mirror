@@ -4011,7 +4011,29 @@
     const f = _mkSparkFail.get(k);
     _mkSparkFail.set(k, { at: Date.now(), n: ((f && f.n) || 0) + 1 });
   }
-  const _mkSparkHold = new Map();   // v734：k -> 到期时间戳（期间不再发网络请求）
+  const _mkSparkHold = new Map();   // v34：k -> 到期时间戳（期间不再发网络请求）
+  /* v746【详情↔列表同步】详情分时取数成功（charts.js 调用）后，用同一份数据立即
+   * 刷新该品种的列表缩略图——用户 12:49 实测「详情对、切回列表缩略图还是错的」：
+   * 列表队列此前失败进了退避冷却（最长 120s），详情的成功取数不会传导给列表。
+   * 这里直接用详情的数据重画该行缩略图并清除失败冷却/重置快照。 */
+  w.__mpSparkRefresh = function (key, data) {
+    try {
+      if (!key || !data || !data.points || data.points.length < 4) return;
+      const hasSeg = data.points.some(p => p.seg);
+      const regPts = hasSeg ? data.points.filter(p => p.seg === 'reg') : data.points;
+      const pts = (regPts.length > 3 ? regPts : data.points);
+      const nv = sparkValsFromPts(pts);
+      if (nv.length < 4) return;
+      _mkSpark.set(key, nv);
+      _mkSparkN.set(key, sparkFullN(key, pts));
+      if (pts.length) _mkSparkLastT.set(key, pts[pts.length - 1].time);
+      _mkSparkFail.delete(key);
+      _mkSparkStale.delete(key);
+      _mkSparkAt.set(key, Date.now());
+      paintSparkSlot(key, nv);
+      saveSparkSnap(true);
+    } catch (e) { }
+  };
   /* v734：把绘制段抽成独立函数 —— 缓存秒开时先画一次，网络回来后（可能）再画一次。 */
   function paintSparkSlot(k, valsV) {
     const body = $('#marketBody');
@@ -4038,9 +4060,10 @@
      * v715：stale 判定前置短路——非 stale 的绝大多数行走 O(1) 直接返回，
      * 不再每行每渲染都调 Session.state/dayEnded（OPPO 慢机降负载）。 */
     let _inPlayStale = false;
+    let _endedK = false;
     try {
       const _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
-      const _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
+      _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
       /* v714：stale 标记 + 盘中 → 占位 */
       if (_mkSparkStale.has(k)) {
         _inPlayStale = !_endedK && (_phK === 'regular' || _phK === 'reg');
@@ -4062,9 +4085,14 @@
         }
       }
     } catch (eSt) {}
+    /* 【v745 修旧快照 N 错位】快照里的 N 是「取数当时」算的格数：若那条数据是在
+     * 盘中取的（N=全天 240 格），收盘后vals 已被降采样到 ≤70 点——旧代码拿旧 N
+     * 画新 vals → 曲线只占 30% 宽（用户 12:49 实测 A股缩略图全是左边小曲线）。
+     * 收盘/休市态铺满格数一律用 vals 实长（这条序列就是完整一场）；盘中仍用
+     * 全天格数（宽度=已开盘进度，既有设计）。 */
     tmp.innerHTML = _inPlayStale
       ? '<span class="mk-sp-ph" data-mksp></span>'
-      : mkSparkSVG(valsV, up, _mkSparkN.get(k));
+      : mkSparkSVG(valsV, up, _endedK ? valsV.length : _mkSparkN.get(k));
     const node = tmp.firstChild;
     if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); }
   }
