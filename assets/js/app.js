@@ -3948,6 +3948,37 @@
   /* v731：快照键升 l9 —— v729 事故期间写入的 x8 快照里 ns[k] 可能已是对象
    * {lt}（loadSparkSnap 会把对象当 fullN → NaN 塌缩），无法甄别，整体作废。 */
   const SPARK_SNAP_KEY = 'mm_b3xp_quiet_n9';
+  /* v761：轻量异步 IndexedDB KV 存储——替代 localStorage 存快照（WebView158 同步写
+   * localStorage 会触发内核 SQLite 慢锁，真机实测 14.9s）。IndexedDB 全异步、0 阻塞。
+   * 带 localStorage 降级兜底（隐私模式 / indexedDB 不可用时）。 */
+  const _idb = (() => {
+    let _db = null, _err = false;
+    const _open = () => new Promise((res, rej) => {
+      try {
+        if (_db) return res(_db);
+        if (_err) return rej(new Error('idb-disabled'));
+        const _req = indexedDB.open('mp_store', 1);
+        _req.onupgradeneeded = () => { try { _req.result.createObjectStore('kv'); } catch (e) {} };
+        _req.onsuccess = () => { _db = _req.result; res(_db); };
+        _req.onerror = () => { _err = true; rej(_req.error); };
+      } catch (e) { _err = true; rej(e); }
+    });
+    const get = (k) => _open().then(d => new Promise((res, rej) => {
+      try {
+        const _t = d.transaction('kv', 'readonly').objectStore('kv').get(k);
+        _t.onsuccess = () => res(_t.result == null ? null : _t.result.v);
+        _t.onerror = () => rej(_t.error);
+      } catch (e) { rej(e); }
+    })).catch(() => null);
+    const set = (k, v) => _open().then(d => new Promise((res, rej) => {
+      try {
+        const _t = d.transaction('kv', 'readwrite').objectStore('kv').put({ v: v }, k);
+        _t.onsuccess = () => res();
+        _t.onerror = () => rej(_t.error);
+      } catch (e) { rej(e); }
+    })).catch(() => {});
+    return { get: get, set: set };
+  })();
   /* v729：每品种缩略图数据的「末点时间」（快照同存）——盘中硬闸用：
    * regular 状态下末点日期≠今天的数据（昨场次/混合序列，无论从缓存、快照
    * 还是失败退避冷却哪条缝漏出来）一律占位，不画旧曲线。 */
@@ -3984,9 +4015,11 @@
   function _sparkStatInc(field) {
     try { const s = w.__mpSparkStat; if (s) s[field]++; } catch (e) {}
   }
-  function loadSparkSnap() {
-    let snap = null;
-    try { snap = store.get(SPARK_SNAP_KEY, null); } catch (e) {}
+  function loadSparkSnap(_fromSnap, _force) {
+    let snap = _fromSnap || null;
+    if (!snap) {
+      try { snap = store.get(SPARK_SNAP_KEY, null); } catch (e) {}
+    }
     if (!snap || !snap.data) return false;
     if (Date.now() - (snap.at || 0) > 12 * 3600 * 1000) return false;
     /* v625【铠侠ADR缩略图是昨天的怪线】缩略图首屏快照跨交易日仍被画出来：
@@ -4021,7 +4054,7 @@
         return;
       }
       if (!okVals || !okN) { dropped++; return; }
-      if (_mkSpark.get(k) === undefined) {
+      if (_mkSpark.get(k) === undefined || _force) {
         _mkSpark.set(k, v);
         if (nv0) _mkSparkN.set(k, nv0);
         /* v729：快照带末点时间，盘中硬闸用 */
@@ -4047,57 +4080,65 @@
       }
     });
     /* v751：清洗后写回（删除退化条目），下次启动不再读到脏数据 */
-    if (dirty) { try { store.set(SPARK_SNAP_KEY, snap); } catch (e) {} }
+    if (dirty) { try { _idb.set(SPARK_SNAP_KEY, snap); } catch (e) {} }
     if (dropped) console.warn('[spark] 快照脏条目丢弃', dropped);
     return n > 0;
+  }
+  /* v761：异步从 IndexedDB 读快照（saveSparkSnap 已迁 IndexedDB）。localStorage 旧快照
+   * 由 loadSparkSnap 同步路径秒开；IndexedDB 里若是更新的一份则异步覆盖装载。 */
+  function loadSparkSnapAsync() {
+    try {
+      _idb.get(SPARK_SNAP_KEY).then(function (snap) {
+        if (!snap || !snap.data) return;
+        try {
+          const ls = store.get(SPARK_SNAP_KEY, null);
+          const lsValid = !!ls && !!ls.data && (Date.now() - (ls.at || 0) <= 12 * 3600 * 1000);
+          /* localStorage 旧快照失效或 IndexedDB 更新 → 用 IndexedDB 覆盖装载 */
+          if (!lsValid || (snap.at > (ls.at || 0))) loadSparkSnap(snap, true);
+        } catch (e) {}
+      }).catch(function () {});
+    } catch (e) {}
   }
   /* v731：当前内存中的 lastT 快照引用（节流 60s 内多次调用不丢） */
   let _snapLT = {};
   function _snapLTRef() { return _snapLT; }
   function saveSparkSnap(force) {
     markTask('快照写盘saveSparkSnap');
+    const _snapT0 = (w.performance && performance.now) ? performance.now() : Date.now();
     try {
       const now = Date.now();
-      /* 【v737 节流 60s → 8s】v715 为降负载把快照写入节流到 60 秒，但 saveSparkSnap
-       * 只在「某品种拉取成功后」调用：首屏第一两条成功就触发一次写入（快照只有 1~2
-       * 条），之后 60 秒内全部被节流挡掉 → 下次打开几乎无快照可秒开，退化成全量冷拉
-       * （用户 00:16 实测「打开一片黑、等很久」；本机实测 snapN=1）。8 秒既能让快照
-       * 累积到当轮全部品种，又把写入频率控制在 1/8s（配合下面的降采样，单次体积降到
-       * 约 1/3）。 */
-      /* force（防抖冲刷/页面隐藏）不受节流限制；非 force 保留 8 秒节流兜底 */
-      if (!force && now - sparkSnapT < 8000) return;
+      /* v761：节流 8s→30s（写盘已迁 IndexedDB 全异步，30s 更省）+ 降采样 ≤50 点 */
+      if (!force && now - sparkSnapT < 30000) return;
       sparkSnapT = now;
       const data = {}, ns = {};
       const snapLT = _snapLTRef();
       _mkSpark.forEach((v, k) => {
         if (!Array.isArray(v)) return;
-        /* v715【降采样】缩略图仅 68px 宽，200+ 点已远超像素密度：隔点取样即可，
-         * 视觉无差异，快照体积与序列化开销减半。 */
-        /* v737：缩略图宽 68px，70 点已远超像素密度。原来只隔点取样（391→196），
-         * 体积仍大；改为按步长压到 ≤70 点（保首尾），单条体积降到约 1/3。 */
-        const step = Math.max(1, Math.ceil(v.length / 70));
+        /* v761：缩略图宽 68px，50 点已远超像素密度，单条体积再降 30% */
+        const step = Math.max(1, Math.ceil(v.length / 50));
         data[k] = step > 1
           ? v.filter((_, i) => (i % step) === 0 || i === v.length - 1)
           : v;
         const n = _mkSparkN.get(k);
         if (n) ns[k] = n;
-        /* v731【修 v729 结构事故】：v729 曾把 lastT 塞进 ns[k]（缺 N 时 ns[k]={lt}
-         * 对象）→ loadSparkSnap 把对象当 fullN → mkSparkSVG 的 Math.max 产生 NaN
-         * → SVG path 全 NaN → 缩略图塌缩成一点（用户 23:01 实测 A股/港股全线
-         * 异常）。lastT 改存快照顶层独立字段 snapLT，ns[k] 恒为数字 N。 */
         const lt = _mkSparkLastT.get(k);
         if (lt) snapLT[k] = lt;
       });
       if (Object.keys(data).length) {
         const _ltMap = {};
         for (const kk in snapLT) _ltMap[kk] = snapLT[kk];
-        /* v744：写快照改异步——store.set 内部 JSON.stringify 一个 80 品种的快照对象，
-         * 同步执行会卡住主线程；改 setTimeout(0) 让出当前 tick，错开 thumb-done 收尾。
-         * 体积已由 ≤70 点降采样约束（约几十 KB），非异常偏大。 */
-        setTimeout(() => { try { store.set(SPARK_SNAP_KEY, { at: now, data, n: ns, lt: _ltMap }); } catch (e) {} }, 0);
+        /* v761：写盘迁 IndexedDB（全异步 0 阻塞主线程），替换 v744 的 setTimeout(0)
+         * localStorage 写——后者只是错开时机，WebView158 的 localStorage 同步写仍会卡
+         * 14.9s（真机实测）。IndexedDB 的 put 在独立线程落盘，主线程立即返回。 */
+        _idb.set(SPARK_SNAP_KEY, { at: now, data: data, n: ns, lt: _ltMap });
         _snapLT = _ltMap;
       }
     } catch (e) {}
+    /* v761：记录 saveSparkSnap 同步段真实耗时（降采样+组装），供诊断面板「耗时」行 */
+    try {
+      const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _snapT0);
+      if (_ms > (w.__mpSnapMaxMs || 0)) w.__mpSnapMaxMs = _ms;
+    } catch (eSnapMs) {}
   }
   /* v284：失败退避改成「次数越多等越久」。
    * 分时源（东财 push2his）整站挂掉时，60 行缩略图每 12 秒重打一遍 = 每 12 秒 60 个
@@ -11632,6 +11673,35 @@
       w.setInterval = _wrap;
     } catch (e) {}
   })();
+
+  /* v761：桥接耗时监控——包装 NativePulse 方法测 JS 主线程等待桥返回的耗时，
+   * 记录最慢桥名+耗时，供诊断面板「耗时」行，终结「卡顿背锅」盲猜。 */
+  function _wrapNativePulse() {
+    try {
+      const np = w.NativePulse;
+      if (!np || np.__mpWrapped) return;
+      ['notify', 'notifyRoute', 'notifyChart', 'beep', 'saveBackup', 'nativeHttp',
+       'nativeSearch', 'markPhase', 'appVer', 'getSafeMode', 'crashReport', 'setNotifyPrefs']
+      .forEach(function (name) {
+        try {
+          const _orig = np[name];
+          if (typeof _orig !== 'function') return;
+          np[name] = function () {
+            const _t0 = (w.performance && performance.now) ? performance.now() : Date.now();
+            try {
+              return _orig.apply(np, arguments);
+            } finally {
+              try {
+                const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _t0);
+                if (_ms > (w.__mpBridgeMs | 0)) { w.__mpBridgeMs = _ms; w.__mpBridgeName = name; }
+              } catch (eB) {}
+            }
+          };
+        } catch (eWrap) {}
+      });
+      np.__mpWrapped = true;
+    } catch (e) {}
+  }
   const MP_SAFE = (() => {
     try { const np = w.NativePulse; return !!(np && np.getSafeMode && np.getSafeMode()); }
     catch (e) { return false; }
@@ -11836,6 +11906,8 @@
      * 让打开瞬间即有价格和分时，不等首轮网络。随后 refresh 会静默覆盖。 */
     try { loadQuoteSnap(); } catch (e) {}
     try { loadSparkSnap(); } catch (e) {}
+    /* v761：异步从 IndexedDB 读快照（saveSparkSnap 已迁 IndexedDB，localStorage 只留旧快照兼容） */
+    try { loadSparkSnapAsync(); } catch (e) {}
     /* 先把上一轮的逐源状态铺上（重载后立刻显示「已接入 N/N」，不闪"未接入"） */
     try { restoreSrcState(); } catch (e) { /* 恢复失败就按空状态起步 */ }
     /* 微信 / 部分 webview 的下拉刷新由 webview 自己实现，前端拦不住。
@@ -12428,6 +12500,10 @@
           : '最近阻塞: 无';
         /* v756 P3：renderFeed 单次同步耗时峰值（真机曾 16392ms） */
         const feedMaxLine = 'feedMax: ' + ((w.__mpFeedMaxMs | 0) || 0) + 'ms';
+        /* v761：耗时行——snap（saveSparkSnap 同步段）/ feed（renderFeed）/ bridge（最慢桥） */
+        const costLine = '耗时: snap=' + ((w.__mpSnapMaxMs | 0) || 0) + 'ms feed='
+          + ((w.__mpFeedMaxMs | 0) || 0) + 'ms bridge='
+          + ((w.__mpBridgeName || '无') + ':' + ((w.__mpBridgeMs | 0) || 0) + 'ms');
         /* v757 P0p：缩略图全链路计数（真机全黑定位用）
          * v758 P0s：追加预览开关态 + fillMkSparks 入口四计数 */
         const _ss = w.__mpSparkStat || {};
@@ -12484,6 +12560,7 @@
           + '<br>' + longLine
           + '<br>' + evLine
           + '<br>' + feedMaxLine
+          + '<br>' + costLine
           + '<br>' + sparkLine
           + '<br>' + healthLine
           + '<br>A股:' + line
@@ -12510,6 +12587,7 @@
   }
 
   const _start = () => {
+    _wrapNativePulse();   // v761：桥接耗时监控（须在 boot 前包装，覆盖 boot 内的桥调用）
     boot(); initEffectBar();
     /* v754【P0i 阻塞探针 + P0h 角标固化】探针全程常驻（无窗口）；角标立即挂，
      * 2s interval 只做「缺失补挂」——renderShellDiag 内部 `if (el) return` 保证
