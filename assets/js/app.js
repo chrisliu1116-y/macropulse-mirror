@@ -11930,7 +11930,8 @@
     } catch (e) {}
   })();
 
-  /* v762：长任务兜底监控——PerformanceObserver longtask 记录最长单次 JS 长任务 */
+  /* v762：长任务兜底监控——PerformanceObserver longtask 记录最长单次 JS 长任务
+   * v765：顺带记录 entry.name + attribution[0].containerType（self/iframe），面板显示 lt=<M>ms(<ctx>) */
   (function watchLongTask() {
     try {
       if (!w.PerformanceObserver) return;
@@ -11938,11 +11939,101 @@
         try {
           const _es = list.getEntries();
           for (let i = 0; i < _es.length; i++) {
-            if (_es[i].duration > (w.__mpLongTaskMaxMs | 0)) w.__mpLongTaskMaxMs = Math.round(_es[i].duration);
+            const _d = _es[i].duration;
+            if (_d > (w.__mpLongTaskMaxMs | 0)) {
+              w.__mpLongTaskMaxMs = Math.round(_d);
+              /* v765：上下文归属 */
+              try {
+                const _attr = _es[i].attribution;
+                const _ct = (_attr && _attr[0] && _attr[0].containerType) || (_es[i].name || '');
+                if (_ct) w.__mpLongTaskCtx = String(_ct).slice(0, 16);
+              } catch (eCtx) {}
+            }
           }
         } catch (eL) {}
       });
       try { _po.observe({ type: 'longtask', buffered: true }); } catch (eO) {}
+    } catch (e) {}
+  })();
+
+  /* v765：包装 JSON.parse——输入 >20KB 时测真实同步耗时，>200ms 上榜 syncTop（parse:<KB>KB） */
+  (function wrapJSONParse() {
+    try {
+      const _orig = w.JSON && w.JSON.parse;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (txt) {
+        const _len = (typeof txt === 'string') ? txt.length : 0;
+        if (_len <= 20000) return _orig.apply(this, arguments);
+        const _t0 = (w.performance && performance.now) ? performance.now() : Date.now();
+        try { return _orig.apply(this, arguments); }
+        finally {
+          try {
+            const _ms = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _t0);
+            _recordSyncTop('parse:' + Math.round(_len / 1024) + 'KB', _ms);
+          } catch (eP) {}
+        }
+      };
+      _wrap.__mpWrapped = true;
+      w.JSON.parse = _wrap;
+    } catch (e) {}
+  })();
+
+  /* v765：包装 Response.prototype.json——先 text() 再包 _syncTimed 执行 JSON.parse，
+   * 让大响应的 JSON 解析耗时 100% 上榜 syncTop（json:<host>(<KB>KB)）。
+   * 语义与原生 res.json() 完全一致（含空体抛 SyntaxError）。 */
+  (function wrapResponseJson() {
+    try {
+      const _origJson = w.Response && w.Response.prototype && w.Response.prototype.json;
+      const _origText = w.Response && w.Response.prototype && w.Response.prototype.text;
+      if (!_origJson || !_origText || _origJson.__mpWrapped) return;
+      const _wrap = function () {
+        const _self = this;
+        let _host = '?';
+        try {
+          if (_self && _self.url) _host = String(_self.url).replace(/^https?:\/\//, '').split('?')[0].slice(0, 60);
+        } catch (eU) {}
+        try {
+          return _origText.call(_self).then(function (txt) {
+            const _kb = Math.round((txt ? txt.length : 0) / 1024);
+            return _syncTimed('json:' + _host + '(' + _kb + 'KB)', function () {
+              /* 与原生 res.json() 一致：空体抛 SyntaxError（rejected Promise） */
+              if (txt == null || txt === '') throw new SyntaxError('Unexpected end of JSON input');
+              return JSON.parse(txt);
+            });
+          });
+        } catch (e) {
+          return _origJson.call(_self);
+        }
+      };
+      _wrap.__mpWrapped = true;
+      w.Response.prototype.json = _wrap;
+    } catch (e) {}
+  })();
+
+  /* v765：包装 window.fetch——记录最近 5 条已完成请求到 __mpLastFetches 环形数组，
+   * 供 startBlockMonitor 捕获阻塞时拍快照 __mpBlockFetches，定位「卡前刚完成的是哪个接口」。 */
+  (function wrapFetch() {
+    try {
+      const _orig = w.fetch;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (url, opts) {
+        let _hp = '?';
+        try {
+          const _u = (typeof url === 'string') ? url : (url && url.url ? url.url : '');
+          _hp = String(_u).replace(/^https?:\/\//, '').split('?')[0].slice(0, 80);
+        } catch (eU) {}
+        const _p = _orig.apply(this, arguments);
+        try {
+          Promise.resolve(_p).then(function () {
+            const arr = w.__mpLastFetches || (w.__mpLastFetches = []);
+            arr.push({ hostPath: _hp, at: Math.round(Date.now() / 1000) });
+            if (arr.length > 5) arr.shift();
+          }, function () {});
+        } catch (e) {}
+        return _p;
+      };
+      _wrap.__mpWrapped = true;
+      w.fetch = _wrap;
     } catch (e) {}
   })();
   const MP_SAFE = (() => {
@@ -12635,6 +12726,8 @@
           const drift = now - (lastTick + 100);
           if (drift >= 3000) {
             st.n++;
+            /* v765：捕获阻塞瞬间拍「卡前请求」快照（最近 3 条已完成 fetch） */
+            try { w.__mpBlockFetches = (w.__mpLastFetches || []).slice(-3); } catch (eBf) {}
             if (drift > st.max) {
               st.max = Math.round(drift);
               st.at = Math.round((now - t0) / 1000);   // 距启动秒数（墙钟）
@@ -12748,12 +12841,17 @@
         const costLine = '耗时: snap=' + ((w.__mpSnapMaxMs | 0) || 0) + 'ms feed='
           + ((w.__mpFeedMaxMs | 0) || 0) + 'ms ext=' + ((w.__mpExtMaxMs | 0) || 0) + 'ms lsMax='
           + (_ls ? (_ls.key + ':' + _ls.ms + 'ms/' + _ls.kb + 'KB') : '无')
-          + ' lt=' + ((w.__mpLongTaskMaxMs | 0) || 0) + 'ms bridge='
-          + ((w.__mpBridgeName || '无') + ':' + ((w.__mpBridgeMs | 0) || 0) + 'ms');
+          + ' lt=' + ((w.__mpLongTaskMaxMs | 0) || 0) + 'ms' + (w.__mpLongTaskCtx ? '(' + w.__mpLongTaskCtx + ')' : '')
+          + ' bridge=' + ((w.__mpBridgeName || '无') + ':' + ((w.__mpBridgeMs | 0) || 0) + 'ms');
         /* v763：真实同步耗时榜（严格只测同步段、绝不跨 await，>=200ms 才记） */
         const _st = w.__mpSyncTop || [];
         const syncTopLine = 'syncTop: ' + (_st.length
           ? _st.map(x => x.name + ':' + x.ms + 'ms@' + x.at + 's').join(' | ')
+          : '无');
+        /* v765：卡前请求——阻塞瞬间最近 3 条已完成 fetch，锁定是哪个接口回调引发 */
+        const _bf = w.__mpBlockFetches || [];
+        const blockFetchesLine = '卡前请求: ' + (_bf.length
+          ? _bf.map(x => x.hostPath + '@' + x.at + 's').join(' | ')
           : '无');
         /* v757 P0p：缩略图全链路计数（真机全黑定位用）
          * v758 P0s：追加预览开关态 + fillMkSparks 入口四计数 */
@@ -12813,6 +12911,7 @@
           + '<br>' + feedMaxLine
           + '<br>' + costLine
           + '<br>' + syncTopLine
+          + '<br>' + blockFetchesLine
           + '<br>' + sparkLine
           + '<br>' + healthLine
           + '<br>A股:' + line
