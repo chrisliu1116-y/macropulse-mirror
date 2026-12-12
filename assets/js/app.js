@@ -8408,6 +8408,7 @@
     const out = [];
     const pending = [];   // v630：gv 不匹配、需后台重算的条目（见尾部异步重算器）
     const GV = (w.LiveNews && w.LiveNews.GRADE_VER) || 0;
+    _syncTimed('hydrateForEach', () => {
     list.forEach(it => {
       try {
       if (!it || !it.id || !it.title) return;
@@ -8467,6 +8468,7 @@
       liveIds.add(it.id);          // 后续轮询遇到同一个 id 不再重复插入
       } catch (e) { /* 单条脏数据只丢这一条，绝不让整池首屏陪葬 */ }
     });
+    });
     /* 先把「已灌入的部分」落到 S.news —— 后面的处理即使出问题，
      * 首屏也绝不会是空的（这是「下拉后全屏空白」的最后一道兜底）。 */
     S.news = out;
@@ -8485,19 +8487,24 @@
        *   · 单片上限 12ms；片间让出 220ms（可见时）；页面隐藏即暂停重算；
        *   · rIC 不再设 timeout（纯空闲才跑），setInterval 兜底防饿死；
        *   · 重算总时长变长（约 6-8 分钟），但全程不与用户抢线程。 */
-      const CHUNK = 2;
+      const CHUNK = 1;          // v764：每片只处理 1 条（防单条 _enrich 秒级卡死放大）
       const SLICE_MS = 12;
       const GAP_MS = 220;
       let _pi = 0;
+      let _gapMs = GAP_MS;     // v764：熔断后拉长
       let _syncAcc = 0;       // v763：poolSync 节流累计计数
       let _syncLastT = 0;     // v763：上次 poolSync 落盘时刻
+      const _bootT0 = Date.now();   // v764：冷启动时刻（60s 让路基准）
       const _byId = new Map();
       try { out.forEach(x => { if (x && x.id) _byId.set(x.id, x); }); } catch (e) {}
       const _recalcOne = (it) => {
         let fresh = null;
         try {
+          /* v764：正则匹配前截断到前 600 字符，防超长快讯触发灾难性正则回溯 */
           fresh = w.LiveNews._enrich({
-            id: it.id, ts: it.ts, title: it.title, brief: it.brief,
+            id: it.id, ts: it.ts,
+            title: String(it.title || '').slice(0, 600),
+            brief: String(it.brief || '').slice(0, 600),
             src: it.src, url: it.url, important: it.important,
             stocks: it.stocks, titleEn: it.titleEn, briefEn: it.briefEn,
           });
@@ -8533,12 +8540,28 @@
       const _step = () => {
         markTask('KV池enrich分片');
         try { if (d.hidden) { _idle(_step, 1500); return; } } catch (e) {}   // 页面隐藏即暂停
+        /* v764：冷启动前 60 秒让路——历史池子 enrich 重算延后（新来的实时快讯照常
+         * 走 collect 即时处理），避免与启动关键路径（行情/缩略图/报价）抢主线程。 */
+        if (Date.now() - _bootT0 < 60000) { _idle(_step, 2000); return; }
         const t0 = Date.now();
         let n = 0;
         while (_pi < pending.length && n < CHUNK && Date.now() - t0 < SLICE_MS) {
+          /* v764：单条熔断——_recalcOne 单条 >500ms 记 ID 跳过并拉长片间间隔，
+           * 绝不允许单条 8~16s 的 _enrich 占轴（真机 lt=16724ms 根因）。 */
+          const _oneT0 = (w.performance && performance.now) ? performance.now() : Date.now();
+          let _slow = false;
           try { _recalcOne(pending[_pi]); } catch (e) {}
+          const _oneMs = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _oneT0);
+          if (_oneMs > 500) {
+            _slow = true;
+            _gapMs = 5000;
+            try {
+              (w.__mpEnrichSlow = w.__mpEnrichSlow || []).push({ id: String((pending[_pi] && pending[_pi].id) || '?').slice(0, 20), ms: _oneMs });
+              if (w.__mpEnrichSlow.length > 5) w.__mpEnrichSlow.length = 5;
+            } catch (eSlow) {}
+          }
           _pi++; n++;
-          if (Date.now() - t0 >= SLICE_MS) break;   // 每条后都查，单片硬上限
+          if (_slow || Date.now() - t0 >= SLICE_MS) break;   // 慢条/单片硬上限
         }
         /* v646：每片重算完写回池子——否则更正后级别只在内存 S.news、重载被旧级覆盖。
          * v763【poolSync 节流】原每片都 poolSync，2000 条 pending = 1000 片 = 1000 次
@@ -8553,7 +8576,7 @@
           }
         }
         if (_pi < pending.length) {
-          _idle(_step, GAP_MS);   // 片间让出，且只在空闲时继续
+          _idle(_step, _gapMs);   // 片间让出（熔断后 _gapMs=5s），且只在空闲时继续
         } else if ((_syncAcc || 0) > 0) {
           /* 全部重算完，把最后一批写回（不丢尾片） */
           try { _syncAcc = 0; poolSync(); } catch (eSync2) {}
@@ -8682,6 +8705,7 @@
      * 这正是用户口径：「重点页只刷 A+S，B 级后台轮询；哪个源快先出、慢的后台补」。 */
     const onLate = (srcName, items) => {
       if (!Array.isArray(items) || !items.length) return;
+      _syncTimed('pollFlash.onLate', () => {
       const LN = w.LiveNews;
       let changed = 0, visibleHere = 0;
       items.forEach(it => {
@@ -8708,6 +8732,7 @@
       if (!visibleHere) return;              // 全是别的档位 → 静默入池，不重绘/不提醒
       renderFeed();                          // 当前档位有新内容才重绘
       if (!S.modalOn) showSoftSBanner();     // 软横幅兜底（不弹全屏，避免打断）
+      });
     };
     const res = soft && w.API && typeof w.API.newsSoft === 'function'
       ? await w.API.newsSoft(showStatus ? onProg : null, onLate)
@@ -11767,6 +11792,8 @@
       } catch (eT) {}
     }
   }
+  /* v764：暴露给 pool.js / news-live-client.js 等独立文件使用 */
+  try { w.__mpSyncTimed = _syncTimed; } catch (e) {}
 
   /* v758 P0u：全局 setInterval 兜底追踪——任何漏手工打点的定时器，回调执行前若当前
    * __mpLastTask 为 idle，临时标为 timer:<函数名>，与 markTask 同用时间戳方案（探针
@@ -11820,8 +11847,38 @@
     } catch (e) {}
   })();
 
-  /* v761：桥接耗时监控——包装 NativePulse 方法测 JS 主线程等待桥返回的耗时，
-   * 记录最慢桥名+耗时，供诊断面板「耗时」行，终结「卡顿背锅」盲猜。 */
+  /* v764：包装 requestIdleCallback + requestAnimationFrame——enrich 分片 _step 正是跑在
+   * rIC 里（v763 syncTop 盲区，真机 lt=16724ms 疑似 _enrich 单条卡死未被点名）。 */
+  (function wrapRIC() {
+    try {
+      const _orig = w.requestIdleCallback;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (fn, opts) {
+        let _name = 'ric';
+        try { _name = (fn && fn.name) || 'ric'; } catch (eN) {}
+        return _orig.call(w, function (ddl) {
+          return _syncTimed('ric:' + _name, () => (typeof fn === 'function') ? fn.call(this, ddl) : undefined);
+        }, opts);
+      };
+      _wrap.__mpWrapped = true;
+      w.requestIdleCallback = _wrap;
+    } catch (e) {}
+  })();
+  (function wrapRAF() {
+    try {
+      const _orig = w.requestAnimationFrame;
+      if (!_orig || _orig.__mpWrapped) return;
+      const _wrap = function (fn) {
+        let _name = 'raf';
+        try { _name = (fn && fn.name) || 'raf'; } catch (eN) {}
+        return _orig.call(w, function (t) {
+          return _syncTimed('raf:' + _name, () => (typeof fn === 'function') ? fn.call(this, t) : undefined);
+        });
+      };
+      _wrap.__mpWrapped = true;
+      w.requestAnimationFrame = _wrap;
+    } catch (e) {}
+  })();
   function _wrapNativePulse() {
     try {
       const np = w.NativePulse;
