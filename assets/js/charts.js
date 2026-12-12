@@ -886,7 +886,12 @@
       const isMin = mode === 'min';
       let data;
       try {
-        data = isMin ? await w.API.intraday(key) : await w.API.candles(key, mode);
+        /* v753【C1】详情加载 6s 兜底超时：intraday 内部虽已 5s，但 candles/其它 await
+         * 无总闸；再包一层 6s，超时强制结束「加载中」并走下方失败分支显示真实原因。 */
+        const _tmo6 = new Promise((_, rej) => setTimeout(() => rej(new Error('详情加载超时 6s')), 6000));
+        data = isMin
+          ? await Promise.race([w.API.intraday(key), _tmo6])
+          : await Promise.race([w.API.candles(key, mode), _tmo6]);
       } catch (e) {
         if (this.legendEl) this.legendEl.innerHTML = '<span class="lg-err">数据加载失败</span>';
         this._showFailHint('数据加载失败：' + ((e && e.message) || '网络异常'));
