@@ -11553,6 +11553,9 @@
     try {
       const _orig = w.setInterval;
       if (!_orig || _orig.__mpWrapped) return;
+      /* v758：暴露原始 setInterval 给 startBlockMonitor 专用——探针自己的 100ms tick
+       * 若被包装，会每 100ms 覆盖 __mpLastTask 为 timer:tick，污染打点任务名。 */
+      w.__mpRawSetInterval = _orig;
       const _wrap = function (fn, delay) {
         const _args = Array.prototype.slice.call(arguments, 2);
         let _name = 'timer';
@@ -12280,7 +12283,8 @@
           lastTick = now;
         } catch (e) {}
       };
-      setInterval(tick, 100);
+      /* v758：探针用原始 setInterval（不被包装），避免每次 tick 覆盖 __mpLastTask */
+      (w.__mpRawSetInterval || w.setInterval)(tick, 100);
       /* v755 P0m：切回前台时重置基准，确保后台时长绝不计入 drift（双保险） */
       try {
         d.addEventListener('visibilitychange', () => {
