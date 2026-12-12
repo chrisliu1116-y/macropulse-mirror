@@ -276,6 +276,10 @@
 
   /** 立即落盘。失败时按 400 → 200 逐级裁剪重试（最低 200 条，保证还能继续跑）。 */
   function save() {
+    /* v764：整段 stringify+setItem 包 syncTop 计时（大池子 JSON.stringify 同步段上榜） */
+    return (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed('NewsPool.save', _saveNow) : _saveNow());
+  }
+  function _saveNow() {
     try {
       timer = null;
       var ls = LS();
