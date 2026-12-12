@@ -5402,6 +5402,18 @@
       const N = (snap.n && snap.n[key]) || 0;
       const lt = (snap.lt && snap.lt[key]) || 0;
       const m = vals.length;
+      /* v751【完整度门槛】快照条目 <30 点，或格数 N 与全天格数偏差 >30% → 拒绝兜底，
+       * 宁可 failed 也不画稀疏折线（半导体 ~6 点画 30% 宽的根因，让位给网络取完整场）。 */
+      if (m < 30) return null;
+      try {
+        const a = U.get(key);
+        const sk = (a && a.sess) || (a && U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
+        const total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sk) : 0;
+        if (total > 0 && N > 0) {
+          const dev = Math.abs(N - total) / total;
+          if (dev > 0.3) return null;
+        }
+      } catch (eDev) { /* 格数校验失败不拦（仍有 m>=30 门槛兜底） */ }
       /* 重建时间轴：末点 lt 往前均匀 N 格（分钟）。快照只有 close 序列无逐点 time，
        * 用格数均匀反推近似时间轴——画出的「上一场形态」准确，仅图例分钟刻度近似。 */
       const gran = N > 0 ? Math.max(1, Math.round(N / m)) : 1;
@@ -5410,7 +5422,7 @@
         pts[i] = { time: lt - (m - 1 - i) * gran * 60, close: vals[i] };
       }
       return { points: pts, preClose: vals[0], regClose: vals[m - 1], src: 'cache',
-               snapshot: true, note: 'snapshot fallback (v750)' };
+               snapshot: true, note: 'snapshot fallback (v751)' };
     } catch (e) { return null; }
   }
   function writeMinCache(key, r) {
@@ -5482,18 +5494,20 @@
       _cacheOK = _ended && _ph !== 'pre' && _ph !== 'post';
     } catch (eP) {}
     let _cacheHit = null;
-    if (_cacheOK) {
-      _cacheHit = readMinCache(key);
-      if (_cacheHit) return _cacheHit;
-      /* v750【收盘态快照兜底】min cache miss 但缩略图快照有该品种 → 直接秒进
-       * （与 readMinCache 命中同路径，不走后续 v310 校准/防线）。覆盖冷门品种
-       * 「缩略图有图、详情黑屏」，也让详情不再等网络超时。 */
-      try {
-        const _snap0 = readSparkSnapFallback(key);
-        if (_snap0) return _snap0;
-      } catch (eSnap0) { /* 快照读失败不拦网络路径 */ }
-    }
+    if (_cacheOK) { _cacheHit = readMinCache(key); if (_cacheHit) return _cacheHit; }
     let r = finalize(await withLiveTip(key, await intradayRaw(key)), 'intraday');
+    /* v751【快照兜底修订】先走网络竞速（成功即写 min cache），网络 failed 后才回退
+     * 快照；触发条件从「_cacheOK」放宽到「phase≠regular」（黄金 cmdty/cme 的 dayEnded
+     * 恒 false，v750 进不了兜底，周末黑屏）。完整度门槛在 readSparkSnapFallback 内。 */
+    if (r.failed) {
+      try {
+        const _phS = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
+        if (_phS !== 'regular' && _phS !== 'reg') {
+          const _snap0 = readSparkSnapFallback(key);
+          if (_snap0) r = _snap0;
+        }
+      } catch (eSnap0) { /* 快照读失败不拦正常 failed 返回 */ }
+    }
     /* v659【盘前/盘后：蓝色reg段优先缓存，黄色pre/post段实时】用户口径：
      * 缓存只缓存「正式盘中那条」(蓝色 reg)，盘前/盘后段(黄色)必须实时。
      * 盘前/盘后时段点开分时，图是 reg+pre/post 拼接——这时蓝色的 reg 段
