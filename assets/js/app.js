@@ -3691,7 +3691,12 @@
         if (vals[i] > mx) mx = vals[i];
       }
       if (!(mn > 0)) return true;
-      return (mx - mn) / mn < 0.001;
+      const span = (mx - mn) / mn;
+      if (span < 0.001) return true;
+      /* v753 P2e：休市准退化序列——相对跨度 0.1%~0.3% 且不同收盘价 <10 仍判退化
+       * （原油/白银/铜休市首轮细竖条：价位几乎不动但逐点数值微差，逃过 0.1% 阈值）。 */
+      if (span < 0.003 && new Set(vals).size < 10) return true;
+      return false;
     } catch (e) { return false; }
   }
 
@@ -4067,7 +4072,37 @@
     } catch (e) { }
   };
   /* v734：把绘制段抽成独立函数 —— 缓存秒开时先画一次，网络回来后（可能）再画一次。 */
+  /* v753【P0g 渲染分帧节流】网络回调集中返回时，几十个 SVG/DOM 渲染一次性占轴会
+   * 堵死主线程（「卡住十几秒」最强嫌疑之一）。这里把渲染排队，每帧最多落地 3 个，
+   * 同 key 后到覆盖先到（只画最新）。 */
+  const _sparkRenderQueue = new Map();
+  let _sparkRenderFlushScheduled = false;
+  function _flushSparkRender() {
+    _sparkRenderFlushScheduled = false;
+    let budget = 3;
+    const it = _sparkRenderQueue.entries();
+    while (budget > 0) {
+      const e = it.next();
+      if (e.done) break;
+      const k = e.value[0], v = e.value[1];
+      _sparkRenderQueue.delete(k);
+      try { _paintSparkNow(k, v); } catch (e2) { /* 单条渲染异常不影响队列 */ }
+      budget--;
+    }
+    if (_sparkRenderQueue.size > 0) {
+      if (w.requestAnimationFrame) w.requestAnimationFrame(_flushSparkRender);
+      else setTimeout(_flushSparkRender, 16);
+    }
+  }
   function paintSparkSlot(k, valsV) {
+    _sparkRenderQueue.set(k, valsV);
+    if (!_sparkRenderFlushScheduled) {
+      _sparkRenderFlushScheduled = true;
+      if (w.requestAnimationFrame) w.requestAnimationFrame(_flushSparkRender);
+      else setTimeout(_flushSparkRender, 16);
+    }
+  }
+  function _paintSparkNow(k, valsV) {
     const body = $('#marketBody');
     if (!body) return;
     let slot = null;
@@ -11823,8 +11858,18 @@
     /* 盘前/盘后价 60 秒刷一次：延展时段成交稀、变化快，
      * 等 120 秒整页重绘太慢；这里只就地改那一行，不重排列表。 */
     setInterval(() => { if (S.tab === 'market') refreshExt(S.watch); }, 60000);
-    // 交易时段每 30 秒重算一次标记
-    setInterval(() => { Object.keys(S.session).forEach(k => delete S.session[k]); }, 30000);
+    // 交易时段重算：v753 P0f 由「30s 全量清缓存」改「分片轮转」——每次只清 1/3，
+    // 摊薄每 30s 一次的全量 Session 重算尖峰（Intl 已缓存，重算为纯内存，仍削峰值）。
+    let _sessShard = 0;
+    setInterval(() => {
+      try {
+        const ks = Object.keys(S.session);
+        if (!ks.length) return;
+        const step = Math.max(1, Math.ceil(ks.length / 3));
+        const off = (_sessShard++ % 3) * step;
+        for (let i = off; i < ks.length && i < off + step; i++) delete S.session[ks[i]];
+      } catch (e) { /* 分片清理异常不影响主流程 */ }
+    }, 30000);
 
     pollFlash();
     setInterval(pollFlash, 25000);
@@ -12016,9 +12061,10 @@
     });
   }
 
-  /* v751【P0a 长帧监控】启动后 30s 内用 rAF 连续监测帧间隔，统计所有 >100ms 长帧：
+  /* v751【P0a 长帧监控】启动后 180s 内用 rAF 连续监测帧间隔，统计所有 >100ms 长帧：
    *  总次数 n、最大间隔 max(ms)、最大长帧发生时刻(距启动秒)、当时 markPhase 阶段。
-   *  用于裁决「10~20s 卡顿」是 JS 主线程长帧(H-A) 还是 WebView158 原生层冻结(H-B)。 */
+   *  用于裁决「卡住」是 JS 主线程长帧(H-A) 还是 WebView158 原生层冻结(H-B)。
+   *  v753 P0e：窗口 30s→180s——真机卡住发生在停留 2~3 分钟（60~180s），30s 窗口曾错过。 */
   function startLongFrameMonitor() {
     try {
       if (!w.requestAnimationFrame) return;
@@ -12042,7 +12088,7 @@
           first = false;
           last = ts;
         } catch (e) {}
-        if (Date.now() - t0 < 30000) w.requestAnimationFrame(loop);
+        if (Date.now() - t0 < 180000) w.requestAnimationFrame(loop);   // v753：30s→180s
       };
       w.requestAnimationFrame(loop);
     } catch (e) {}
