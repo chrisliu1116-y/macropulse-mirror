@@ -900,6 +900,8 @@
        * 拒绝渲染并明确报错 —— 即使上游将来又误塞进假序列，也到不了 series.setData。 */
       const srcOk = !!(data && Object.prototype.hasOwnProperty.call(SRC_NAME, data.src));
       const rejected = !!(data && data.failed) || (data && data.synthetic === true) || !srcOk;
+      /* v746：分时取数成功 → 同步刷新列表缩略图（详情↔列表一致） */
+      try { if (w.__mpSparkRefresh && isMin) w.__mpSparkRefresh(key, data); } catch (e) { }
       if (!pts.length || rejected) {
         const reason = (data && data.failed)
           ? String(data.error || '数据源无响应')
