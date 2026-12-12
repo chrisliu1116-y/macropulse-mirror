@@ -679,6 +679,7 @@
     /* v284：只重画已有缓存（不发请求）。行情页每 15 秒调一次，
      * 让「延迟」标记能在价格停止更新后自己出现，而不是等下一次整页重绘。 */
     repaintAll() {
+      markTask('QuoteHub.repaintAll');
       Object.keys(this.cache).forEach(k => paintQuote(k, this.cache[k]));
     },
     get(k) { return this.cache[k]; }
@@ -1777,6 +1778,7 @@
   }
 
   function renderFeed(keepScroll) {
+    markTask('快讯渲染renderFeed');
     renderGradeFilters();
     renderTopicFilters();
     const list = $('#feedList');
@@ -4337,6 +4339,7 @@
   });
 
   function fillMkSparks() {
+    markTask('缩略图fillMkSparks');
     const body = $('#marketBody');
     if (!body || !w.API || !w.API.intraday) return;
     /* v749：第一次进入只做缓存秒开（loadMkSpark 内网络段被 _sparkNetReady 拦住），
@@ -8229,6 +8232,7 @@
         setTimeout(fn, ms);
       };
       const _step = () => {
+        markTask('KV池enrich分片');
         try { if (d.hidden) { _idle(_step, 1500); return; } } catch (e) {}   // 页面隐藏即暂停
         const t0 = Date.now();
         let n = 0;
@@ -11401,6 +11405,11 @@
     try { w.__mpLastPhase = p; } catch (e) {}
     try { const np = w.NativePulse; if (np && np.markPhase) np.markPhase(p); } catch (e) {}
   }
+  /* v754【P0i 任务入口打点】零 DOM 开销的轻量内存变量，探针抓到阻塞时点名元凶任务。
+   * 在各高频/大块异步任务入口调用。 */
+  function markTask(name) {
+    try { w.__mpLastTask = name; } catch (e) {}
+  }
   const MP_SAFE = (() => {
     try { const np = w.NativePulse; return !!(np && np.getSafeMode && np.getSafeMode()); }
     catch (e) { return false; }
@@ -11998,6 +12007,7 @@
     } catch (e) {}
   }
   function initEffectBar() {
+    markTask('赚钱效应initEffectBar');
     syncEffectH();
     setTimeout(syncEffectH, 300);
     w.addEventListener('resize', syncEffectH);
@@ -12061,36 +12071,60 @@
     });
   }
 
-  /* v751【P0a 长帧监控】启动后 180s 内用 rAF 连续监测帧间隔，统计所有 >100ms 长帧：
-   *  总次数 n、最大间隔 max(ms)、最大长帧发生时刻(距启动秒)、当时 markPhase 阶段。
-   *  用于裁决「卡住」是 JS 主线程长帧(H-A) 还是 WebView158 原生层冻结(H-B)。
-   *  v753 P0e：窗口 30s→180s——真机卡住发生在停留 2~3 分钟（60~180s），30s 窗口曾错过。 */
-  function startLongFrameMonitor() {
+  /* v754【P0i 主线程阻塞探针】弃 rAF 长帧监控（180s 后停 + 不可见暂停，漏掉 2~3 分钟后
+   * 的十几秒卡死）。改用全程常驻 setInterval(100ms) 漂移探针：主线程被同步任务占住期间
+   * 定时器回调不执行，解冻后下一次回调的 drift = 实际执行时刻 - (上次时刻+100) 即为阻塞
+   * 时长。drift>=3000 记一次阻塞事件（次数 n / 最大 max ms / 距启动秒 at / 当时任务 task）。
+   * 相比 rAF：①无窗口上限全程有效；②页面不可见时 setInterval 仍被节流为≥1s 触发但不会停，
+   *   且真机卡死都发生在可见态；③主线程真被占死时 rAF 与 interval 都停，但 interval 解冻
+   *   后必触发一次带回完整 drift，rAF 解冻后 loop 可能已因超窗口而终止。 */
+  function startBlockMonitor() {
     try {
-      if (!w.requestAnimationFrame) return;
-      const st = { n: 0, max: 0, at: 0, phase: '' };
-      w.__mpLongFrames = st;
+      const st = { n: 0, max: 0, at: 0, task: '' };
+      w.__mpBlocks = st;
       const t0 = Date.now();
-      let last = 0, first = true;
-      const loop = (ts) => {
+      let lastTick = Date.now();
+      const tick = () => {
         try {
-          if (!first) {
-            const gap = ts - last;
-            if (gap > 100) {
-              st.n++;
-              if (gap > st.max) {
-                st.max = Math.round(gap);
-                st.at = Math.round((Date.now() - t0) / 10) / 100;   // v753：距启动秒数（墙钟），修 v751 ts(performance.now) 与 t0(Date.now) 量纲混用
-                st.phase = w.__mpLastPhase || '';
-              }
+          const now = Date.now();
+          const drift = now - (lastTick + 100);
+          if (drift >= 3000) {
+            st.n++;
+            if (drift > st.max) {
+              st.max = Math.round(drift);
+              st.at = Math.round((now - t0) / 1000);   // 距启动秒数（墙钟）
+              st.task = w.__mpLastTask || w.__mpLastPhase || '';
             }
+            /* P0j：>=5000ms 阻塞 → 角标变红提示「已抓到卡顿」 */
+            if (drift >= 5000) { try { flagBlockBadge(); } catch (e) {} }
           }
-          first = false;
-          last = ts;
+          lastTick = now;
         } catch (e) {}
-        if (Date.now() - t0 < 180000) w.requestAnimationFrame(loop);   // v753：30s→180s
       };
-      w.requestAnimationFrame(loop);
+      setInterval(tick, 100);
+    } catch (e) {}
+  }
+
+  /* v754【P0j】探针捕获 >=5000ms 阻塞后，把左下角角标染成醒目红点，提示用户点击查看。
+   * 只改角标 DOM（存在时），不触发任何重测/请求。 */
+  function flagBlockBadge() {
+    try {
+      w.__mpBlocked = true;
+      const el = $('#mpShellDiag');
+      if (!el) return;
+      if (el.dataset.open === '1') return;   // 已展开，不打断用户查看
+      paintBadgeDot(el);
+    } catch (e) {}
+  }
+
+  /* v754：画折叠角标（红=已抓到卡顿 / 灰=常态），复用渲染与 flagBlockBadge 两处 */
+  function paintBadgeDot(el) {
+    try {
+      const blocked = !!w.__mpBlocked;
+      const bg = blocked ? '#e53935' : 'rgba(10,14,21,.9)';
+      const bd = blocked ? '#ff8a80' : '#9fb0c3';
+      el.innerHTML = '<div style="background:' + bg + ';width:12px;height:12px;border-radius:50%;'
+        + 'border:1px solid ' + bd + ';opacity:.95;' + (blocked ? 'box-shadow:0 0 6px #e53935;' : '') + '"></div>';
     } catch (e) {}
   }
 
@@ -12124,10 +12158,10 @@
             + 'ms total=' + (boot.total | 0) + 'ms')
         : 'boot: 未打点';
       const longLine = (() => {
-        const lf = w.__mpLongFrames;
-        if (!lf || lf.n == null) return 'longFrames: 未监控';
-        return 'longFrames: ' + lf.n + '次 max=' + (lf.max | 0) + 'ms @' + lf.at + 's'
-          + (lf.phase ? ' (' + lf.phase + ')' : '');
+        const b = w.__mpBlocks;
+        if (!b || b.n == null) return 'blocks: 未监控';
+        return 'blocks: ' + b.n + '次 max=' + (b.max | 0) + 'ms @' + b.at + 's'
+          + (b.task ? ' (' + b.task + ')' : '');
       })();
       const renderPanel = async () => {
         let ver = w.__mpDiag.ver;
@@ -12157,25 +12191,26 @@
       };
       el.onclick = () => {
         if (el.dataset.open === '1') {
-          el.innerHTML = '';
+          /* v754：收起不再 innerHTML=''（那会让角标彻底隐形），改画回折叠角标（红/灰按状态） */
           el.dataset.open = '0';
+          paintBadgeDot(el);
         } else {
           el.dataset.open = '1';
           try { renderPanel(); } catch (ePanel) {}
         }
       };
-      /* 默认折叠为左下角极小角标 */
-      el.innerHTML = '<div style="background:rgba(10,14,21,.9);color:#9fb0c3;width:10px;'
-        + 'height:10px;border-radius:50%;border:1px solid #9fb0c3;opacity:.9;"></div>';
+      /* 默认折叠为左下角极小角标（红=已抓到卡顿 / 灰=常态） */
+      paintBadgeDot(el);
       el.dataset.open = '0';
     } catch (e) {}
   }
 
   const _start = () => {
     boot(); initEffectBar();
-    /* v751【长帧监控 + 角标固化】长帧监控立即起（覆盖启动后 30s 窗口）；
-     * 角标立即挂 + 2s interval 兜底重挂（reload/DOM 重建后自愈，不再消失）。 */
-    try { startLongFrameMonitor(); } catch (e) {}
+    /* v754【P0i 阻塞探针 + P0h 角标固化】探针全程常驻（无窗口）；角标立即挂，
+     * 2s interval 只做「缺失补挂」——renderShellDiag 内部 `if (el) return` 保证
+     * 存在时完全不碰 DOM，展开/收起态只由用户点击驱动。 */
+    try { startBlockMonitor(); } catch (e) {}
     try { renderShellDiag(); } catch (e) {}
     setInterval(() => { try { renderShellDiag(); } catch (e) {} }, 2000);
     /* v358：启动 1.2s 后后台预热 VIX 的 CNBC 报价 + 1D 分钟线（仅 2 个请求，
