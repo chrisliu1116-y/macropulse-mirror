@@ -2720,14 +2720,26 @@
     }).slice(0, 12);
     const nqMap = {};   // v570：Nasdaq 同源结果（TV/CNBC 都不得覆盖）
     if (nqKeys.length) {
-      const got = await Promise.all(nqKeys.map(async k => {
-        const st = w.Session.state(k);
-        return [k, await nasdaqExtOf(U.get(k).extSym, st.phase, k)];
-      }));
+      /* v765：12 并发 Promise.all 改分批（每批 4）+ 批间 setTimeout(0) 让出——
+       * 防止多个大响应同时返回连成单个超长微任务链（真机 16.5s 阻塞）。 */
+      const _syncT = (name, fn) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(name, fn) : fn());
+      const got = [];
+      const BATCH = 4;
+      for (let bi = 0; bi < nqKeys.length; bi += BATCH) {
+        const chunk = nqKeys.slice(bi, bi + BATCH);
+        const part = await Promise.all(chunk.map(async k => {
+          const st = w.Session.state(k);
+          return [k, await nasdaqExtOf(U.get(k).extSym, st.phase, k)];
+        }));
+        got.push.apply(got, part);
+        if (bi + BATCH < nqKeys.length) await new Promise(r => setTimeout(r, 0));  // 批间让出主线程
+      }
       let okN = 0;
-      got.forEach(([k, rec]) => {
-        if (rec) { nqMap[k] = rec; extCache.set(k, { at: now, d: rec }); okN++; }
-        else extCache.delete(k);   // Nasdaq 失败：清缓存让下一轮重试，不用残留值
+      _syncT('ext:nq', () => {
+        got.forEach(([k, rec]) => {
+          if (rec) { nqMap[k] = rec; extCache.set(k, { at: now, d: rec }); okN++; }
+          else extCache.delete(k);   // Nasdaq 失败：清缓存让下一轮重试，不用残留值
+        });
       });
       status.nq = okN ? 'ok' : 'fail';
     }
@@ -2742,9 +2754,11 @@
     if (tvKeys.length) {
       try {
         const tvMap = await tvExtFetch(tvKeys);
-        tvKeys.forEach(k => {
-          if (tvMap[k]) extCache.set(k, { at: now, d: tvMap[k] });
-          else extCache.delete(k);
+        _syncT('ext:tv', () => {
+          tvKeys.forEach(k => {
+            if (tvMap[k]) extCache.set(k, { at: now, d: tvMap[k] });
+            else extCache.delete(k);
+          });
         });
         status.tv = 'ok';
       } catch (e) { status.tv = 'fail'; }
@@ -2771,16 +2785,18 @@
       try {
         const d = await cnbcJSON(url);
         const raw = d && d.FormattedQuoteResult && d.FormattedQuoteResult.FormattedQuote;
-        const arr = Array.isArray(raw) ? raw : (raw ? [raw] : []);
-        const bySym = {};
-        arr.forEach(x => { if (x && x.symbol) bySym[String(x.symbol).toUpperCase()] = x; });
-        byKey.forEach((sym, k) => {
-          if (nqMap[k]) return;                 // v570：Nasdaq 已命中，CNBC 不得覆盖缓存
-          const rec = parseCnbcExt(bySym[String(sym).toUpperCase()]);
-          // TV 已经给了这个品种就别删（CNBC 偶发抽风返回空时，保留 TV 的命中）
-          const tvHit = extCache.get(k) && extCache.get(k).d && extCache.get(k).d.src === 'tv';
-          if (rec) extCache.set(k, { at: now, d: rec });
-          else if (!tvHit) extCache.delete(k);
+        _syncT('ext:cnbc', () => {
+          const arr = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+          const bySym = {};
+          arr.forEach(x => { if (x && x.symbol) bySym[String(x.symbol).toUpperCase()] = x; });
+          byKey.forEach((sym, k) => {
+            if (nqMap[k]) return;                 // v570：Nasdaq 已命中，CNBC 不得覆盖缓存
+            const rec = parseCnbcExt(bySym[String(sym).toUpperCase()]);
+            // TV 已经给了这个品种就别删（CNBC 偶发抽风返回空时，保留 TV 的命中）
+            const tvHit = extCache.get(k) && extCache.get(k).d && extCache.get(k).d.src === 'tv';
+            if (rec) extCache.set(k, { at: now, d: rec });
+            else if (!tvHit) extCache.delete(k);
+          });
         });
         status.ext = 'ok';
       } catch (e) {
@@ -2815,11 +2831,21 @@
       return !!(a && a.grp === 'usstock' && (a.kind === 'stock' || a.kind === 'etf') && a.extSym);
     }).slice(0, 8);
     if (miss.length) {
-      const got = await Promise.all(miss.map(async k => [k, await nasdaqExtOf(U.get(k).extSym, null, k)]));
-      got.forEach(([k, rec]) => {
-        if (!rec) return;
-        extCache.set(k, { at: now, d: rec });
-        out[k] = rec;
+      /* v765：fallback 也分批并发（每批 4）+ 批间让出 */
+      const got = [];
+      const BATCH2 = 4;
+      for (let bi = 0; bi < miss.length; bi += BATCH2) {
+        const chunk = miss.slice(bi, bi + BATCH2);
+        const part = await Promise.all(chunk.map(async k => [k, await nasdaqExtOf(U.get(k).extSym, null, k)]));
+        got.push.apply(got, part);
+        if (bi + BATCH2 < miss.length) await new Promise(r => setTimeout(r, 0));
+      }
+      _syncT('ext:fallback', () => {
+        got.forEach(([k, rec]) => {
+          if (!rec) return;
+          extCache.set(k, { at: now, d: rec });
+          out[k] = rec;
+        });
       });
     }
     return out;
