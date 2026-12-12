@@ -30,20 +30,35 @@
     dict = JSON.parse(w.localStorage.getItem(KEY) || '{}') || {};
   } catch (e) { dict = {}; }
   let dirty = 0;
+  let saveTimer = 0;
 
   function save() {
     if (!dirty) return;
-    try {
-      const ks = Object.keys(dict);
-      if (ks.length > MAX_CACHE) {
-        // 按插入顺序砍掉最老的一半（对象 key 顺序即插入顺序）
-        const drop = ks.slice(0, ks.length - MAX_CACHE);
-        drop.forEach(k => { delete dict[k]; });
-      }
-      w.localStorage.setItem(KEY, JSON.stringify(dict));
-      dirty = 0;
-    } catch (e) { /* 存不下就算了，不影响展示 */ }
+    /* v766：写盘改 10s 防抖——原每条翻译成功立即 JSON.stringify(800 条 ≈192KB)+setItem，
+     * 6 条并发返回时同步写盘叠加；改防抖后合并一次写，pagehide 时强制冲刷不丢。 */
+    dirty = 0;
+    if (saveTimer) return;
+    saveTimer = 1;
+    setTimeout(function () {
+      saveTimer = 0;
+      try {
+        const ks = Object.keys(dict);
+        if (ks.length > MAX_CACHE) {
+          // 按插入顺序砍掉最老的一半（对象 key 顺序即插入顺序）
+          const drop = ks.slice(0, ks.length - MAX_CACHE);
+          drop.forEach(k => { delete dict[k]; });
+        }
+        w.localStorage.setItem(KEY, JSON.stringify(dict));
+      } catch (e) { /* 存不下就算了，不影响展示 */ }
+    }, 10000);
   }
+  /* v766：退出前强制冲刷，保证已翻条目不丢 */
+  try {
+    w.addEventListener('pagehide', function () {
+      if (saveTimer) { saveTimer = 0; }
+      try { w.localStorage.setItem(KEY, JSON.stringify(dict)); } catch (e) {}
+    });
+  } catch (ePg) {}
 
   function cjkCount(s) {
     return (String(s || '').match(/[\u4e00-\u9fa5]/g) || []).length;
@@ -279,6 +294,10 @@
     const job = (async () => {
       let out = '';
       try { out = await viaServer(src); } catch (e) { out = ''; }
+      /* v766：翻译结果返回后的同步后处理（usable 判定）包 _syncTimed 计时监控，
+       * 超 200ms 上榜 syncTop（不改任何业务逻辑） */
+      const _t = (typeof w.__mpSyncTimed === 'function') ? w.__mpSyncTimed : (n, f) => f();
+      _t('tr:post', () => { usable(src, out); });
       if (!usable(src, out)) {
         try { out = await raceTranslate(src); } catch (e) { out = ''; }
       }
