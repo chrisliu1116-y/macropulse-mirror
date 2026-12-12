@@ -337,6 +337,14 @@
       if (!_inPlay || !a || !pts || pts.length < 2) return false;
       const _type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
       const _cfg = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[_type] : null;
+      /* v749【24×5 连续品种休市降闸】外汇(fx)/商品(cmdty)/美债(rate)/VIX 的
+       * dayEnded 恒为 false（无「交易日结束」概念），周末/结算暂停时 phase=closed、
+       * 源只给上一交易日完整序列 —— 旧逻辑被 !_ended 逼成「在玩」，末点日期
+       * ≠今天 → 判 stale(prev day) → 详情/缩略图黑屏（黄金/外汇/美债实测）。
+       * 修：连续品种只要不是真正交易(regular)，休市/周末就放行上一交易日数据。 */
+      if (_cfg && (_cfg.weekly || _cfg.cme || _cfg.vix24 || _cfg.always)) {
+        if (_ph !== 'regular' && _ph !== 'reg') return false;
+      }
       const _tz = (_cfg && _cfg.tz) || 'America/New_York';
       const _fmt = new Intl.DateTimeFormat('en-CA', { timeZone: _tz, year: 'numeric', month: '2-digit', day: '2-digit' });
       const _today = _fmt.format(new Date());
