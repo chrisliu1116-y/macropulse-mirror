@@ -5002,8 +5002,14 @@
   /** 存量窄合并：只跑地缘 + 人事两条判据（dupVerdict 的 geoOnly 模式）。
    *  不能跑全局 dedupe —— 曾把「中际旭创回购 ≠ 联讯仪器回购」误合，条数 73→40。 */
   function mergeGeoDup(items) {
+    const src = items || [];
+    /* v763【大池子 O(n²) 护栏】mergeGeoDup 是两两 dupVerdict（每次多个正则），
+     * O(n²)：2000 条 = 200 万次多正则比较，真机实测冷启动卡 39s。存量窄合并
+     * 只对「少量历史重复」有效，池子 >500 条时直接跳过（运行时 findDup 已兜底
+     * 跨源跨轮去重，语义不损失）。 */
+    if (src.length > 500) return src.slice();
     const kept = [];
-    const list = (items || []).slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    const list = src.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
     for (const it of list) {
       if (SUBSCRIBED_SRC.test(String(it.src || ''))) { kept.push(it); continue; }
       let dup = null;
