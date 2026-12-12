@@ -9714,6 +9714,7 @@
    * 懒加载：第一次点进 tab 才赋 src，避免拖慢首屏。主题经 postMessage 同步；
    * 同源 localStorage 的 mm_theme 也能被 iframe 读到，双保险。 */
   let _effectLoaded = false;
+  let _effectRetry = 0;   // v755 P0k：iframe 加载失败重试计数（上限 2 次防死循环）
   function postEffectTheme() {
     try {
       const f = $('#effectFrame');
@@ -9735,7 +9736,18 @@
       }
     } catch (e) {}
     f.src = src;
-    f.onload = postEffectTheme;
+    /* v755 P0k：首次加载撞上卡顿窗口失败后，原 _effectLoaded 单次闸导致永不重试。
+     * 加 15s 兜底——onload 未到即视为失败，重置 _effectLoaded=false 允许下次切 tab 重试，
+     * 上限 2 次（_effectRetry<3）防死循环。 */
+    let done = false;
+    const _onloadOk = () => { done = true; try { postEffectTheme(); } catch (e) {} };
+    f.onload = _onloadOk;
+    const _retryId = ++_effectRetry;
+    setTimeout(() => {
+      if (!done && _effectRetry < 3) {
+        _effectLoaded = false;   // 失败重置，下次 switchTab 重新赋 src
+      }
+    }, 15000);
   }
 
   function switchTab(tab) {
@@ -12087,6 +12099,10 @@
       const tick = () => {
         try {
           const now = Date.now();
+          /* v755 P0m：页面切后台（document.hidden）时暂停计漂移——Android WebView 后台
+           * setInterval 被节流甚至暂停，切回前台后第一个 tick 会把「后台时长」误算成
+           * drift 巨值 → 误报卡顿。hidden 时直接重置基准并返回。 */
+          if (d.hidden) { lastTick = now; return; }
           const drift = now - (lastTick + 100);
           if (drift >= 3000) {
             st.n++;
@@ -12102,14 +12118,30 @@
         } catch (e) {}
       };
       setInterval(tick, 100);
+      /* v755 P0m：切回前台时重置基准，确保后台时长绝不计入 drift（双保险） */
+      try {
+        d.addEventListener('visibilitychange', () => {
+          if (!d.hidden) lastTick = Date.now();
+        });
+      } catch (e) {}
     } catch (e) {}
   }
 
   /* v754【P0j】探针捕获 >=5000ms 阻塞后，把左下角角标染成醒目红点，提示用户点击查看。
-   * 只改角标 DOM（存在时），不触发任何重测/请求。 */
+   * 只改角标 DOM（存在时），不触发任何重测/请求。
+   * v755 P0m：同步写独立快照 __mpBlockEvent，与 st 并行，防面板快照类 bug 丢证据。 */
   function flagBlockBadge() {
     try {
       w.__mpBlocked = true;
+      try {
+        const st = w.__mpBlocks;
+        if (st) {
+          w.__mpBlockEvent = {
+            at: st.at, ms: st.max,
+            task: st.task || w.__mpLastTask || w.__mpLastPhase || ''
+          };
+        }
+      } catch (eEv) {}
       const el = $('#mpShellDiag');
       if (!el) return;
       if (el.dataset.open === '1') return;   // 已展开，不打断用户查看
@@ -12152,18 +12184,27 @@
           return String(v);
         } catch (e) { return 'web'; }
       })();
-      const boot = w.__mpDiag.boot || null;
-      const bootLine = boot && boot.total != null
-        ? ('boot: hydrate=' + (boot.hydrate | 0) + 'ms render=' + (boot.render | 0)
-            + 'ms total=' + (boot.total | 0) + 'ms')
-        : 'boot: 未打点';
-      const longLine = (() => {
-        const b = w.__mpBlocks;
-        if (!b || b.n == null) return 'blocks: 未监控';
-        return 'blocks: ' + b.n + '次 max=' + (b.max | 0) + 'ms @' + b.at + 's'
-          + (b.task ? ' (' + b.task + ')' : '');
-      })();
+      /* v755 P0l：boot/blocks 行不再创建时一次性求值（那会导致面板永远显示启动 2.5s 旧快照），
+       * 改为 renderPanel 内每次展开实时读 w.__mpDiag.boot / w.__mpBlocks / w.__mpBlockEvent。 */
       const renderPanel = async () => {
+        /* 实时求值 boot 行 */
+        const bootLive = w.__mpDiag.boot || null;
+        const bootLine = bootLive && bootLive.total != null
+          ? ('boot: hydrate=' + (bootLive.hydrate | 0) + 'ms render=' + (bootLive.render | 0)
+              + 'ms total=' + (bootLive.total | 0) + 'ms')
+          : 'boot: 未打点';
+        /* 实时求值 blocks 行 */
+        const b = w.__mpBlocks;
+        const longLine = (!b || b.n == null)
+          ? 'blocks: 未监控'
+          : ('blocks: ' + b.n + '次 max=' + (b.max | 0) + 'ms @' + b.at + 's'
+              + (b.task ? ' (' + b.task + ')' : ''));
+        /* 实时求值「最近阻塞」行（P0m 独立快照，双保险） */
+        const ev = w.__mpBlockEvent;
+        const evLine = ev && ev.ms != null
+          ? ('最近阻塞: @' + ev.at + 's ' + ev.ms + 'ms'
+              + (ev.task ? ' (' + ev.task + ')' : ''))
+          : '最近阻塞: 无';
         let ver = w.__mpDiag.ver;
         try {
           const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
@@ -12186,6 +12227,7 @@
           + '<br>启动cacheAX=' + w.__mpDiag.cacheAX + '字节'
           + '<br>' + bootLine
           + '<br>' + longLine
+          + '<br>' + evLine
           + '<br>A股:' + line
           + '<br>(点角标收起 · 点面板重测)</div>';
       };
