@@ -146,40 +146,13 @@
     if (hit && now - hit.t < ttl) return hit.d;
     const ctrl = new AbortController();
     /* v379：腾讯分时（tag='tx'）正常 ~200ms，9s 等待太长 → 3.5s；其余源维持 9s */
-    /* v745：壳内走同源 /__proxy 时不吃 5s tx 硬闸——主站 server.py 冷启动首请求
-     * 可能 >5s（用户 12:49 实测 5000ms aborted），同源通道与页面同生命周期，
-     * 给足 9s；直连兜底仍按源超时。 */
-    const _isShellUa = /MacroPulseShell/.test(navigator.userAgent);
-    const timer = setTimeout(() => ctrl.abort(),
-      _isShellUa ? 9000 : (tag === 'tx' ? 5000 : 9000));  /* v384: 3.5s→5s 弱网容错 */
+    /* v747：撤销 v743/v745 壳内 /__proxy 优先——真机实证壳内直连 gtimg 64ms
+     * HTTP200、同源 /__proxy 反而 9001ms 超时。壳内与浏览器一致：直连优先，
+     * 失败再走 proxyText/proxyFetch 代理链。 */
+    const timer = setTimeout(() => ctrl.abort(), tag === 'tx' ? 5000 : 9000);  /* v384: 3.5s→5s 弱网容错 */
     try {
-      /* 【v742 壳内 WiFi 数据修复·getJSON 版】A股分时 txMinute 走 getJSON 直连
-       * web.ifzq.gtimg.cn，不经过 proxyText——壳内（WebView158 网络栈）在部分 WiFi
-       * 下直连 CN 源失败，浏览器（Chrome 栈）却通。壳内统一改走同源 /__proxy
-       * （与页面同源、WiFi 可达），直连仅兜底。 */
-      let res;
-      if (/MacroPulseShell/.test(navigator.userAgent)) {
-        let _t0 = Date.now();
-        try {
-          res = await fetch('/__proxy?u=' + encodeURIComponent(url),
-            { signal: ctrl.signal, cache: 'no-store' });
-        } catch (eProxy) {
-          w.__mpDiagFetch.push({ url, ch: 'proxy', ms: Date.now() - _t0, ok: false, err: String((eProxy && eProxy.message) || eProxy) });
-          res = null;
-        }
-        if (res && res.ok) {
-          const d = await res.json();
-          cache.set(url, { t: now, d });
-          if (tag) status[tag] = 'ok';
-          status.lastOk = now;
-          w.__mpDiagFetch.push({ url, ch: 'proxy', ms: Date.now() - _t0, ok: true, code: res.status });
-          return d;
-        } else if (res) {
-          w.__mpDiagFetch.push({ url, ch: 'proxy', ms: Date.now() - _t0, ok: false, code: res.status });
-        }
-      }
       let _t1 = Date.now();
-      res = await fetch(url, { signal: ctrl.signal, cache: 'no-store',
+      const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store',
         headers: { 'User-Agent': (w.navigator && w.navigator.userAgent) || 'Mozilla/5.0' } });
       if (!res.ok) { w.__mpDiagFetch.push({ url, ch: 'direct', ms: Date.now() - _t1, ok: false, code: res.status }); throw new Error('HTTP ' + res.status); }
       const d = await res.json();
@@ -1192,21 +1165,9 @@
         if (t) return String(t).replace(/^\s*HTTP\s*\d+\s*/, '');
       }
     } catch (e) { /* 落代理 */ }
-    /* 【v742 壳内 WiFi 数据修复 · 用户 12-12 实测】症状：APP 壳内切 WiFi 后 A股
-     * 缩略图/行情拿不到，切流量正常；浏览器同 WiFi 却 2~3s 全出。根因链：壳内
-     * 数据走「WebView 直连 + /__fetch Java 原生代理」，这两条在部分 WiFi（VPN/代理
-     * /IPv6/WebView158 网络栈差异）下失败，而浏览器走的是 Chrome 自己的栈。
-     * 主站同源 /__proxy 走的是「页面本身能加载」的通道——浏览器在 WiFi 能打开页，
-     * 说明同源通道可达。故壳内（MacroPulseShell UA）一律**优先同源 /__proxy**，
-     * 直连仅作兜底。这样 A股（腾讯/新浪）数据与页面同源同栈，WiFi 下必通。 */
-    if (/MacroPulseShell/.test(navigator.userAgent)) {
-      let _t0 = Date.now();
-      try {
-        const r = await fetch('/__proxy?u=' + encodeURIComponent(target), { cache: 'no-store' });
-        if (r.ok) { w.__mpDiagFetch.push({ url: target, ch: 'proxy', ms: Date.now() - _t0, ok: true, code: r.status }); return await r.text(); }
-        w.__mpDiagFetch.push({ url: target, ch: 'proxy', ms: Date.now() - _t0, ok: false, code: r.status });
-      } catch (e) { w.__mpDiagFetch.push({ url: target, ch: 'proxy', ms: Date.now() - _t0, ok: false, err: String((e && e.message) || e) }); }
-    }
+    /* 【v747 撤销 v742 壳内 /__proxy 优先】真机诊断证伪：壳内直连 gtimg 仅 64ms
+     * HTTP200，而同源 /__proxy 反而 9001ms 超时（且 ~80 品种全堵在主站同源连接池）
+     * → 壳内与浏览器保持一致：直连优先，失败再走代理池。 */
     /* v311【关键回退】原生桥（curl/Java）返回空或失败时，**先尝试直连**：
      * Node 无 CORS、腾讯/币安等浏览器 CORS:* 都可直接 fetch；此前直接落代理，
      * 导致本机 Yahoo/CBOE 在桥失败时整体挂掉（商品/期权分时回归的根因）。 */
