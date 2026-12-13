@@ -4546,6 +4546,36 @@
       snapN
     };
   };
+  /* v770：后台翻译回填——静默更新已上屏的英文快讯卡片（不整页重绘、不弹横幅）
+   * collect 首轮不再死等翻译：英文条目先入库上屏，翻完后 dispatch 本事件就地更新 DOM。 */
+  w.addEventListener('mp-zh-bg-done', (e) => {
+    const ups = (e && e.detail && e.detail.updates) || [];
+    if (!ups.length) return;
+    try {
+      const byId = new Map();
+      ups.forEach(u => { if (u && u.id) byId.set(u.id, u); });
+      let changed = 0;
+      S.news.forEach(n => {
+        const u = byId.get(n && n.id);
+        if (!u) return;
+        if (u.title) n.title = u.title;
+        if (u.brief) n.brief = u.brief;
+        if (u.titleEn) n.titleEn = u.titleEn;
+        if (u.briefEn) n.briefEn = u.briefEn;
+        changed++;
+      });
+      if (changed) {
+        /* 只更新可见卡片的文本节点，避免整页 renderFeed 抖动/滚动跳变 */
+        ups.forEach(u => {
+          const el = d.querySelector(`.card[data-id="${cssq(u.id)}"]`);
+          if (!el) return;
+          if (u.title) { const t = el.querySelector('.ns-title, .card-title, h3'); if (t) t.textContent = u.title; }
+        });
+        try { poolSync(); } catch (eP) {}
+      }
+    } catch (eZh) {}
+  });
+
   /* v748：同源代理恢复 → 清全部缩略图失败冷却并立刻补拉一轮
    * （冷启动 server.py 未醒时首轮全败进退避；唤醒后没有这个联动，
    * 失败品种要等 12s~120s 才重试——用户看到「一批品种一直黑」）。 */
