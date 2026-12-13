@@ -4973,29 +4973,61 @@
     return null;
   }
 
-  /** 同轮去重：倒序逐条与已保留条目交给统一内核判定。 */
-  function dedupe(items) {
-    items = items.slice().sort((a, b) => b.ts - a.ts);
+  /** v770 同轮去重：拆除 O(n²) 炸弹 + 时间片让出主线程。
+   *  ① >500 条：只走 id/标题哈希去重，严禁两两多正则比较；
+   *  ② ≤500 条：ts 降序后只对 6h 窗口内相邻条目判重，超出直接 break；
+   *  ③ 每片 ≤15 条 / 12ms 预算，片间 setTimeout(0) 让出主线程。 */
+  async function dedupe(items) {
+    items = (items || []).slice().sort((a, b) => b.ts - a.ts);
+    const _syncT = (n, f) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(n, f) : f());
     const kept = [];
-    for (const it of items) {
-      /* 订阅源（推文 / 个人博主）直接入队，不参与任何合并。
-       * 同一帖子的重复抓取由 liveIds 按 id 挡住。 */
-      if (SUBSCRIBED_SRC.test(String(it.src || ''))) { kept.push(it); continue; }
-      let dup = null, byBody = false;
-      for (const k of kept) {
-        const v = dupVerdict(k, it, { win: DEDUP_CONFIG.WIN_ROUND });
-        if (!v.dup) continue;
-        dup = k;
-        byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst');
-        break;
-      }
-      if (!dup) { kept.push(it); continue; }
-      mergeNews(dup, it, byBody ? true : undefined);
-      // 合并后重算成 C（例如两版标题都不成立）→ 直接从库里撤掉
-      if (dup.level === 'C') {
-        const i = kept.indexOf(dup);
-        if (i >= 0) kept.splice(i, 1);
-      }
+    /* v770：大池子哈希去重（O(n)）——真机 586 条两两 dupVerdict 曾卡 9.6s */
+    if (items.length > 500) {
+      return _syncT('collect:dedupe', () => {
+        const seen = new Set();
+        for (const it of items) {
+          const idk = it && it.id ? ('i:' + it.id) : '';
+          /* v770：标题 key 必须用完整标题——截断前缀会把「同主题不同编号」的
+           * 真实不同新闻误合并（600 条差异化标题实测只剩 6 条）。 */
+          const tk = it && it.title ? ('t:' + String(it.title).replace(/\s+/g, '')) : '';
+          if ((idk && seen.has(idk)) || (tk && seen.has(tk))) continue;
+          if (idk) seen.add(idk);
+          if (tk) seen.add(tk);
+          kept.push(it);
+        }
+        return kept;
+      });
+    }
+    const WIN = 6 * 3600 * 1000;
+    let i = 0;
+    while (i < items.length) {
+      const t0 = Date.now();
+      _syncT('collect:dedupe', () => {
+        let n = 0;
+        while (i < items.length && n < 15 && Date.now() - t0 < 12) {
+          const it = items[i++]; n++;
+          /* 订阅源（推文 / 个人博主）直接入队，不参与任何合并。 */
+          if (SUBSCRIBED_SRC.test(String(it.src || ''))) { kept.push(it); continue; }
+          let dup = null, byBody = false;
+          for (const k of kept) {
+            /* v770：items 与 kept 均 ts 降序——时间差超 6h 后后续只会更大，直接 break */
+            if (Math.abs((k.ts || 0) - (it.ts || 0)) > WIN) break;
+            const v = dupVerdict(k, it, { win: DEDUP_CONFIG.WIN_ROUND });
+            if (!v.dup) continue;
+            dup = k;
+            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst');
+            break;
+          }
+          if (!dup) { kept.push(it); continue; }
+          mergeNews(dup, it, byBody ? true : undefined);
+          // 合并后重算成 C（例如两版标题都不成立）→ 直接从库里撤掉
+          if (dup.level === 'C') {
+            const j = kept.indexOf(dup);
+            if (j >= 0) kept.splice(j, 1);
+          }
+        }
+      });
+      if (i < items.length) await new Promise(r => setTimeout(r, 0));
     }
     return kept;
   }
@@ -6478,7 +6510,7 @@
   /* 一轮最多翻这么多条，避免首屏被外部翻译接口拖住；
    * v554：16→6。翻译改走服务端智谱后，16 条并发会触发智谱限流（实测整批超时、
    * 标题仍是英文）；6 条并发约 5 秒可翻完，剩余下轮继续（有缓存，越翻越快）。 */
-  const ZH_CAP = 6;
+  const ZH_CAP = 3;   // v770：6→3，翻译并发降载（时效由后台异步回填保障，不再靠堆并发抢首屏）
 
   /* v72【修「详情页没翻译」】翻译缓存（原文 → 中文）。此前每轮都把同一批英文条目
    * 重新翻一遍：翻译服务一慢就整批超时，英文条目持续显示原文（用户报的
@@ -6553,9 +6585,11 @@
     /* v766：并发改串行 + 帧间让出——6 并发 /__tr/ 同秒返回会把 6 个翻译回调 +
      * 后续 collect 的 enrich 全量处理连成一个超长微任务链（真机 14.2s 根因）。
      * 改 for...of 严格串行，每条翻译后 setTimeout(100) 让出主线程。 */
+    /* v770 P0G3：并发上限 3 + 每条错峰 300ms 发起——兼顾翻译速度与「不扎堆连成微任务链」 */
     const work = (async () => {
       const _t = (n, f) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(n, f) : f());
       for (const r of todo) {
+        await new Promise(res => setTimeout(res, 300));   // 错峰启动
         const src = String(r.title);
         if (Z.isEn(src)) {
           const zh = await zhOne(Z, src);
@@ -6575,7 +6609,6 @@
             _t('tr:apply', () => { r.briefEn = r.brief; r.brief = zb; });
           }
         }
-        await new Promise(res => setTimeout(res, 100));
       }
     })();
     /* v541 提速①（安全版）：给整轮翻译加时间预算，超时就先返回让 enrich 继续跑，
@@ -6815,13 +6848,48 @@
     /* v551：预算 4s→8s。翻译改走服务端智谱后，实测首次 2~7s（智谱波动），
      * 4s 会把慢的那批整批放弃 → 英文稿继续显示原文（用户截图就是这个问题）。
      * 服务端有内存缓存 + 前端 dict 缓存，同一文本只慢一次，后续轮次瞬时。 */
-    await zhPass(raw, 8000);
+    /* v770 P0G3【时效优先·翻译非阻塞】：
+     *  ① 先用 mp_zh_v1 已缓存译文同步秒填（0 延迟）——命中即中文上屏；
+     *  ② 未命中的英文条目**先原样入库**上屏（时效 > 翻译），后台 zhPass 异步翻译，
+     *     翻完 dispatch('mp-zh-bg-done') 由 app.js 静默更新 DOM + 池子。
+     *  ③ 彻底移除 `await zhPass(raw, 8000)` 这道首屏 8 秒阻塞闸。 */
+    try {
+      if (w.NewsZH && typeof w.NewsZH.fillCacheSync === 'function') w.NewsZH.fillCacheSync(raw);
+    } catch (eFillCache) {}
+    /* 后台异步补翻（不 await、不阻塞本轮返回）。用微任务错开，避免与首屏 enrich 抢线程。 */
+    setTimeout(async () => {
+      try {
+        const before = raw.map(r => r && r.title);
+        await zhPass(raw, 8000);
+        /* 回填：仅把「标题从英文变中文」的条目交给 app.js 静默更新已上屏卡片 */
+        const updates = [];
+        raw.forEach((r, i) => {
+          if (r && r.title && before[i] && r.title !== before[i]) {
+            updates.push({ id: r.id, title: r.title, brief: r.brief, titleEn: r.titleEn, briefEn: r.briefEn });
+          }
+        });
+        if (updates.length) {
+          try { w.dispatchEvent(new CustomEvent('mp-zh-bg-done', { detail: { updates: updates } })); } catch (eEv) {}
+        }
+      } catch (eBgZh) {}
+    }, 1500);
 
+    /* v770 P0G2【enrich 分片】每片 ≤10 条 / 12ms，片间让出主线程 */
+    const _syncT = (n, f) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(n, f) : f());
     const enriched = [];
-    raw.forEach(r => {
-      const x = enrich(r);
-      if (x) enriched.push(x);
-    });
+    let _ei = 0;
+    while (_ei < raw.length) {
+      const _t0 = Date.now();
+      _syncT('collect:enrich', () => {
+        let n = 0;
+        while (_ei < raw.length && n < 10 && Date.now() - _t0 < 12) {
+          const x = enrich(raw[_ei++]);
+          if (x) enriched.push(x);
+          n++;
+        }
+      });
+      if (_ei < raw.length) await new Promise(r => setTimeout(r, 0));
+    }
 
     /* v119 回退 v101「什么都抓」：取消「只标红入池」—— 所有经 enrich 的快讯
      * （S/A/B 级）都进信息流，普通财经稿（政策/公司/地缘/宏观的 B、A 级）重新回来。
@@ -6829,7 +6897,7 @@
      * 显示档位默认「全部」。C 级噪声（观点/例行报价/无实质摘要）仍不入池。 */
     const kept = enriched.filter(x => x.level !== 'C');
 
-    const items = dedupe(kept).sort((a, b) => b.ts - a.ts);
+    const items = (await dedupe(kept)).sort((a, b) => b.ts - a.ts);
     const cnt = (lv) => items.filter(x => x.level === lv).length;
     const stats = {
       fetched: raw.length,
