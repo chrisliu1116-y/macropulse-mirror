@@ -327,11 +327,27 @@
     return glossary(src);
   }
 
+  /** v770：同步缓存秒填——只用 mp_zh_v1 已缓存译文就地替换，零网络零阻塞。
+   *  用于 collect 首轮「时效优先」：命中缓存的立即可上屏，未命中的交后台异步翻译。 */
+  function fillCacheSync(list) {
+    let hit = 0;
+    for (const r of (Array.isArray(list) ? list : [])) {
+      if (!r || !r.title) continue;
+      const t = String(r.title);
+      if (dict[t]) { if (!r.titleEn) r.titleEn = t; r.title = dict[t]; hit++; }
+      if (r.brief && dict[String(r.brief)]) {
+        r.briefEn = r.briefEn || r.brief; r.brief = dict[String(r.brief)]; hit++;
+      }
+    }
+    return hit;
+  }
+
   w.NewsZH = {
     isEn: isEn,
     toZh: toZh,
     toZhSync: toZhSync,
     glossary: glossary,
+    fillCacheSync: fillCacheSync,   // v770
     stats: () => ({ cached: Object.keys(dict).length }),
   };
 })(window);
