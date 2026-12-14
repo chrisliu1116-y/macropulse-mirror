@@ -4374,8 +4374,9 @@
     if (_inPlayStale) _sparkStatInc('skipStale');
     /* v762【全品种铺满根治】只有「真·盘中（regular 且本场未结束）且非 24h」才用 N
      * 表达「已开盘进度」宽度；休市/收盘/盘前/周末、crypto/always 一律 valsV.length 铺满。
-     * 盘中脏 N（历史未按降采样缩放的 N > vals*3）就地校正为 vals.length。 */
-    const _inPlayReg = (_phK === 'regular' || _phK === 'reg') && !_endedK && !_is24h;
+     * v771【午休半场】盘中午休（break）本场未结束（dayEnded=false），同样用 N 让
+     * 上午曲线停在左半边、右侧留空给下午——不再把上午当整场铺满 100%。 */
+    const _inPlayReg = ((_phK === 'regular' || _phK === 'reg' || _phK === 'break') && !_endedK && !_is24h);
     const _nRaw = _mkSparkN.get(k);
     const _nUse = _inPlayReg
       ? ((_nRaw && _nRaw > valsV.length * 3) ? valsV.length : _nRaw)
@@ -8654,6 +8655,10 @@
     try {
       P.prune(72);                 // 先清掉超过 3 天的
       P.merge(S.news.filter(n => n && !n.demo));
+      /* v771【重开即见最新】pollFlash 拉回新快讯合并进内存后**立即同步落盘**——
+       * OPPO ColorOS 上滑 SIGKILL 不触发 pagehide，任何延迟落盘都会丢新数据，
+       * 导致重开只看到十几小时前的旧池子。真机实测 setItem 仅 1ms，无卡顿风险。 */
+      if (typeof P.save === 'function') P.save();
     } catch (e) { /* 缓存坏了只是不落盘，不能影响信息流渲染 */ }
   }
 
