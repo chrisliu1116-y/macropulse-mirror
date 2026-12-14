@@ -5305,7 +5305,10 @@
         running++;
         const ctrl = new AbortController();
         ctrls.push(ctrl);
-        const to = setTimeout(() => ctrl.abort(), timeout);
+        /* v772【native 通道 5s 上限】/__fetch 壳层信号量并发满时立即返 503，
+         * 且壳侧 connectTimeout 已降 4s/read 5s——native 通道最多等 5s，超时即切 /__px。 */
+        const _tmo = (P.id === 'native') ? 5000 : timeout;
+        const to = setTimeout(() => ctrl.abort(), _tmo);
         try {
           const r = await fetch(P.build(url), {
             signal: ctrl.signal,
@@ -5331,8 +5334,12 @@
            * 混在一起算会让 native 通道被「目标站的 404」拖进 5 分钟冷却，
            * 结果后面所有请求都绕开最好用的那条通道（VIX 就是这么丢的）。 */
           const httpCode = /^HTTP (\d{3})/.exec(why);
-          const channelOk = httpCode && +httpCode[1] !== 403 && +httpCode[1] !== 429;
-          if (channelOk) pMark(P.id, true);
+          /* v772【503 快速切换】native 通道 503 = 壳层信号量并发满（非源站故障），
+           * 应立刻换下一通道且不记 native 失败冷却——否则会误伤最优通道的评分。 */
+          const isBusy503 = (P.id === 'native' || P.id === 'self') && httpCode && +httpCode[1] === 503;
+          const channelOk = httpCode && +httpCode[1] !== 403 && +httpCode[1] !== 429 && !isBusy503;
+          if (isBusy503) pMark(P.id, false, why);   // 短暂退避，但只记通道失败不传 403/429 语义
+          else if (channelOk) pMark(P.id, true);
           else pMark(P.id, false, why);
           errs.push(P.id + ':' + why);
         } finally {
@@ -6671,9 +6678,21 @@
      * 只 race 不等（abort 会伤到后台 25s 轮询的源状态），底层请求自然结束即可。
      * 6s 足够覆盖绝大多数直连快源；慢源下一轮后台轮询会补上，不丢数据。 */
     const SOFT_CAP = 6000;
+    /* v772【冷启动错峰】首轮强刷（force && !soft）时 10 个源同时发 /__fetch 会瞬间
+     * 把壳层信号量（并发上限 3）打满 → 多路 503 回退。这里给走 native 的源加错峰：
+     * 每批 ≤3、间隔 150ms，避免冷启动第 12 秒的信号量雪崩（perfetto 根因场景）。 */
+    let _staggerIdx = 0;
+    const _staggerGate = async () => {
+      if (!(force && !soft)) return;
+      const _slot = _staggerIdx++;
+      await new Promise(r => setTimeout(r, Math.floor(_slot / 3) * 150));
+    };
     const allResults = SOURCES.map(async ([name, fn]) => {
       const via = SOURCE_VIA[name] || '';
       const isProxy = /jina|代理/.test(via);
+      /* 走 /__fetch（native）或代理链的源参与错峰；直连快源不参与 */
+      const _viaNative = IS_SHELL && !isProxy;
+      if (_viaNative) await _staggerGate();
 
       /* 「源已接通就复用」：上次成功且在 TTL 内的源直接复用上次结果，
        * 不发起任何请求，UI 保持「已接入」不变；失败的源（无 srcOk）
