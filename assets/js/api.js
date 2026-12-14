@@ -481,7 +481,9 @@
     'nasdaq', 'naver', 'mixed', 'tx', 'tv', 'jp-pts', 'twse',
     /* v310：财政部官方日频收益率 / 新浪 ETF 期权 / CBOE 期权链 */
     /* v398：cache=分时本地缓存兜底（实时源全挂时用，图例明确显示「缓存」不冒充实时） */
-    'treasury', 'sinaopt', 'cboeopt', 'okx', 'ths', 'cache'
+    'treasury', 'sinaopt', 'cboeopt', 'okx', 'ths', 'cache',
+    /* v774：终极兜底三源（所有现有源全挂时才触发；kzg=kzgbubble聚合、coingecko、frankfurter） */
+    'kzg', 'coingecko', 'frankfurter'
   ]);
   function trusted(res) {
     if (!res || res.failed || res.synthetic) return false;
@@ -2397,11 +2399,118 @@
       }
       const miss3 = miss2.filter(k => !out[k]);
       if (miss3.length) {
-        try { await yahooQuoteFallback(miss3, out); } catch (e) { /* 全挂，如实报失败 */ }
+        try { await yahooQuoteFallback(miss3, out); } catch (e) { /* 下一级 */ }
+        /* v773【终极兜底】Yahoo 也挂 → kzgbubble(美股/外汇) → Frankfurter(外汇) → CoinGecko/kzgbubble(加密)。
+         * 只在「所有现有源全挂」（missing 非空）时触发，失败静默，绝不进主链、不覆盖已有数据、不缓存失败。 */
+        const miss4 = miss3.filter(k => !out[k]);
+        if (miss4.length) {
+          try { await ultimateFallback(miss4, out); } catch (e) { /* 全挂，如实报失败 */ }
+        }
       }
     }
     Object.keys(out).forEach(k => { cache.set('q:' + k, { t: Date.now(), d: out[k] }); });
     return out;
+  }
+
+  /* ============ v773【终极兜底】所有现有源全挂后的最后一道 ============
+   * 第三方聚合 kzgbubble.com（含站长付费 massiveStocks 美股专线）+ CoinGecko + Frankfurter。
+   * 严格原则（用户口径「失效也不影响 APP 流畅性」）：
+   *   ① 只在 batchQuote 补漏链跑完仍有 missing 时触发，正常情况零请求；
+   *   ② 失败全静默，不 throw、不写 status 红灯、不覆盖已有数据；
+   *   ③ 只覆盖 kzgbubble/CoinGecko/Frankfurter 真有的品类——
+   *      美股个股(usstock)/外汇(fx)/加密现货(crypto)；A股/港股/台股/韩股/日股/美债/商品一并跳过。 */
+  const CG_IDS = { BTC: 'bitcoin', ETH: 'ethereum', SOL: 'solana' };
+  /* Frankfurter 以 USD 为基准：1 USD = v CUR → USDCNH≈CNY(在岸近似) / USDJPY=JPY / EURUSD=1/EUR */
+  const FX_FRANK = { USDCNH: 'CNY', USDJPY: 'JPY', EURUSD: 'EUR' };
+  function _applyFrankFx(k, rates, out) {
+    const cur = FX_FRANK[k];
+    const v = rates ? +rates[cur] : 0;
+    if (!(v > 0)) return;
+    const price = (k === 'EURUSD') ? (1 / v) : v;
+    /* 日频汇率无当日涨跌：prev 留 0，UI 显示 --，绝不伪造成 0% 平盘 */
+    out[k] = { price, prev: 0, chg: 0, pct: 0, at: Date.now(), src: 'frankfurter' };
+  }
+  async function ultimateFallback(keys, out) {
+    if (!keys || !keys.length) return;
+    const grp = k => String((U.get(k) || {}).grp || '');
+    const usKeys = keys.filter(k => grp(k) === 'usstock');
+    const fxKeys = keys.filter(k => grp(k) === 'fx' && FX_FRANK[k]);
+    const crKeys = keys.filter(k => grp(k) === 'crypto' && CG_IDS[k]);
+    if (!usKeys.length && !fxKeys.length && !crKeys.length) return;
+
+    /* ① kzgbubble /api/multi-asset：一次拿 massiveStocks(美股100只) + frankfurter(外汇) */
+    if (usKeys.length || fxKeys.length) {
+      try {
+        const d = await getJSON('https://kzgbubble.com/api/multi-asset', 15000, null);
+        const ms = (d && d.massiveStocks) || {};
+        usKeys.forEach(k => {
+          const a = U.get(k) || {};
+          const r = ms[String(a.extSym || k).toUpperCase()] || ms[k];
+          const px = r ? +r.price : 0;
+          if (px > 0) {
+            const prev = +r.prevClose || px;
+            out[k] = { price: px, prev, chg: prev ? px - prev : 0,
+              pct: prev ? (px - prev) / prev * 100 : 0, at: Date.now(), src: 'kzg' };
+          }
+        });
+        const fo = (d && d.frankfurter) || {};
+        const ds = Object.keys(fo).sort();
+        if (ds.length) {
+          const last = fo[ds[ds.length - 1]] || {};
+          fxKeys.forEach(k => { if (!out[k]) _applyFrankFx(k, last, out); });
+        }
+      } catch (e) { /* 静默 */ }
+    }
+    /* ② 外汇：kzgbubble 没兜住的 → Frankfurter 直连（ECB 日频） */
+    const fxLeft = fxKeys.filter(k => !out[k]);
+    if (fxLeft.length) {
+      try {
+        const d = await getJSON('https://api.frankfurter.dev/v1/latest?from=USD&to=CNY,JPY,EUR', 60000, null);
+        const rates = (d && d.rates) || {};
+        fxLeft.forEach(k => _applyFrankFx(k, rates, out));
+      } catch (e) { /* 静默 */ }
+    }
+    /* ③ 加密现货：CoinGecko 优先（体积小、字段全） */
+    const crLeft = crKeys.filter(k => !out[k]);
+    if (crLeft.length) {
+      try {
+        const ids = crLeft.map(k => CG_IDS[k]).join(',');
+        const arr = await getJSON('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids='
+          + ids + '&price_change_percentage=24h', 15000, null);
+        if (Array.isArray(arr)) {
+          const byId = {}; arr.forEach(c => { if (c && c.id) byId[c.id] = c; });
+          crLeft.forEach(k => {
+            const c = byId[CG_IDS[k]];
+            const px = c ? +c.current_price : 0;
+            if (px > 0) {
+              const pct = +(c.price_change_percentage_24h || 0);
+              const prev = pct ? px / (1 + pct / 100) : px;
+              out[k] = { price: px, prev, chg: px - prev, pct, at: Date.now(), src: 'coingecko' };
+            }
+          });
+        }
+      } catch (e) { /* 静默 */ }
+    }
+    /* ④ 加密再兜：kzgbubble /api/market（最后一道；体积 848KB，仅前三级全挂时） */
+    const crLeft2 = crKeys.filter(k => !out[k]);
+    if (crLeft2.length) {
+      try {
+        const d = await getJSON('https://kzgbubble.com/api/market', 30000, null);
+        const coins = (d && d.coins) || [];
+        const bySym = {}; coins.forEach(c => { if (c && c.symbol) bySym[String(c.symbol).toUpperCase()] = c; });
+        crLeft2.forEach(k => {
+          const a = U.get(k) || {};
+          const sym = String(a.sym || k).toUpperCase().replace(/USDT$/, '');
+          const c = bySym[sym];
+          const px = c ? +c.current_price : 0;
+          if (px > 0) {
+            const pct = +(c.price_change_percentage_24h_in_currency || 0);
+            const prev = pct ? px / (1 + pct / 100) : px;
+            out[k] = { price: px, prev, chg: px - prev, pct, at: Date.now(), src: 'kzg' };
+          }
+        });
+      } catch (e) { /* 静默 */ }
+    }
   }
 
   /* v535【美元→港元换算】港元品种的链上/暗盘价以美元计价，直接拿去和主板港元价
