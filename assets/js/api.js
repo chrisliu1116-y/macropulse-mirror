@@ -3996,6 +3996,9 @@
       if (!cfg || !cfg.segs || !cfg.tz || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return full;
       /* 只处理常规时段有明确开盘点的市场（cn/hk/jp/kr/tw/apac/us）；
        * 24h 品种本来就不走这条竞速分支，保持原门槛。 */
+      /* v775【冬令时已验证】cfg.tz='America/New_York' 是 IANA 时区，Intl 自动处理 DST：
+       * 实测北京 2026-12-15 03:11 → 纽约 14:11(EST/UTC-5)，已开盘分钟算 281；
+       * 夏令时同刻会自动变 15:11(EDT/UTC-4)。勿改成写死 ± 偏移。 */
       const fmt = fmtOf('en-GB', cfg.tz, { hour: '2-digit', minute: '2-digit', hour12: false });
       const s = fmt.format(new Date());
       const now = (+s.slice(0, 2)) * 60 + (+s.slice(3, 5));
@@ -5496,7 +5499,23 @@
       if (!cfg || !cfg.segs || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return 0;
       const expected = minBarsForSession(a, 1000000, 0);
       if (expected > 500000) return 0;                       // 休市：minBars 回落 full，不校验
-      const span = (pts[pts.length - 1].time - pts[0].time) / 60;
+
+      /* v775【末点直判优先】三源（东财 tMin / Yahoo ts+8h / Nasdaq +shiftMin）的
+       * pts[].time 统一是「北京墙上时间装进 UTC 分量」的秒戳，与真 epoch 相差固定
+       * 8h（北京恒 UTC+8、无 DST）。故末点滞后 = 真epoch秒 − 8h − 末点秒。
+       * 直接量末点、不看首点跨度 → 免疫首点偏移 / v728 盘前截断 / 昨段拼接导致的
+       * 「expected−span」虚高（12-15 03:11 纳指 fresh 数据被误算 lag 52min 的真因）。
+       * 冬令时不影响此式：换的是美东交易所段，本式只用北京偏移(恒+8)与末点秒差。 */
+      const lastPt = pts[pts.length - 1];
+      /* 注意方向：pts[].time = 真epoch秒 + 北京偏移(Yahoo 构造就是 ts+8h)，
+       * 故「当前时刻对应的墙上秒戳」= Date.now()/1000 + 北京偏移(分钟)×60。 */
+      const wallNow = Date.now() / 1000 + tzOffMin('Asia/Shanghai') * 60;
+      const direct = (wallNow - lastPt.time) / 60;
+      /* 直判值合法（末点不来自未来、且不是离谱旧值）时采信；异常回落结构判据。 */
+      if (isFinite(direct) && direct > -5 && direct < 10080) return Math.max(0, direct);
+
+      /* fallback：原结构性判据（已开盘分钟 − 首尾跨度），防直判失效时仍有闸 */
+      const span = (lastPt.time - pts[0].time) / 60;
       return expected - span;
     } catch (e) { return 0; }
   }
