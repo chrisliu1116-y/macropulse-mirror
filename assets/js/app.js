@@ -13054,6 +13054,17 @@
     /* v358：启动 1.2s 后后台预热 VIX 的 CNBC 报价 + 1D 分钟线（仅 2 个请求，
      * 与东财无关、不影响行情风控）；点进 VIX 详情时直接命中缓存，不再等冷启动。 */
     setTimeout(() => { try { w.API && w.API.warmVix && w.API.warmVix(); } catch (e) {} }, 1200);
+    /* v773【启动期防膨胀】冷启动完成 15s 后在空闲回调里做一次性缓存瘦身：
+     * 删废弃键 + 快讯池 72h 裁剪 + 去重映射条数上限。低优先级、不阻塞首屏、绝不碰用户数据。 */
+    setTimeout(() => {
+      const run = () => {
+        try { if (w.MPAccount && typeof w.MPAccount.autoHygiene === 'function') w.MPAccount.autoHygiene(); } catch (e) {}
+      };
+      try {
+        if (w.requestIdleCallback) w.requestIdleCallback(run, { timeout: 2000 });
+        else run();
+      } catch (e) { run(); }
+    }, 15000);
   };
   if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', _start);
   else _start();
