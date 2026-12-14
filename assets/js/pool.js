@@ -321,17 +321,11 @@
   }
 
   function scheduleSave() {
-    try {
-      if (timer) clearTimeout(timer);
-      /* v763【启动期大对象序列化让路】save() 会同步 JSON.stringify 整个池子
-       * （72h 全量可 1500~2500 条 ≈ 数百 KB）+ setItem，在启动 60s 内触发会卡主线程。
-       * 改 requestIdleCallback：空闲才落盘；空闲不可用时 setTimeout 5s 兜底。 */
-      if (typeof requestIdleCallback === 'function') {
-        timer = requestIdleCallback(function () { save(); }, { timeout: 8000 });
-      } else {
-        timer = setTimeout(function () { save(); }, SAVE_DELAY);
-      }
-    } catch (e) { try { timer = setTimeout(function () { save(); }, SAVE_DELAY); } catch (e2) {} }
+    /* v771【重开读旧新闻根治】真机实测写 mm_pool_v2 仅 1ms（lsMax=1ms/327KB），
+     * v763 的 requestIdleCallback 延迟落盘已无必要且有害：OPPO ColorOS 上滑 SIGKILL
+     * 不触发 pagehide，rIC 排队的新数据全部丢失 → 重开只能读到十几小时前的旧池子。
+     * 直接同步落盘，保证新快讯 merge 后立刻持久化。 */
+    try { save(); } catch (e) {}
   }
 
   function stats() {
