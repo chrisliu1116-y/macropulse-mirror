@@ -232,6 +232,18 @@
     if (cfg.segs.some(([a, b]) => inR(m, a, b))) {
       return { open: true, phase: 'regular', label: '交易中', hint: '' };
     }
+    /* v771【午休半场】多段市场（A股 11:30–13:00 / 港股 12:00–13:00 / 日股 11:30–12:30）
+     * 在「上午段结束 ~ 下午段开始」之间应判盘中午休，不是全天收盘 closed——
+     * 旧逻辑落 closed → 详情/缩略图把上午曲线当「整场」铺满 100%（午休 11:52 实锤）。
+     * dayEnded() 本就把午休当本场未结束，这里与之对齐。 */
+    if (cfg.segs.length > 1) {
+      for (let i = 0; i < cfg.segs.length - 1; i++) {
+        const _endAm = cfg.segs[i][1], _startPm = cfg.segs[i + 1][0];
+        if (m >= _endAm && m < _startPm) {
+          return { open: false, phase: 'break', label: '午休', hint: '盘中午休，下午继续' };
+        }
+      }
+    }
     if (cfg.pre && inR(m, cfg.pre[0], cfg.pre[1])) {
       return { open: false, phase: 'pre', label: '盘前', hint: '盘前时段 04:00–09:30 ET' };
     }
