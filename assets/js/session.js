@@ -504,5 +504,59 @@
     return (_usLive.day === key) ? _usLive : null;
   }
 
-  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, usNightWindowNow: usNightWindowNow, overByData: overByData };
+  /* ==================== v776【缩略图宽度·时间进度比例】====================
+   * 废弃「点数/fullN/×3 兜底」宽度算法，改用「已交易时间 / 全天交易时间」。
+   * 彻底免疫降采样(≤70点)、1m/5m 粒度差异、数据缺口——宽度只由时钟与时段表决定。
+   *
+   * 输入 type=session 类型、phase=state().phase、m=交易所当地分钟数、wd=星期。
+   * 返回 fillRatio ∈ [0.02, 1.0]：缩略图曲线绘制在 [0, width*ratio]。
+   *
+   * 规则（用户口径）：
+   *   · 24h/滚动类(crypto/always、fx/rate/weekly、cmdty/cme、vix/vix24、apac ROLL) → 1.0
+   *   · 已收盘(closed) / 盘前盘后覆盖态(pre/post) → 1.0（展示上一完整场次）
+   *   · 非24h 盘中(regular/reg) / 午休(break) → 累计已交易分钟 / 全天，午休冻结
+   *   · 周末休市 → 1.0（显示上一交易日整场）
+   */
+  const FULL_RATIO_TYPES = { crypto: 1, fx: 1, rate: 1, cmdty: 1, vix: 1, apac: 1 };
+  function getSessionFillRatio(type, phase, m, wd) {
+    try {
+      const cfg = SESSIONS[type];
+      /* 未知类型 / 24h 滚动类 → 铺满 */
+      if (!cfg || FULL_RATIO_TYPES[type] || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return 1.0;
+      if (!cfg.segs || !cfg.segs.length) return 1.0;
+      /* 收盘 / 盘前盘后覆盖态 / 周末 → 铺满（整场已结束，展示上一场） */
+      if (phase === 'closed' || phase === 'pre' || phase === 'post') return 1.0;
+      if (cfg.weekdays && wd != null && cfg.weekdays.indexOf(wd) < 0) return 1.0;
+      /* 全天交易分钟（午休不计入） */
+      let total = 0;
+      for (let i = 0; i < cfg.segs.length; i++) total += cfg.segs[i][1] - cfg.segs[i][0];
+      if (!(total > 0)) return 1.0;
+      /* 累计已交易分钟：完整走过的段全长 + 当前段已走分钟；午休停在上午段末（冻结） */
+      let elapsed = 0;
+      for (let i = 0; i < cfg.segs.length; i++) {
+        const [b, e] = cfg.segs[i];
+        if (m >= e) { elapsed += e - b; continue; }        // 本段已走完
+        if (m >= b) { elapsed += m - b; break; }            // 本段进行中
+        break;                                              // 未到本段（午休/开盘前）
+      }
+      const ratio = Math.min(1, Math.max(0.02, elapsed / total));
+      return ratio;
+    } catch (e) { return 1.0; }   // 异常宁可铺满，不留白（保守）
+  }
+  /* 生产封装：品种 key → 24h/时段 → 取当地分钟 → 算比例 */
+  function fillRatioFor(key, now) {
+    try {
+      const U = w.UNIVERSE;
+      const a = U && U.get ? U.get(key) : null;
+      if (!a) return 1.0;
+      const type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
+      const cfg = SESSIONS[type];
+      if (!cfg) return 1.0;
+      const z = zoned(cfg.tz, now || new Date());
+      const st = stateWith(key, now || new Date());
+      return getSessionFillRatio(type, st.phase, z.mins, z.wd);
+    } catch (e) { return 1.0; }
+  }
+
+  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, usNightWindowNow: usNightWindowNow, overByData: overByData, getSessionFillRatio: getSessionFillRatio, fillRatioFor: fillRatioFor };
 })(window);
