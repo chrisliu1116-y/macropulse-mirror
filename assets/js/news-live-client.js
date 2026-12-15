@@ -6655,7 +6655,12 @@
   }
 
   async function collect(force, ttl, soft, onProgress, onLate) {
-    ttl = (ttl == null) ? 25000 : ttl;
+    /* v782：TTL 25000→18000。旧 25s TTL 与 app.js 的 25s 轮询周期恰好同频，
+     * 又因 cache.t 是「上一轮 fetch 完成才写」，实际把前台正常停留降级成
+     * 每 75~100s 才真抓一次（25s 命中 TTL 缓存 + 50s 命中 60s 源复用）。
+     * 降到 18s：25s 轮询到点必然已过 TTL → 每轮都进真抓分支，配合源级
+     * SRC_FRESH_TTL=60s，前台真实联网周期回到 ~25s 级别。 */
+    ttl = (ttl == null) ? 18000 : ttl;
     /* v449：每一轮刷新都并发拉一次边缘 KV 池子（只读现成 JSON ~200ms，不触发 LLM）。
      * 与抓源同时进行，返回后当场重绘——彻底砍掉"等下一拍"。 */
     try { window.dispatchEvent(new CustomEvent('mp-news-refresh')); } catch (e) {}
