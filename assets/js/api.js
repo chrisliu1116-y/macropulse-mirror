@@ -707,6 +707,34 @@
     return out.slice(-(n || 200));
   }
 
+  /* v782：新浪外汇分钟线（NewForexService.getMinKLine），USDCNH/USDJPY/EURUSD
+   * 分时兜底源。东财外汇分时（secid 119/133 段）偶回 0 点/超时 → USDCNH 缩略图
+   * 缺失（详情有分时、列表无缩略图的根因）。scale=5 五分钟粒度、datalen=240
+   * 约 20 小时；d 为北京字面量「YYYY-MM-DD HH:MM:SS」，直接装 UTC 分量（tMin）。
+   * 严禁碰东财——本函数只打新浪。 */
+  async function sinaFxMin(key, a) {
+    const map = { USDCNH: 'fx_susdcnh', USDJPY: 'fx_susdjpy', EURUSD: 'fx_seurusd' };
+    const code = map[key] || 'fx_s' + String(key).toLowerCase();
+    const url = 'https://vip.stock.finance.sina.com.cn/forex/api/jsonp.php/var%20_=/NewForexService.getMinKLine?symbol='
+      + code + '&scale=5&datalen=240';
+    const txt = String(await proxyText(url, 'https://finance.sina.com.cn/') || '');
+    const m = /\((\[[\s\S]*\])\)/.exec(txt);
+    if (!m || !m[1]) return null;
+    let arr;
+    try { arr = JSON.parse(m[1]); } catch (e) { return null; }
+    if (!Array.isArray(arr) || !arr.length) return null;
+    const pts = [];
+    for (const x of arr) {
+      const t = tMin(x && x.d);
+      const c = +(x && x.c);
+      if (!t || !isFinite(c) || c <= 0) continue;
+      pts.push({ time: t, open: +(x.o) || c, high: +(x.h) || c, low: +(x.l) || c, close: c, volume: 0 });
+    }
+    if (pts.length < 4) return null;
+    /* 昨收：新浪分钟线无昨收字段，preClose 留 0 交由上层 cachedQuote.prev 兜底 */
+    return { points: pts, preClose: 0, synthetic: false, src: 'sina' };
+  }
+
   async function cnbcRateQuote(key, a) {
     const sym = (a && a.cnbc) || key;
     const url = 'https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
@@ -4869,6 +4897,18 @@
             }
           } catch (eCnbcBg) { /* 落失败，如实显示 */ }
         }
+        /* v782：外汇 fx 组东财/腾讯都无分时代码（txStockCode 对 fx 返回 null），
+         * 补新浪 NewForexService.getMinKLine 兜底，修复 USDCNH 缩略图缺失。 */
+        if (a && a.grp === 'fx') {
+          try {
+            const sf = await sinaFxMin(key, a);
+            if (sf && sf.points.length >= 15) {
+              return { points: sf.points,
+                preClose: (cachedQuote(key) || {}).prev || sf.points[0].close,
+                synthetic: false, src: 'sina' };
+            }
+          } catch (eSinaFxBg) { /* 落失败，如实显示 */ }
+        }
         return failedRes('bg sources fail');
       }
       const _racers = [];
@@ -4923,6 +4963,19 @@
           }
           throw new Error('sina fail');
         })().catch(() => { throw new Error('sina fail'); }));
+      }
+      /* v782：外汇 fx 组前台竞速补新浪分钟线 racer（东财外汇分时偶 0 点/超时，
+       * 腾讯/同花顺/新浪A股分钟线都覆盖不到 fx），修复 USDCNH 详情分时缺失。 */
+      if (a.grp === 'fx') {
+        _racers.push((async () => {
+          const sf = await sinaFxMin(key, a);
+          if (sf && sf.points.length >= 15) {
+            return { points: sf.points,
+              preClose: (cachedQuote(key) || {}).prev || sf.points[0].close,
+              synthetic: false, src: 'sina' };
+          }
+          throw new Error('sinafx fail');
+        })().catch(() => { throw new Error('sinafx fail'); }));
       }
       try {
         const win = await _firstSuccess(_racers);
@@ -5091,6 +5144,12 @@
             if (cqPrev) pre = cqPrev;
             else {
               try { const q = await cnbcQuoteOne(sym); if (q.prev) pre = sanePrev(key, q.prev, r.points[r.points.length - 1].close) || pre; } catch (e) {}
+            }
+            /* v782【VIX 纵向压扁修复】昨收基准不能落分时首点（盘中价）——首点≠昨收，
+             * 0 轴错位 → amp 算错 → 曲线被压。cachedQuote 冷启动未热 + CNBC 失败时，
+             * 再兜一层 CBOE 快照 prev_day_close（VIX 现货最可靠昨收），仍失败才回首点。 */
+            if (pre === r.points[0].close) {
+              try { const qc = await cboeQuote(); if (qc && qc.prev > 0) pre = qc.prev; } catch (eCboe) {}
             }
             return { points: r.points, preClose: pre, synthetic: false, src: 'cnbc' };
           }
@@ -5985,20 +6044,9 @@
    * 云端 KV 池继续在 Worker 侧无人值守抓取+LLM分级，前端仍通过 news-live-client 的
    * overlay 并发拉取 /__news 给抓到的快讯贴 AI 角标（两条链路并存，互不干扰）。 */
   async function news(force, onProgress, onLate) {
-    // ① 优先走后端聚合（金十 / 东财 / 新浪，服务端抓取，覆盖最全）
-    if (location.protocol !== 'file:' && HAS_BACKEND) {
-      try {
-        const r = await fetch('/api/news' + (force ? '?force=1' : ''), { cache: 'no-store' });
-        if (r.ok) {
-          const d = await r.json();
-          if (d && Array.isArray(d.items) && d.items.length) {
-            return { items: d.items, stats: d.stats || {} };
-          }
-        }
-      } catch (e) { /* 后端不可达，走 ② */ }
-    }
-    // ② 浏览器直连聚合（10 源）：见闻 / 金十 / 财联社 / 财联社深度 / 格隆汇 / 同花顺 / 东财 / 新浪 / KZG / 川普
-    //    即使一条都没抓到，也要把 stats.srcDetail 带回去，好让 UI 逐源显示「谁通了、谁挂了」
+    /* v782：删除已失效的 /api/news 后端聚合分支。server.py do_GET 从未实现
+     * /api/news 路由（只处理 /__proxy /__trump /__tr），此处每次 fetch 都 404
+     * 后落回直连，纯增一轮失败延迟。现直接走 LiveNews.collect 浏览器直连 10 源。 */
     if (w.LiveNews) {
       try {
         const res = await w.LiveNews.collect(force, null, false, onProgress, onLate);
