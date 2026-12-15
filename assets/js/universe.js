@@ -105,7 +105,7 @@
      * name 给行情页（宽）用全称，short 给异动格子（窄）用短名——
      * 两边都不再出现 USDCNH 这种代码。 */
     /* v534：移除 hl:'DXY'——HL xyz:DXY 已 isDelisted(冻结价、量0)。 */
-    DXY:   { name: '美元指数',         short: '美元指数',   src: 'em', secid: '100.UDI',   dec: 3, grp: 'fx', kind: 'fx', unit: '', tv: 'TVC:DXY' },
+    DXY:   { name: '美元指数',         short: '美元指数',   src: 'em', secid: '100.UDI',   dec: 3, grp: 'fx', kind: 'fx', unit: '', tv: 'TVC:DXY', sess: 'dxy' },
     USDCNH:{ name: '美元兑离岸人民币', short: '离岸人民币', src: 'em', secid: '133.USDCNH', dec: 4, grp: 'fx', kind: 'fx', unit: '', tv: 'FX:USDCNH' },
     USDJPY:{ name: '美元兑日元',       short: '美元日元',   src: 'em', secid: '119.USDJPY', dec: 3, grp: 'fx', kind: 'fx', unit: '', tv: 'FX:USDJPY', hl: 'JPY' },
     EURUSD:{ name: '欧元兑美元',       short: '欧元美元',   src: 'em', secid: '119.EURUSD', dec: 4, grp: 'fx', kind: 'fx', unit: '', tv: 'FX:EURUSD', hl: 'EUR' },
@@ -121,7 +121,7 @@
      *   · pxScale    → 新浪/腾讯的报价单位换算（铜给的是美分/磅）
      *   · sinaRoll   → 新浪该符号必须带年月、会换月，用东财连续合约当锚点自愈
      * 日 K 仍走东财（secid 不变），不受影响。 */
-    BRENT: { name: '布伦特原油', short: '布伦特',  src: 'em', secid: '112.B00Y', dec: 2, grp: 'energy', kind: 'future', unit: '美元/桶', tv: 'ICEEUR:BRN1!' , hl: 'BRENTOIL', rt: 'tx', txSym: 'hf_OIL', sinaSym: 'OIL'},
+    BRENT: { name: '布伦特原油', short: '布伦特',  src: 'em', secid: '112.B00Y', dec: 2, grp: 'energy', kind: 'future', unit: '美元/桶', tv: 'ICEEUR:BRN1!' , hl: 'BRENTOIL', rt: 'tx', txSym: 'hf_OIL', sinaSym: 'OIL', sess: 'brent'},
     WTI:   { name: 'WTI原油',    short: 'WTI',     src: 'em', secid: '102.CL00Y', dec: 2, grp: 'energy', kind: 'future', unit: '美元/桶', tv: 'NYMEX:CL1!' , hl: 'CL', rt: 'tx', txSym: 'hf_CL', sinaSym: 'CL'},
     /* 天然气：v292 实测新浪/腾讯 hf_NG 是**远月口径**（3.68 vs 主力 3.27，差 12%；
      * NG2612 等带年月符号新浪全空串），旧行情链（rt:'tx' + sinaSym:'NG2612'）报价
@@ -255,7 +255,7 @@
     'NQ':  { name: '纳指100期货',      short: 'NQ', src: 'yahoo', sym: 'NQ=F', dec: 2, grp: 'glbfut', kind: 'future', unit: '点', tv: 'CME_MINI:NQ1!' },
     'YM':  { name: '道指期货',         short: 'YM', src: 'yahoo', sym: 'YM=F', dec: 1, grp: 'glbfut', kind: 'future', unit: '点', tv: 'CBOT_MINI:YM1!' },
     'NK':  { name: '日经225期货',      short: 'NK', src: 'yahoo', sym: 'NKD=F', dec: 1, grp: 'glbfut', kind: 'future', unit: '点', tv: 'CME:NKD1!' },
-    'A50': { name: '富时中国A50期货',  short: 'A50', src: 'yahoo', sym: 'XIN9.FGI', dec: 1, grp: 'glbfut', kind: 'future', unit: '点' },
+    'A50': { name: '富时中国A50期货',  short: 'A50', src: 'yahoo', sym: 'XIN9.FGI', dec: 1, grp: 'glbfut', kind: 'future', unit: '点', sess: 'a50' },
     /* v398【美债5Y 换源：与 US10Y/US30Y 同构走东财优先】旧定义 src:'yahoo' 覆盖了
      * 前面 line 83 的 src:'em'，导致 5Y 分时每次都落 Yahoo ^FVX（周末不更新、只给
      * 上周五旧线 + 假 +6.91%）。实测 US10Y/US30Y 走东财 emTrend 拿今天完整 491 根，
@@ -309,8 +309,8 @@
     jpstock: { label: '日股个股',  full: '日股',         color: '#da77f2', order: 14, session: 'jp' },
     twstock: { label: '台股个股',  full: '台股',         color: '#ffa94d', order: 15, session: 'tw' },
     cffex:   { label: '股指期货',  full: '中金所股指期货', color: '#e599f7', order: 16, session: 'cn' },
-    bondfut: { label: '国债期货',  full: '中金所国债期货', color: '#96f2d7', order: 17, session: 'cn' },
-    glbfut:  { label: '海外期指',  full: '海外股指期货',  color: '#ffd8a8', order: 18, session: 'us' },
+    bondfut: { label: '国债期货',  full: '中金所国债期货', color: '#96f2d7', order: 17, session: 'bondfut' },
+    glbfut:  { label: '海外期指',  full: '海外股指期货',  color: '#ffd8a8', order: 18, session: 'cmdty' },
     option:  { label: '期权',      full: '期权主力合约',  color: '#c0eb75', order: 19, session: 'cn' }
   };
 
