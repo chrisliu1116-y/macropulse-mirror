@@ -349,16 +349,38 @@
         let sr = ar && ar.sess;
         if (!sr && U && U.grp) { const gr = U.grp(key); sr = gr && gr.session; }
         const cr = w.Session && w.Session.SESSIONS && w.Session.SESSIONS[sr];
-        /* v782：rolling 品种统一铺满。凡 isRolling（crypto/fx/dxy/rate/cmdty/
-         * brent/vix/glbfut/a50 + always/weekly/cme/sgx）一律按实际返回数据铺满
-         * （want=pts.length + covered → _pinMin 走 fitContent 100% 贴边），
-         * 不再钉 1440/1380/780 固定轴、不塞透明尾点，彻底免疫不同源切片起点
-         * 与长度差异。旧 v377/v388/v397 把「固定开收盘轴」误套到无固定收盘位的
-         * 滚动品种，滚动源点数不足整场时右侧大留白（外汇/美债/商品/VIX 实锤）。 */
-        if (w.Session && w.Session.isRolling && w.Session.isRolling(sr) && pts && pts.length > 2) {
+        /* v783：rolling 品种不再无条件铺满。旧 v782 把 fx/rate/cmdty/vix/dxy/brent/
+         * glbfut/a50 一律 return covered=true 铺满，导致这些非 7×24 品种盘中也被
+         * 铺满（用户 12-16 实锤）。现取消此早退，fall through 到下方 generic 分支，
+         * 走 v777 的 fillRatio 时间进度留白（盘中 to=n+tailN-1 右侧留白、收盘
+         * covered→fitContent 铺满）。仅 crypto（sr==='crypto'）保留无条件铺满。 */
+        if (sr === 'crypto' && pts && pts.length > 2) {
           return { want: pts.length, n: pts.length, covered: true };
         }
       } catch (e) { /* 落回原逻辑 */ }
+      /* v783【跨零点品种盘中数据裁剪】CME/ICE/SGX（openMin>0）盘中 fillRatio<0.99 时，
+       * 数据源可能给「跨场 240 根旧数据」或「北京当日截断数据」，与本场开盘不对齐 →
+       * 塞进刚开盘 5% 宽度压成竖线/曲线偏移。按本场开盘时刻裁剪：开盘 epoch = 末点 -
+       * elapsed×60（elapsed 由 fillRatio×total 反推），只留开盘之后的点。 */
+      try {
+        const _ca = (U && U.get) ? U.get(key) : null;
+        let _csr = _ca && _ca.sess;
+        if (!_csr && U && U.grp) { const _cg = U.grp(key); _csr = _cg && _cg.session; }
+        const _cc = w.Session && w.Session.SESSIONS && w.Session.SESSIONS[_csr];
+        if (_cc && _cc.openMin > 0 && pts && pts.length > 2) {
+          const _ratio = (w.Session && w.Session.fillRatioFor) ? w.Session.fillRatioFor(key) : 1;
+          if (_ratio < 0.99) {
+            const _total = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(_csr) : 0;
+            const _elapsed = Math.round(_ratio * _total);
+            const _last = pts[pts.length - 1].time;
+            if (_last && _elapsed > 0) {
+              const _open = _last - _elapsed * 60;
+              const _cut = pts.filter(p => p.time >= _open);
+              if (_cut.length >= 4) pts = _cut;
+            }
+          }
+        }
+      } catch (eCut) { /* 裁剪失败不拦 */ }
       try {
         const a = (U && U.get) ? U.get(key) : null;
         /* VIX 的 GTH 03:15–16:15 ET 共 780 分钟，比美股常规 390 长一倍 */
@@ -851,17 +873,29 @@
       if (isMin && !rejected && pts.length && w.Session && w.Session.state) {
         try {
           const _phD = ((w.Session.state(key) || {}).phase) || '';
-          let _endedD = false;
-          try { _endedD = (w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eD) {}
-          if (!_endedD && (_phD === 'regular' || _phD === 'reg' || _phD === 'break')) {
-            const _lt = pts[pts.length - 1].time;
-            if (_lt) {
-              const _dLast = new Date(_lt * 1000).toISOString().slice(0, 10);
-              const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-              if (_dLast && _dLast !== _dToday) {
-                rejected = true;
-                data = Object.assign({}, data, { failed: true,
-                  error: 'stale session (prev day, detail gate)' });
+          /* v783：rolling 品种（fx/rate/cmdty/vix/dxy/brent/glbfut/a50）无「北京日期
+           * =今天」语义——场次跨零点、数据源是滚动窗口，末点北京日期可能因数据
+           * 延迟跨北京 00:00 落后一天，旧 stale 闸会误判「昨日陈旧」拦截。rolling
+           * 品种直接跳过末点日期闸（其数据源恒给最新窗口，不存在昨日整场冒充）。 */
+          let _rolling = false;
+          try {
+            const _aa = (U && U.get) ? U.get(key) : null;
+            const _tt = (_aa && (_aa.sess || (U.GROUPS[_aa.grp] && U.GROUPS[_aa.grp].session))) || '';
+            _rolling = !!(w.Session.isRolling && w.Session.isRolling(_tt));
+          } catch (eT) {}
+          if (!_rolling) {
+            let _endedD = false;
+            try { _endedD = (w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eD) {}
+            if (!_endedD && (_phD === 'regular' || _phD === 'reg' || _phD === 'break')) {
+              const _lt = pts[pts.length - 1].time;
+              if (_lt) {
+                const _dLast = new Date(_lt * 1000).toISOString().slice(0, 10);
+                const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+                if (_dLast && _dLast !== _dToday) {
+                  rejected = true;
+                  data = Object.assign({}, data, { failed: true,
+                    error: 'stale session (prev day, detail gate)' });
+                }
               }
             }
           }
@@ -1098,6 +1132,11 @@
             const _ratio = (w.Session && w.Session.fillRatioFor) ? w.Session.fillRatioFor(key) : 1;
             if (_ratio < 0.99) {
               _tailN = Math.max(0, Math.round(mainPts.length * (1 - _ratio) / _ratio));
+              /* v783：tailN 上限封顶 = 全天格数 want（ceil(fullMinutes/gran)）。
+               * 防极端点数（跨场 240 根旧数据塞进刚开盘 5% 宽度）按比例公式
+               * 生成数千透明尾点，拖卡页面。 */
+              const _cap = Math.max(1, Math.ceil(mb.want || 0));
+              if (_tailN > _cap) _tailN = _cap;
               this._fillRatioUsed = _ratio;
             } else {
               _tailN = Math.max(0, Math.round(mb.want - mb.n));   // 24h/无进度口径：原 want 兜底
