@@ -508,9 +508,15 @@
           _over = w.Session.overByData(key, pts[pts.length - 1].time, _phase || '');
         }
       } catch (e) { _over = false; }
-      const covered = _over || (total > 0 && spanMin >= total * 0.6 &&
-        (!_phase || _phase === 'closed' ||
-         ((_phase === 'post' || _phase === 'pre') && !_extView)));
+      /* v777【收盘漏点也铺满】原来 covered 要求 spanMin ≥ total×0.6，收盘态若源
+       * 漏点（如 Yahoo 5m 丢 close:null、CNBC 只回后半段）span 缩水 → 判不出 covered
+       * → 轴钉在 want、右侧留白「没到最右」。修：只要明确是已收盘(closed)或非延展的
+       * pre/post（展示的都是上一完整场次），直接 covered=true 走 fitContent；spanMin
+       * 比例闸只对「session 未定义 / 无法判定 phase」的品种兜底保留。 */
+      const _coverState = (_phase === 'closed' ||
+        ((_phase === 'post' || _phase === 'pre') && !_extView));
+      const covered = _over || _coverState ||
+        (!_phase && total > 0 && spanMin >= total * 0.6);
       /* v386【用户口径：轴恒定「开盘→收盘」，不随轮次/进度漂移】v383 后盘中走
        * to=min(want, 2.2n)——2.2n < want 时轴右边界随时间**移动**（曲线相对轴
        * 位置恒定 45%），换一个交易日/轮次观感又变成「跑向最右」。现在所有有
@@ -518,7 +524,8 @@
        * 日/韩、23h 商品）一律 fixed：轴从开盘钉到收盘，盘中线走到哪算哪、
        * 右侧留白到收盘时刻，**不管切到哪个轮都一样**。滚动品种（24×5/7×24/VIX）
        * 无固定场次概念，维持 rolling 逻辑。收盘后 covered → fitContent 贴边（不变）。 */
-      return { want: Math.round(total / gran), n: pts.length, covered: covered, fixed: total > 0 };
+      /* v777：返回 gran（分钟）供透明尾巴按众数粒度生成 step，不再取 pts[1]-pts[0] */
+      return { want: Math.round(total / gran), n: pts.length, covered: covered, fixed: total > 0, gran: gran };
     }
 
     /* 把分时可视范围钉到「开盘 → 当前应有位置」。
@@ -564,18 +571,21 @@
         }
         return;
       }
-      /* v653：透明尾巴已把数据撑到收盘，用 rAF 延迟设逻辑范围（避免被库初始化覆盖），
-       * barSpacing 由 _pinMin 按视口宽度动态算：want 格正好铺满绘图区。 */
+      /* v777②：非24h盘中/午休的轴右界 = 真实点 n + 透明尾点 tailN − 1，
+       * 使「蓝色线占宽 = n/(n+tailN) = fillRatio」与缩略图 v776 口径完全一致。
+       * 24h/无进度口径品种（cmdty/fx/rate/crypto）保持原 want 铺满逻辑不变。 */
       if (m.fixed && !m.covered) {
+        const _to = this._fillRatioUsed != null
+          ? Math.max(1, m.n + (this._tailN || 0) - 1)
+          : Math.max(1, m.want);
         try {
           const _req = () => {
             try {
-              const _w = (this.chart && this.chart._private__elements) ? 420 : 420;
               this.chart.timeScale().applyOptions({ barSpacing: 0.8 });
-              this.chart.timeScale().setVisibleLogicalRange({ from: -1, to: Math.max(1, m.want) });
+              this.chart.timeScale().setVisibleLogicalRange({ from: -1, to: _to });
               if (this.volChart) {
                 this.volChart.timeScale().applyOptions({ barSpacing: 0.8 });
-                this.volChart.timeScale().setVisibleLogicalRange({ from: -1, to: Math.max(1, m.want) });
+                this.volChart.timeScale().setVisibleLogicalRange({ from: -1, to: _to });
               }
             } catch (e2) {}
           };
@@ -584,8 +594,9 @@
         this._pinTo = m.n - 1;
         return;
       }
-      const to = m.fixed ? m.want
-        : Math.min(m.want, Math.max(m.n + 8, Math.round(m.n * 2.2)));
+      /* v777：废弃与轴宽口径打架的 max(n+8, 2.2n) 兜底（它会让轴右界随时间漂移、
+       * 且早盘把线拉成固定 45% 宽）。滚动/无固定场次品种按 want 铺满即可。 */
+      const to = m.want;
       try {
         if (keepUserZoom && this._pinTo != null) {
           const r = this.chart.timeScale().getVisibleLogicalRange();
@@ -906,7 +917,31 @@
        * 的序列才允许被画成行情。任何伪造 / 无源 / 合成 / 未登记来源的序列一律
        * 拒绝渲染并明确报错 —— 即使上游将来又误塞进假序列，也到不了 series.setData。 */
       const srcOk = !!(data && Object.prototype.hasOwnProperty.call(SRC_NAME, data.src));
-      const rejected = !!(data && data.failed) || (data && data.synthetic === true) || !srcOk;
+      let rejected = !!(data && data.failed) || (data && data.synthetic === true) || !srcOk;
+      /* v777④【详情分时末点日期 stale 硬闸】与缩略图 v714 同口径：盘中(regular/reg/break)
+       * 若序列末点日期 ≠ 今天，说明是昨日整场冒充今日——不画，走下方校验拦截提示。
+       * 分时点 time 是「北京墙上时间装 UTC 分量」秒戳，其 UTC 日期分量即北京日期
+       * （同 app.js v752，绝不再 +8h，否则每天 16:00 后误判"明天"）。
+       * 收盘/休市/24h 不受影响（显示上一交易日整场本就正确）。 */
+      if (isMin && !rejected && pts.length && w.Session && w.Session.state) {
+        try {
+          const _phD = ((w.Session.state(key) || {}).phase) || '';
+          let _endedD = false;
+          try { _endedD = (w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eD) {}
+          if (!_endedD && (_phD === 'regular' || _phD === 'reg' || _phD === 'break')) {
+            const _lt = pts[pts.length - 1].time;
+            if (_lt) {
+              const _dLast = new Date(_lt * 1000).toISOString().slice(0, 10);
+              const _dToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+              if (_dLast && _dLast !== _dToday) {
+                rejected = true;
+                data = Object.assign({}, data, { failed: true,
+                  error: 'stale session (prev day, detail gate)' });
+              }
+            }
+          }
+        } catch (eStaleD) { /* 校验异常不拦正常数据 */ }
+      }
       /* v746：分时取数成功 → 同步刷新列表缩略图（详情↔列表一致） */
       try { if (w.__mpSparkRefresh && isMin) w.__mpSparkRefresh(key, data); } catch (e) { }
       if (!pts.length || rejected) {
@@ -1118,6 +1153,7 @@
          * 的可视范围无法超出数据末尾，必须用真实数据点撑轴）。透明尾巴不可见、
          * 不参与十字光标，用户看到的只有蓝色真实段 + 开盘→收盘的完整轴。 */
         mainSeries.setData(mainPts.map(p => ({ time: p.time, value: p.close })));
+        this._tailN = 0;   // v777：本轮透明尾点数，供 _pinMin 用（每轮 render 重置）
         try {
           const mb = this._minBars(mainPts, key);
           if (mb && mb.fixed && !mb.covered && mainPts.length) {
@@ -1126,8 +1162,25 @@
               lastValueVisible: false, priceLineVisible: false
             });
             const _last = mainPts[mainPts.length - 1];
-            const _step = mainPts.length > 1 ? Math.round(mainPts[1].time - mainPts[0].time) : 60;
-            const _tailN = Math.max(0, Math.round(mb.want - mb.n));
+            /* v777①：step 用 _minBars 的众数粒度 gran（分钟→秒），兜底 60s。
+             * 废弃 pts[1]-pts[0]：首两点跨午休/漏点时它会是 210min 或异常值，
+             * 尾巴时间戳错乱把轴撑坏。 */
+            const _step = (mb.gran > 0 ? mb.gran : 1) * 60;
+            let _tailN;
+            /* v777②：非24h盘中/午休用 Session.fillRatioFor 的时间进度比例算尾点，
+             * 使「线占宽比 = fillRatio」与缩略图 v776 口径统一，且与点数/粒度无关。
+             * ratio<1 时 tailN=n×(1-ratio)/ratio；>=0.99 不留尾。 */
+            const _ratio = (w.Session && w.Session.fillRatioFor) ? w.Session.fillRatioFor(key) : 1;
+            if (_ratio < 0.99) {
+              _tailN = Math.max(0, Math.round(mainPts.length * (1 - _ratio) / _ratio));
+              this._fillRatioUsed = _ratio;
+            } else {
+              _tailN = Math.max(0, Math.round(mb.want - mb.n));   // 24h/无进度口径：原 want 兜底
+              this._fillRatioUsed = null;
+            }
+            this._tailN = _tailN;
+            this._tailStep = _step;
+            this._tailBase = _last.time;
             this._tailSeries.setData(Array.from({ length: _tailN }, (_, i) => ({
               time: _last.time + (i + 1) * _step, value: _last.close
             })));
