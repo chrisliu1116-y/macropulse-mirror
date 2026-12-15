@@ -3843,13 +3843,16 @@
   /* v288：每个缩略图的渐变 id 必须唯一。若用固定 id，一屏多个 SVG 的
    * <defs> 会互相覆盖，浏览器只认第一个，currentColor 会取错色。 */
   let _sparkGid = 0;
-  function mkSparkSVG(vals, up, fullN) {
+  /* v776【宽度与点数彻底解耦】第三个参数从「fullN(格数)」改为「fillRatio(时间进度)」。
+   * 曲线线性画在 [P, P + (W-2P)*fillRatio]，右侧留白 = 今日剩余交易时间。
+   * 宽度只由时钟/时段表决定，与点数、粒度、降采样、缺口完全无关。 */
+  function mkSparkSVG(vals, up, fillRatio) {
     if (!vals || vals.length < 4) return '<span class="mk-sp-ph" data-mksp=""></span>';
     const W = 68, H = 30, P = 2;
     const lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
     const rg = (hi - lo) || 1;
-    const N = Math.max(vals.length, fullN || vals.length);
-    const X = i => P + i / (N - 1) * (W - P * 2);
+    const ratio = Math.min(1, Math.max(0.02, (typeof fillRatio === 'number' && isFinite(fillRatio)) ? fillRatio : 1));
+    const X = i => P + i / (vals.length - 1) * (W - P * 2) * ratio;
     const Y = v => H - P - (v - lo) / rg * (H - P * 2);
     let dd = '';
     for (let i = 0; i < vals.length; i++) dd += (i ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(vals[i]).toFixed(1) + ' ';
@@ -3901,7 +3904,9 @@
         const pct = +q.pct;
         up = Math.abs(pct) < 0.005 ? 'flat' : (pct > 0);
       } else up = vals[vals.length - 1] >= vals[0];
-      return { vals: vals, fullN: fullN, q: q, up: up, a: U.get(key) };
+      /* v776：通知图宽度也改用时间进度比例，与点数解耦 */
+      const _fill = (w.Session && w.Session.fillRatioFor) ? w.Session.fillRatioFor(key) : 1;
+      return { vals: vals, fillRatio: _fill, q: q, up: up, a: U.get(key) };
     } catch (e) { return null; }
   }
 
@@ -3915,8 +3920,9 @@
       const iw = W - P * 2, ih = H - P * 2 - top;
       const lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
       const rg = (hi - lo) || 1;
-      const N = Math.max(vals.length, cd.fullN || vals.length);
-      const X = i => P + i / (N - 1) * iw;
+      /* v776：宽度=时间进度比例，与点数/降采样解耦 */
+      const ratio = Math.min(1, Math.max(0.02, (typeof cd.fillRatio === 'number' && isFinite(cd.fillRatio)) ? cd.fillRatio : 1));
+      const X = i => P + i / (vals.length - 1) * iw * ratio;
       const Y = v => P + ih - (v - lo) / rg * ih;
       const color = cd.up === 'flat' ? '#8a8f98' : (cd.up ? '#e5484d' : '#2fb374');
       cx.clearRect(0, 0, W, H);                       // 透明底：通知栏深浅色都适配
@@ -4372,18 +4378,15 @@
      * 收盘/休市态铺满格数一律用 vals 实长（这条序列就是完整一场）；盘中仍用
      * 全天格数（宽度=已开盘进度，既有设计）。 */
     if (_inPlayStale) _sparkStatInc('skipStale');
-    /* v762【全品种铺满根治】只有「真·盘中（regular 且本场未结束）且非 24h」才用 N
-     * 表达「已开盘进度」宽度；休市/收盘/盘前/周末、crypto/always 一律 valsV.length 铺满。
-     * v771【午休半场】盘中午休（break）本场未结束（dayEnded=false），同样用 N 让
-     * 上午曲线停在左半边、右侧留空给下午——不再把上午当整场铺满 100%。 */
-    const _inPlayReg = ((_phK === 'regular' || _phK === 'reg' || _phK === 'break') && !_endedK && !_is24h);
-    const _nRaw = _mkSparkN.get(k);
-    const _nUse = _inPlayReg
-      ? ((_nRaw && _nRaw > valsV.length * 3) ? valsV.length : _nRaw)
-      : valsV.length;
+    /* v776【宽度与点数彻底解耦】宽度改由「时间进度比例」决定，与点数/fullN/×3兜底无关：
+     *   · 24h/滚动、收盘/盘前盘后、周末 → fillRatio=1.0 铺满（Session 内判定）
+     *   · 非24h 盘中/午休 → 已交易分钟/全天分钟，午休冻结（如 A股 11:30-13:00 恒 0.5）
+     * 彻底免疫降采样(≤70点)、1m/5m 粒度差异、数据缺口——不再有 v745 N 错位类问题。
+     * v714 末点日期 stale 校验（上面 _inPlayStale）保留，防昨日数据冒充今日。 */
+    const _fill = (w.Session && w.Session.fillRatioFor) ? w.Session.fillRatioFor(k) : 1;
     tmp.innerHTML = _inPlayStale
       ? '<span class="mk-sp-ph" data-mksp></span>'
-      : mkSparkSVG(valsV, up, _nUse);
+      : mkSparkSVG(valsV, up, _fill);
     const node = tmp.firstChild;
     if (node) { node.setAttribute('data-mksp', k); slot.replaceWith(node); _sparkStatInc('paint'); }
   }
