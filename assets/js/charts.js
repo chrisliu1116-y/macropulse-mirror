@@ -349,89 +349,14 @@
         let sr = ar && ar.sess;
         if (!sr && U && U.grp) { const gr = U.grp(key); sr = gr && gr.session; }
         const cr = w.Session && w.Session.SESSIONS && w.Session.SESSIONS[sr];
-        const rolling = (sr === 'cmdty' || sr === 'fx' || sr === 'rate' ||
-                         sr === 'crypto' || sr === 'vix') ||
-                        !!(cr && (cr.cme || cr.always || cr.vix24));
-        /* v360：VIX 的 minSpan:780 是按「03:15–16:15 ET」估的，但 CNBC 1D
-         * 实测长度每天都不同（674 / 703 根）—— 固定 780 格会把线尾钉在半路。
-         * v376：阈值 400 → 200。实测 2026-11-16 凌晨 CNBC 1D 对**上一交易日只回
-         * 后半段**（VIX 283 根 / 282 分钟，首点 ~11:33 ET），400 根的门槛永远达不到
-         * → 轴按 780 格铺、右侧留一大块（用户截图 19.30 那条线只画到 05:15 就停）。
-         * 降到 200：收盘后（数据已过半场）按实际点数铺满；盘中刚开盘（<200 根）
-         * 仍走 780 格，保留「走到哪了」的进度留白。 */
-        if (rolling && pts && pts.length > 2) {
-          /* v377：cmdty（CME 商品，23 小时循环、北京 07:00 开 → 06:00 收）用户口径：
-           * 固定「最左=开盘、最右=收盘」一整场，盘中不做进度留白、不允许拖动。
-           * fixed 标记由 _pinMin 处理（to=want 并禁拖动），want=完整场次分钟数。 */
-          if (sr === 'cmdty') {
-            /* total 在后面的 try 块才算，这里分支提前 return 必须自己算
-             * （v377 首版引用了未赋值的 total，want=0 → 轴缩到 2 分钟，实测抓到） */
-            const full = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sr) : 1380;
-            /* v72【休市后铺满】原来固定 1380 格锁轴，但源给的商品分时常常只有
-             * 18~20 小时（首点晚于开盘 / 源截断），收盘后仍按 1380 格 → 右侧留一大块
-             * 空白（用户截图：黄金/白银/原油/铜/NYMEX天然气休市后线不到最右）。
-             * 收盘后（Session phase=closed）标 covered，交给 _pinMin 用 fitContent
-             * 铺满、线尾贴右边；盘中仍保持固定开收盘轴，右侧留白表示「今天走到哪」。 */
-            let phase = null;
-            try { phase = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (eP) {}
-            return { want: full, n: pts.length, fixed: true, covered: phase === 'closed' };
-          }
-          /* v397【美债也必须固定开收盘】用户口径：10Y / 5Y / 30Y 的分时不能按实际
-           * 点数铺满，必须「最左=开盘、最右=收盘」，且**按品种固定、与数据源无关**。
-           * 美债是 CME 23 小时场次（每日 17:00–18:00 ET 结算暂停，
-           * fullMinutes('rate')=1380），与 cmdty 完全同口径，直接用同一套 fixed 轴。
-           * 判定用 sr==='rate'（品种 session 属性），东财/CNBC 哪个源给数都一样。 */
-          if (sr === 'rate') {
-            const full = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sr) : 1380;
-            /* v72：与 cmdty 同型问题（源数据不足整场 → 休市后右侧留白），
-             * 收盘后同样标 covered 让 _pinMin fitContent 铺满。 */
-            let phaseR = null;
-            try { phaseR = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (ePR) {}
-            return { want: full, n: pts.length, fixed: true, covered: phaseR === 'closed' };
-          }
-          /* v388【用户口径纠正：外汇分时轴要像缩略图一样「固定开收盘时段、
-           * 线只走当前进度、右侧留白」，不是铺满全屏】。
-           * 用户截图证据：缩略图（app.js sparkFullN）按 fullMinutes/gran 定全天格数，
-           * 盘中线只占左面一小段；详情页 v387 误改成 want=实际点数铺满 → 错。
-           * 这里与 sparkFullN 用完全相同的算法，两处必然一致：
-           *   total = Session.fullMinutes(sr)（fx=1440 分钟/天）
-           *   gran  = 相邻间隔众数（外汇实测 1 分钟）
-           *   want  = Math.max(n, total/gran)（全天格数，至少 n）
-           * 判定用 sr==='fx'（品种 session 属性，来自 grp:'fx'），与源无关——
-           * 东财/sina/yahoo 给多少点都按同一条全天轴定位，线走一段、右侧留白。
-           * fixed:true 让 _pinMin 禁拖动/缩放，轴恒定不随刷新漂移。
-           * 注：rate（美债）虽也 24×5，用户只点名外汇，不动。 */
-          if (sr === 'fx') {
-            const full = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(sr) : 1440;
-            const cc = {};
-            for (let i = 1; i < pts.length; i++) {
-              const d = Math.round((pts[i].time - pts[i - 1].time) / 60);
-              if (d > 0 && d <= 30) cc[d] = (cc[d] || 0) + 1;
-            }
-            let gran = 1, best = 0;
-            for (const kk in cc) if (cc[kk] > best) { best = cc[kk]; gran = +kk; }
-            const want = Math.max(pts.length, Math.round(full / gran));
-            /* v557【与 cmdty/rate 同型修复】外汇休市（周五 17:00 ET 收盘 → 周日 17:00 开盘）
-             * 原来仍按 1440 分钟轴锁，数据只到收盘点、右侧留一大块空白
-             * （用户截图：美元兑离岸人民币 / 欧元兑美元 / 美元指数 / 美元兑日元 四个品种）。
-             * 收盘后标 covered → _pinMin 用 fitContent 铺满；盘中仍固定 24h 轴 + 进度留白。 */
-            let phaseFx = null;
-            try { phaseFx = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || null) : null; } catch (ePF) {}
-            return { want: want, n: pts.length, fixed: true, covered: phaseFx === 'closed' };
-          }
-          if (!(ar && ar.minSpan)) return { want: pts.length, n: pts.length };
-          /* 有 minSpan 的（VIX）：两个条件任一成立就按实际点数铺满 ——
-           * ① 点数 >= 400（v360 的原有判据，完整一场）；
-           * ② **末点已到收盘位**（16:15 ET = 北京 05:15 冬令时 / 04:15 夏令时，
-           *    取 240~340 分钟窗口）。实测 CNBC 1D 现在只回后半段（283 根 / 282 分钟），
-           *    400 永远达不到；但末点就在 05:15，说明「这一场已经走完」，
-           *    再按 780 格铺就会右侧留一大块（用户截图 19.30 那条线只画到 05:15）。
-           * 盘中（末点 17:00–04:00 之间）仍走 780 格，保留进度留白。 */
-          const lt = pts[pts.length - 1].time;
-          const dm = new Date(lt * 1000);
-          const lastMin = dm.getUTCHours() * 60 + dm.getUTCMinutes();
-          const atClose = lastMin >= 240 && lastMin <= 340;
-          if (pts.length >= 400 || atClose) return { want: pts.length, n: pts.length };
+        /* v782：rolling 品种统一铺满。凡 isRolling（crypto/fx/dxy/rate/cmdty/
+         * brent/vix/glbfut/a50 + always/weekly/cme/sgx）一律按实际返回数据铺满
+         * （want=pts.length + covered → _pinMin 走 fitContent 100% 贴边），
+         * 不再钉 1440/1380/780 固定轴、不塞透明尾点，彻底免疫不同源切片起点
+         * 与长度差异。旧 v377/v388/v397 把「固定开收盘轴」误套到无固定收盘位的
+         * 滚动品种，滚动源点数不足整场时右侧大留白（外汇/美债/商品/VIX 实锤）。 */
+        if (w.Session && w.Session.isRolling && w.Session.isRolling(sr) && pts && pts.length > 2) {
+          return { want: pts.length, n: pts.length, covered: true };
         }
       } catch (e) { /* 落回原逻辑 */ }
       try {
