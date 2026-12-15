@@ -1823,8 +1823,17 @@
 
   /* v756 P3：renderFeed 单次同步耗时独立计时（探针曾点名 16392ms）。 */
   let _feedDirty = false;   // v756 P0n：非快讯页被跳过时置脏，切回 feed 时补渲染
-  function renderFeed(keepScroll) {
+  /* v783【进场定位最新】一次性标记：冷启动 / switchTab('feed') / 回前台时置 true，
+   * 下一轮 renderFeed 跳过 pin() 锚点补偿并固定 scrollTo(0,0)（显示最新一条）。
+   * 停在新闻页期间用户主动触摸/滚动即清 false，绝不抢夺阅读；平时 false 时完整
+   * 保留原有 pin() 保位（来新新闻不自动上跳）。 */
+  let _wantTopOnNextFeed = false;
+    function renderFeed(keepScroll) {
     markTask('快讯渲染renderFeed');
+    /* v783：进场定位——_wantTopOnNextFeed=true 时本轮渲染固定滚到顶部（最新一条），
+     * 跳过 pin 锚点补偿。冷启动首屏（firstPaint）不清标记，等本轮 pollFlash 拉回
+     * 最新数据渲染完成后再清。 */
+    const _wantTopNow = _wantTopOnNextFeed;
     const _feedT0 = (w.performance && performance.now) ? performance.now() : Date.now();
     /* v756 P0n：当前不在快讯页（feed 容器不可见）→ 跳过 16s 级全量重建，只标脏。
      * 切回快讯 Tab 时由 switchTab 触发补渲染。这是根治「行情页/详情页被快讯渲染
@@ -1837,12 +1846,12 @@
      * 让浏览器把滚动位置甩回顶部 —— 用户正在翻看第 30 条，突然弹回最上面，
      * 感受就是「新闻又被重新刷了一遍」。这里重建前后对齐位置。
      * 切档 / 换筛选这类「用户主动换视角」的场景传 keepScroll=false，回到顶部。 */
-    const sy = (keepScroll === false) ? 0 : (window.scrollY || 0);
+    const sy = (_wantTopNow || keepScroll === false) ? 0 : (window.scrollY || 0);
     /* 【滚动锚定】只记住 scrollY 不够：后台轮询会在顶部插入新卡，
      * 同样的像素偏移就落到了不同内容上 —— 用户正在看第 30 条，页面「跳一下」。
      * 记住当前视口顶部那条卡的 data-id 与其位置，重建后把同一条卡对回原位。 */
     let anchorId = '', anchorTop = 0;
-    if (keepScroll !== false) {
+    if (keepScroll !== false && !_wantTopNow) {
       try {
         const cs = list.querySelectorAll('.card[data-id]');
         for (let i = 0; i < cs.length; i++) {
@@ -2073,7 +2082,7 @@
       _feedFinish();
     }
 
-    if (keepScroll !== false && !firstPaint) {
+    if (keepScroll !== false && !firstPaint && !_wantTopNow) {
       /* 【首次渲染不补偿】首屏列表本就是空的（prevH≈0、无锚点卡），
        * 此时若走兜底 dh 补偿会把整页高度 scrollBy 到最底部 —— 这正是
        * 「一刷新就跳到底部、要往上滑才能看到最新」的根因。首屏没有
@@ -2111,10 +2120,17 @@
           } catch (e) {}
         });
       }
+    } else if (_wantTopNow) {
+      /* v783：进场定位最新——固定顶部（最新一条），不做锚点补偿/滚动恢复 */
+      try { window.scrollTo(0, 0); } catch (eTop) {}
     } else if (sy > 4) {
       const maxY = Math.max(0, (d.documentElement.scrollHeight || 0) - (window.innerHeight || 0));
       try { window.scrollTo(0, Math.min(sy, maxY)); } catch (e) {}
     }
+
+    /* v783：进场定位完成后清标记。冷启动首屏（firstPaint，渲染的是 hydrate 旧池）
+     * 保留标记，等本轮 pollFlash 拉回最新数据渲染完成（非 firstPaint）再清。 */
+    if (_wantTopNow && !firstPaint) _wantTopOnNextFeed = false;
 
     /* 异步内容（消息影响面板 / 报价）落地后可能再撑高版面，交给视口守卫兜一次 */
     if (keepScroll !== false && anchorId) guardArm(anchorId, anchorTop);
@@ -4338,6 +4354,7 @@
     let _endedK = false;
     let _phK = '';
     let _is24h = false;
+    let _isRolling = false;
     try {
       _phK = ((w.Session && w.Session.state) ? (w.Session.state(k) || {}).phase : '') || '';
       _endedK = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(k) : false;
@@ -4347,6 +4364,10 @@
         const _a = U.get(k);
         const _sk = (_a && (_a.sess || (U.GROUPS[_a.grp] && U.GROUPS[_a.grp].session))) || '';
         _is24h = !!(_a && (_a.grp === 'crypto' || _sk === 'always'));
+        /* v783：rolling 品种（fx/rate/cmdty/vix/dxy/brent/glbfut/a50）无「北京日期
+         * =今天」语义——场次跨零点、数据源滚动窗口，末点北京日期可能因数据延迟
+         * 跨北京 00:00 落后一天，旧 stale 闸会误判占位。rolling 跳过末点日期闸。 */
+        _isRolling = !!(w.Session && w.Session.isRolling && w.Session.isRolling(_sk));
       } catch (e24) {}
       /* v714：stale 标记 + 盘中 → 占位 */
       if (_mkSparkStale.has(k)) {
@@ -4357,7 +4378,7 @@
        * 上屏（用户 22:39 实测：标普/费半/道指铺满昨日、纳指等占位，混杂）。
        * 硬闸：盘中状态下，vals 的末点日期≠今天（无论旧值从缓存、快照还是
        * 冷却哪条缝漏出）一律占位。收盘/休市不受影响（显示上一交易日是对的）。 */
-      if (!_inPlayStale && !_endedK && (_phK === 'regular' || _phK === 'reg')) {
+      if (!_inPlayStale && !_endedK && !_isRolling && (_phK === 'regular' || _phK === 'reg')) {
         const _lt = _mkSparkLastT.get(k);
         if (_lt && w.Session && w.Session.stateAt) {
           const _dLast = (() => { try {
@@ -4486,7 +4507,28 @@
          * 详情页分时默认也只画常规段，这里保持一致。 */
         const hasSeg = allPts.some(p => p.seg);
         const regPts = hasSeg ? allPts.filter(p => p.seg === 'reg') : allPts;
-        const pts = (regPts.length > 3 ? regPts : allPts);
+        let pts = (regPts.length > 3 ? regPts : allPts);
+        /* v783【跨零点品种盘中数据裁剪】与详情图 _minBars 同口径：CME/ICE/SGX
+         * （openMin>0）盘中 fillRatio<0.99 时按本场开盘裁剪，避免跨场旧数据塞进
+         * 刚开盘窄宽度压成竖线。 */
+        try {
+          const _ca2 = U.get(k);
+          const _csr2 = (_ca2 && (_ca2.sess || (U.GROUPS[_ca2.grp] && U.GROUPS[_ca2.grp].session))) || '';
+          const _cc2 = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[_csr2] : null;
+          if (_cc2 && _cc2.openMin > 0 && pts.length > 2) {
+            const _ratio2 = (w.Session && w.Session.fillRatioFor) ? w.Session.fillRatioFor(k) : 1;
+            if (_ratio2 < 0.99) {
+              const _total2 = (w.Session && w.Session.fullMinutes) ? w.Session.fullMinutes(_csr2) : 0;
+              const _elapsed2 = Math.round(_ratio2 * _total2);
+              const _last2 = pts[pts.length - 1].time;
+              if (_last2 && _elapsed2 > 0) {
+                const _open2 = _last2 - _elapsed2 * 60;
+                const _cut2 = pts.filter(p => p.time >= _open2);
+                if (_cut2.length >= 4) pts = _cut2;
+              }
+            }
+          }
+        } catch (eCut2) { /* 裁剪失败不拦 */ }
         const nv = sparkValsFromPts(pts);   // v644：清洗 0 值/离群（末尾垂直跳水根因）
         if (nv.length >= 4) {
           /* v750：退化序列拦截（黄金细竖条）——拒用本次数据覆盖，保留旧快照/占位 */
@@ -10147,6 +10189,11 @@
     if (v) v.classList.add('on');
     if (tab === 'feed') {
       S.feedNewS = 0; updateFeedDot();
+      /* v783【进场定位最新】切到/切回新闻页时滚到顶部（最新一条）并置标记，
+       * 让本轮（含切回触发的补渲染）renderFeed 跳过 pin 补偿、固定顶部。
+       * 已在 feed 页重复点 tab 也滚回顶部，符合「切到新闻页就是最新」。 */
+      _wantTopOnNextFeed = true;
+      try { window.scrollTo(0, 0); } catch (eTopFeed) {}
       /* v756 P0n：非快讯页期间 renderFeed 被跳过标脏，切回快讯页时补渲染 */
       if (_feedDirty) { _feedDirty = false; try { renderFeed(); } catch (eFeed) {} }
     }
@@ -12630,6 +12677,10 @@
     }, 30000);
 
     pollFlash();
+    /* v783【冷启动定位最新】置「进场定位」标记：首屏 hydrate 旧池渲染时保留
+     * （firstPaint 不清），本轮 pollFlash 拉回最新数据渲染后 renderFeed 固定顶部
+     * 并清标记。冷启动首屏本就在顶部（scrollY=0），无需额外 scrollTo。 */
+    _wantTopOnNextFeed = true;
     /* v782【新闻轮询·回前台双保险唤醒 + 时间跳变兜底】
      * ① 25s 轮询记录上次 tick 时间戳，若本次距上次 >45s（刚从系统后台冻结
      *    醒来，Android WebView onPause 冻 setInterval、且可能不派发 visibilitychange），
@@ -12652,6 +12703,12 @@
       const _now = Date.now();
       if (_now - _lastWakeAt < 6000) return;   // 6s 节流，防与 setInterval 重叠并发
       _lastWakeAt = _now;
+      /* v783：后台切回时若当前在新闻页，滚到顶部（最新一条）+ 置标记，
+       * 让 pollFlash(true) 拉回新数据后的 renderFeed 跳过 pin、固定顶部。 */
+      if (S.tab === 'feed') {
+        _wantTopOnNextFeed = true;
+        try { window.scrollTo(0, 0); } catch (eTopWake) {}
+      }
       pollFlash(true);
     }
     setInterval(_pollTickGuarded, 25000);
@@ -12659,6 +12716,10 @@
       document.addEventListener('visibilitychange', () => { if (!document.hidden) _wakePoll(); });
       window.addEventListener('focus', () => _wakePoll());
       window.addEventListener('pageshow', (ev) => { if (ev && ev.persisted) _wakePoll(); });
+      /* v783：用户主动触摸/向下滚动即清「进场定位」标记——绝不抢夺阅读，
+       * 之后停在新闻页恢复 pin() 锚点保位（来新新闻不自动上跳）。 */
+      document.addEventListener('touchstart', () => { _wantTopOnNextFeed = false; }, { passive: true });
+      window.addEventListener('scroll', () => { if (window.scrollY > 20) _wantTopOnNextFeed = false; }, { passive: true });
     } catch (eWake) {}
     bindPullRefresh();   // v101：接管浏览器原生下拉（整页重载 → 只拉最新新闻）
 
