@@ -479,7 +479,8 @@
   }
   function startRemoteRefresh() {
     if (typeof fetch !== 'function') return;   /* jsdom/offline 静默跳过 */
-    var _pollTimer = null;
+    var _pollTimer = null;    /* 10s 轮询单例锁：startPoll 入口 if(_pollTimer) return */
+    var _guardTimer = null;   /* v780: 60s 守护定时器单例锁（startRemoteRefresh 全生命周期仅一个） */
 
     /* 数据是否已到「今天」。法定节假日无当天数据，由 shouldPoll 的 16:30 兜底停收尾。 */
     function hasToday() {
@@ -531,11 +532,39 @@
     tick();
     if (shouldPoll()) startPoll();
 
+    /* v780【60s 守护定时器 · 补 v619 启动时机洞】
+     * v619 只在两个时刻判断要不要轮询：①首屏加载完成（此刻 <15:00 → 不启动）
+     * ②visibilitychange 切回可见。用户上午打开 APP 停在赚钱效应页不动 →
+     * 没有 visibilitychange → 15:00 数据出来轮询也永不启动 → 只能杀 APP 重开。
+     * 修：每 60s 重估一次 shouldPoll()，满足且未在轮询 → startPoll()。
+     * 拿到今天数据 / 16:30 后 / 隐藏时 shouldPoll=false → 守护不空启动；
+     * 10s 轮询内部每 tick 也自查 shouldPoll（false 即 stopPoll），
+     * 守护只负责「该轮而没轮」的拉起，绝不与轮询并发（startPoll 单例锁兜底）。 */
+    function guardTick() {
+      try { if (shouldPoll()) startPoll(); } catch (e) {}
+    }
+    if (!_guardTimer) {
+      _guardTimer = setInterval(guardTick, 60 * 1000);
+      try { if (_guardTimer.unref) _guardTimer.unref(); } catch (e) {}
+    }
+
     /* 页面可见性：可见且该轮询 → 启动；隐藏 → 停 */
     try {
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible' && shouldPoll()) startPoll();
         else stopPoll();
+      });
+      /* v780：bfcache 恢复（pageshow persisted）也会跳过 visibilitychange，
+       * 同样重估一次；startPoll 单例锁保证与守护/visibilitychange 共存不并发。 */
+      window.addEventListener('pageshow', function (ev) {
+        if (ev && ev.persisted && shouldPoll()) startPoll();
+      });
+      /* v781：宿主 switchTab('effect') 时发 {type:'mp_tab_active'}——切回本页
+       * 立即 shouldPoll 检查并按需启动轮询 + 先 tick 一次（0 秒触发更新，
+       * 不等 60s 守护周期）。shouldPoll=false（16:30 后/已有今天数据/隐藏）不动。 */
+      window.addEventListener('message', function (ev) {
+        if (!ev || !ev.data || ev.data.type !== 'mp_tab_active') return;
+        try { if (shouldPoll()) { startPoll(); tick(); } } catch (e) {}
       });
     } catch (e) {}
   }
