@@ -2125,6 +2125,12 @@
       if (/^(101|102|112)\./.test(String(a.secid))) return false;
     }
     if (a.rt === 'cnbc' || key === 'VIX') return false;
+    /* v783【外汇分时换源·USDCNH 缩略图缺失根因】东财外汇分时（133/119 段）是
+     * 填充序列（末端与上一条报价拼出竖线），通过后台链门槛后返回 src='em'，
+     * 被 degenerateSpark 拦截 → 缩略图占位。实测 sinaFxMin（新浪分钟线）对
+     * USDCNH/EURUSD/USDJPY 有效（240/241/242 根）、对 DXY 无效（fx_sdxy 0 根）。
+     * 所以只排除「有新浪分钟线兜底」的三货币对，DXY 保留东财（100.UDI 数据正常）。 */
+    if (a.grp === 'fx' && key !== 'DXY') return false;
     /* v385：TWII（100.TWII 指数）接回东财优先——排除它是按台股组的推断
      * （填充取证只测过个股 2330，指数管道不同），用户 2026-11-16 指令接回。
      * 个股 178.xxxx 的填充实测维持排除；若 TWII 也填充，顺位 1 的
@@ -5050,6 +5056,20 @@
               synthetic: false, src: 'cnbc' };
           }
         } catch (e) { /* 落 Yahoo 兜底 */ }
+      }
+      /* v783：外汇 fx 组（dk='sinafx'）分时直达优先走新浪分钟线——
+       * 实测 USDCNH/EURUSD/USDJPY 有效（240/241/242 根 5m），绕开东财填充序列
+       * 与 Yahoo 外汇残缺（CNH=X 日线只 1 根、5m 跨日拼接）。sinaFxMin 失败/不足
+       * 才落下方 yahooBars 兜底（DXY 的 fx_sdxy 新浪 0 根，也会走到 Yahoo）。 */
+      if (a && dk === 'sinafx') {
+        try {
+          const sf = await sinaFxMin(key, a);
+          if (sf && sf.points && sf.points.length >= 15) {
+            return { points: sf.points,
+              preClose: (cachedQuote(key) || {}).prev || sf.points[0].close,
+              synthetic: false, src: 'sina' };
+          }
+        } catch (eSfx) { /* 落 Yahoo 兜底 */ }
       }
       if (a && (dk === 'yahoo' || dk === 'cnbc' || dk === 'sinafx')) {
         const ys = yahooSymbolFor(key, a);
