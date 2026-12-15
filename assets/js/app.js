@@ -8795,6 +8795,14 @@
       const anyOk = det.some(d => d.ok);
       S.flashState = anyOk ? 'live' : 'off';
       if (showStatus) { renderSNR(); renderSrcGrid(); }
+      /* v782【冷启动补抓】首轮真抓若因超时/源失败返回空（flashState='off'），
+       * 自动安排 1 次 5s 后的 soft 补抓（soft 清失败源缓存 + 6s 上限），
+       * 避免杀 APP 重开后首轮源冷醒失败就永久停在旧池、须手动下拉。 */
+      if (firstPoll && !soft && S.flashState === 'off') {
+        try {
+          setTimeout(() => { if (!document.hidden) pollFlash(true); }, 5000);
+        } catch (eRetry) {}
+      }
       return;
     }
     S.flashState = 'live';
@@ -12622,7 +12630,36 @@
     }, 30000);
 
     pollFlash();
-    setInterval(pollFlash, 25000);
+    /* v782【新闻轮询·回前台双保险唤醒 + 时间跳变兜底】
+     * ① 25s 轮询记录上次 tick 时间戳，若本次距上次 >45s（刚从系统后台冻结
+     *    醒来，Android WebView onPause 冻 setInterval、且可能不派发 visibilitychange），
+     *    立即强制执行 pollFlash(true) 拿最新——无需改壳。
+     * ② visibilitychange / focus / pageshow 三监听回前台触发带 6s 节流的
+     *    pollFlash(true)，双保险覆盖「后台回前台 / 杀重开即见最新」。 */
+    let _lastPollTick = Date.now();
+    let _lastWakeAt = 0;
+    function _pollTickGuarded() {
+      const _now = Date.now();
+      if (_now - _lastPollTick > 45000) {
+        _lastPollTick = _now;
+        pollFlash(true);      // 时间跳变兜底：直接从后台冻结醒来 → 强制真抓
+        return;
+      }
+      _lastPollTick = _now;
+      pollFlash();
+    }
+    function _wakePoll() {
+      const _now = Date.now();
+      if (_now - _lastWakeAt < 6000) return;   // 6s 节流，防与 setInterval 重叠并发
+      _lastWakeAt = _now;
+      pollFlash(true);
+    }
+    setInterval(_pollTickGuarded, 25000);
+    try {
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) _wakePoll(); });
+      window.addEventListener('focus', () => _wakePoll());
+      window.addEventListener('pageshow', (ev) => { if (ev && ev.persisted) _wakePoll(); });
+    } catch (eWake) {}
     bindPullRefresh();   // v101：接管浏览器原生下拉（整页重载 → 只拉最新新闻）
 
     // 启动 2 秒后主动探一遍四个数据通道，让设置页的
