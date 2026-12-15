@@ -140,6 +140,7 @@
       // CME Globex：周日 18:00 – 周五 17:00 ET，每日 17:00-18:00 结算暂停
       tz: TZ.us, weekdays: [0, 1, 2, 3, 4, 5], cme: true,
       segs: [[0, 1020], [1080, 1440]],
+      openMin: 1080,                          // v783：场次开盘 18:00 ET（跨零点）
       name: '商品'
     },
     vix: {
@@ -157,6 +158,7 @@
        * 每日 17:00–20:00 ET 维护休市（21h），不混用纯外汇 24×5。 */
       tz: TZ.us, weekdays: [0, 1, 2, 3, 4, 5], cme: true,
       segs: [[0, 1020], [1200, 1440]],      // 00:00-17:00 / 20:00-24:00，休市 1020-1200
+      openMin: 1200,                        // v783：场次开盘 20:00 ET（跨零点）
       maintHint: '每日 17:00–20:00 ET 维护休市',
       name: '美元指数'
     },
@@ -165,14 +167,18 @@
        * 每日 18:00–20:00 ET 维护休市（22h），不混用 CME 的 17:00-18:00 结算暂停。 */
       tz: TZ.us, weekdays: [0, 1, 2, 3, 4, 5], cme: true,
       segs: [[0, 1080], [1200, 1440]],      // 00:00-18:00 / 20:00-24:00，休市 1080-1200
+      openMin: 1200,                        // v783：场次开盘 20:00 ET（跨零点）
       maintHint: '每日 18:00–20:00 ET 维护休市',
       name: '布伦特原油'
     },
     a50: {
       /* v782：SGX 富时中国A50 期货（北京时间）：09:00–16:30 + 16:45–次日05:15，
-       * 05:15–09:00 休市（跨日，独立于 CME）。用 sgx 标志走跨日判定。 */
+       * 05:15–09:00 休市（跨日，独立于 CME）。用 sgx 标志走跨日判定。
+       * v783：segs 补上跨日段 [0,315]，openMin=540（09:00 场次开盘），
+       * 进度按「昨日 09:00 → 今日 05:15」一整个场次算，跨零点不归零。 */
       tz: TZ.cn, weekdays: [1, 2, 3, 4, 5], sgx: true,
-      segs: [[540, 990], [1005, 1440]],     // 09:00-16:30 / 16:45-24:00（00:00-05:15 跨日段在 judge 处理）
+      segs: [[0, 315], [540, 990], [1005, 1440]],   // 00:00-05:15 / 09:00-16:30 / 16:45-24:00
+      openMin: 540,                        // v783：场次开盘 09:00 BJT（跨零点）
       name: '富时A50'
     },
     bondfut: {
@@ -566,23 +572,38 @@
   function getSessionFillRatio(type, phase, m, wd) {
     try {
       const cfg = SESSIONS[type];
-      /* 未知类型 / rolling 类 → 铺满 */
-      if (!cfg || isRolling(type)) return 1.0;
+      /* v783：只有 crypto(always=7×24 真连续无边界)恒铺满；其余全部走进度留白。
+       * 旧 v782 的 `isRolling(type) → 1.0` 把 fx/rate/cmdty/vix/dxy/brent/glbfut/a50
+       * 全当「滚动连续无条件铺满」，导致 VIX/外汇/美债/商品/贵金属盘中也被铺满
+       * （用户 12-16 00:07 实锤：这些品种非 24h，应「走到哪画到哪」右侧留白）。 */
+      if (!cfg || cfg.always) return 1.0;
       if (!cfg.segs || !cfg.segs.length) return 1.0;
       /* 收盘 / 盘前盘后覆盖态 / 周末 → 铺满（整场已结束，展示上一场） */
       if (phase === 'closed' || phase === 'pre' || phase === 'post') return 1.0;
       if (cfg.weekdays && wd != null && cfg.weekdays.indexOf(wd) < 0) return 1.0;
-      /* 全天交易分钟（午休不计入） */
+      /* 全天交易分钟（午休/维护窗口不计入） */
       let total = 0;
       for (let i = 0; i < cfg.segs.length; i++) total += cfg.segs[i][1] - cfg.segs[i][0];
       if (!(total > 0)) return 1.0;
-      /* 累计已交易分钟：完整走过的段全长 + 当前段已走分钟；午休停在上午段末（冻结） */
       let elapsed = 0;
-      for (let i = 0; i < cfg.segs.length; i++) {
-        const [b, e] = cfg.segs[i];
-        if (m >= e) { elapsed += e - b; continue; }        // 本段已走完
-        if (m >= b) { elapsed += m - b; break; }            // 本段进行中
-        break;                                              // 未到本段（午休/开盘前）
+      /* v783【跨零点进度算法】对「昨日开盘、今日收盘」的跨零点场次（CME/ICE/SGX），
+       * 严禁按自然日 00:00 截断：场次开盘 openMin（如 CME 18:00=1080），
+       * 今日凌晨 m 属于「昨日开盘场次的延续」，elapsed 必须把昨日的 (1440-openMin)
+       * 分钟也累计进去，否则零点一过进度归零、曲线缩成竖线。
+       *   · m >= openMin：昨日开盘段 [openMin, 1440) → elapsed = m - openMin
+       *   · m <  openMin：今日段 [0, closeMin)   → elapsed = (1440-openMin) + m
+       * 非跨零点（vix/bondfut/cn/hk/jp/kr/tw/us 等 segs 全在当天）走原有逐段累加。 */
+      if (cfg.openMin != null && cfg.openMin > 0) {
+        if (m >= cfg.openMin) elapsed = m - cfg.openMin;
+        else elapsed = (1440 - cfg.openMin) + m;
+      } else {
+        /* 累计已交易分钟：完整走过的段全长 + 当前段已走分钟；午休停在上午段末（冻结） */
+        for (let i = 0; i < cfg.segs.length; i++) {
+          const [b, e] = cfg.segs[i];
+          if (m >= e) { elapsed += e - b; continue; }        // 本段已走完
+          if (m >= b) { elapsed += m - b; break; }            // 本段进行中
+          break;                                              // 未到本段（午休/开盘前）
+        }
       }
       const ratio = Math.min(1, Math.max(0.02, elapsed / total));
       return ratio;
