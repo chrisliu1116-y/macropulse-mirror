@@ -10183,7 +10183,13 @@
           };
           resetScroll();
           [0, 600, 1500].forEach(ms => setTimeout(() => {
-            try { resetScroll(); f.contentWindow.postMessage({ mm_effect_show: 1 }, location.origin); } catch (e) {}
+            try {
+              resetScroll(); f.contentWindow.postMessage({ mm_effect_show: 1 }, location.origin);
+              /* v781：切回赚钱效应 tab 即时唤醒轮询——sse 子页收到后立即
+               * shouldPoll 检查并按需 startPoll+tick，15:00 后从行情/新闻切回
+               * 时 0 秒触发更新，不用等 60s 守护周期。 */
+              f.contentWindow.postMessage({ type: 'mp_tab_active' }, location.origin);
+            } catch (e) {}
           }, ms));
         }
       } catch (e) {}
