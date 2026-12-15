@@ -143,13 +143,44 @@
       name: '商品'
     },
     vix: {
-      /* VIX 恐慌指数（CBOE 现货指数）不是「美股盘前盘后」，而是近 24/5：
-       * 周日 20:15 ET 开 GTH → 连续到周五 16:15 ET，工作日每天只有
-       * 16:15–20:15 ET 维护休市（外加 09:25–09:30 的 5 分钟 RTH 切换缺口）。
-       * 所以不能用 judge('us') 的 pre/post 套它 —— 美东凌晨 3 点美股休市，
-       * 但 VIX 正在 GTH 交易。 */
-      tz: TZ.us, weekdays: [0, 1, 2, 3, 4, 5], vix24: true,
+      /* v782：VIX 现货 ^VIX（CBOE 现货指数）真实计算时段：
+       * 工作日 03:15–09:25 ET(GTH) + 09:30–16:15 ET(RTH)，16:15–次日03:15 ET 休市。
+       * 旧 vix24 把「周日 20:15 开 GTH + 每日 20:15-24:00 又 GTH」都当交易中，
+       * 现货 ^VIX 实际 16:15 后即休市，导致夜间被误标「交易中」。
+       * 改为 weekdays+segs 精确时段；minSpan=780 仍由 universe.js 品种字段给出。 */
+      tz: TZ.us, weekdays: [1, 2, 3, 4, 5],
+      segs: [[195, 565], [570, 975]],       // 03:15-09:25 / 09:30-16:15
       name: 'VIX恐慌指数'
+    },
+    dxy: {
+      /* v782：ICE 美元指数（DXY）。周日 18:00 ET 开 → 周五 17:00 ET 收，
+       * 每日 17:00–20:00 ET 维护休市（21h），不混用纯外汇 24×5。 */
+      tz: TZ.us, weekdays: [0, 1, 2, 3, 4, 5], cme: true,
+      segs: [[0, 1020], [1200, 1440]],      // 00:00-17:00 / 20:00-24:00，休市 1020-1200
+      maintHint: '每日 17:00–20:00 ET 维护休市',
+      name: '美元指数'
+    },
+    brent: {
+      /* v782：ICE 布伦特原油。周日 18:00 ET 开 → 周五 17:00 ET 收，
+       * 每日 18:00–20:00 ET 维护休市（22h），不混用 CME 的 17:00-18:00 结算暂停。 */
+      tz: TZ.us, weekdays: [0, 1, 2, 3, 4, 5], cme: true,
+      segs: [[0, 1080], [1200, 1440]],      // 00:00-18:00 / 20:00-24:00，休市 1080-1200
+      maintHint: '每日 18:00–20:00 ET 维护休市',
+      name: '布伦特原油'
+    },
+    a50: {
+      /* v782：SGX 富时中国A50 期货（北京时间）：09:00–16:30 + 16:45–次日05:15，
+       * 05:15–09:00 休市（跨日，独立于 CME）。用 sgx 标志走跨日判定。 */
+      tz: TZ.cn, weekdays: [1, 2, 3, 4, 5], sgx: true,
+      segs: [[540, 990], [1005, 1440]],     // 09:00-16:30 / 16:45-24:00（00:00-05:15 跨日段在 judge 处理）
+      name: '富时A50'
+    },
+    bondfut: {
+      /* v782：中金所国债期货（TL/T/TF/TS）。09:30–11:30 / 13:00–15:15（255min），
+       * 比 A股 cn 多尾盘 15 分钟，避免 15:00–15:15 被提前判收盘。 */
+      tz: TZ.cn, weekdays: [1, 2, 3, 4, 5],
+      segs: [[570, 690], [780, 915]],       // 09:30-11:30 / 13:00-15:15
+      name: '国债期货'
     },
     crypto: { tz: TZ.cn, always: true, name: '加密' }
   };
@@ -208,22 +239,16 @@
       const open = cfg.segs.some(([a, b]) => inR(m, a, b));
       return open
         ? { open: true, phase: 'regular', label: m >= 1080 || m < 360 ? '夜盘' : '交易中', hint: '' }
-        : { open: false, phase: 'closed', label: '结算中', hint: '每日 17:00–18:00 ET 暂停' };
+        : { open: false, phase: 'closed', label: '结算中', hint: cfg.maintHint || '每日 17:00–18:00 ET 暂停' };
     }
-    if (cfg.vix24) {
-      /* CBOE VIX 现货指数（近 24/5）：
-       * 周日 20:15 (1215) ET 开盘；工作日 00:00–09:25 是 GTH 延续、09:30–16:15 (975) 是 RTH、
-       * 20:15–24:00 又是 GTH；每天休市窗口 = 09:25–09:30（5 分钟）与 16:15–20:15（维护）。 */
-      if (wd === 6) return { open: false, phase: 'closed', label: '休市', hint: '周末休市' };
-      if (wd === 0) {
-        if (m >= 1215) return { open: true, phase: 'regular', label: '交易中', hint: 'CBOE GTH 时段' };
-        return { open: false, phase: 'closed', label: '休市', hint: '周日 20:15 ET 开盘' };
-      }
-      if (wd === 5 && m >= 975) return { open: false, phase: 'closed', label: '休市', hint: '周五 16:15 ET 收盘' };
-      const open = !(inR(m, 565, 570) || inR(m, 975, 1215));
+    /* v782：SGX 富时A50（北京时区跨日）。周一至周五 09:00–16:30 + 16:45–次日05:15，
+     * 05:15–09:00 休市。跨日夜盘段（00:00–05:15）单独判，不落在 segs 常规判断。 */
+    if (cfg.sgx) {
+      if (cfg.weekdays.indexOf(wd) < 0) return { open: false, phase: 'closed', label: '休市', hint: '周末休市' };
+      const open = inR(m, 540, 990) || inR(m, 1005, 1440) || inR(m, 0, 315);
       return open
-        ? { open: true, phase: 'regular', label: '交易中', hint: (m < 570 || m >= 1215) ? 'CBOE GTH 时段' : '' }
-        : { open: false, phase: 'closed', label: '休市', hint: inR(m, 565, 570) ? 'RTH 切换缺口 09:25–09:30 ET' : '每日 16:15–20:15 ET 维护休市' };
+        ? { open: true, phase: 'regular', label: m >= 1005 || m < 315 ? '夜盘' : '交易中', hint: '' }
+        : { open: false, phase: 'closed', label: '休市', hint: '每日 05:15–09:00 北京时间休市' };
     }
 
     if (cfg.weekdays.indexOf(wd) < 0) {
@@ -352,7 +377,7 @@
       if (!a) return false;
       const type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
       const cfg = SESSIONS[type];
-      if (!cfg || !cfg.segs || !cfg.tz || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return false;
+      if (!cfg || !cfg.segs || !cfg.tz || isRolling(type)) return false;
       const z = zoned(cfg.tz, now || new Date()), m = z.mins;
       if (cfg.weekdays && cfg.weekdays.indexOf(z.wd) < 0) return true;  // 周末
       const first = cfg.segs[0][0];
@@ -428,7 +453,7 @@
        * 美股提前收盘由 Session.phase==='closed' + span 兜底，这里跳过。 */
       if (type === 'us') return false;
       const c = SESSIONS[type];
-      if (!c || !c.segs || !c.segs.length || !c.tz || c.always || c.weekly || c.cme || c.vix24) return false;
+      if (!c || !c.segs || !c.segs.length || !c.tz || isRolling(type)) return false;
       const tNow = now || new Date();
       const zn = zoned(c.tz, tNow);
       /* 时间轴约定：北京墙上时间装进 UTC 分量，真实时刻 = time*1000 - 8h */
@@ -488,6 +513,24 @@
     return 0;
   }
 
+  /* v782：rolling 品种统一判定——跨日 / 多时区 / 非单一白盘的品种。
+   * 覆盖 crypto(7×24)、fx(24×5)、dxy(ICE 21h)、rate(CNBC 现券 23h)、
+   * cmdty(CME 23h)、brent(ICE 22h)、vix(现货 ^VIX 03:15-16:15)、
+   * glbfut(CME 23h)、a50(SGX 跨日)。
+   * 用途：视觉宽度一律「按实际返回数据铺满」（缩略图 fillRatio=1.0、
+   * 详情图 want=pts.length + fitContent），与盘态时钟（judge 的交易中/休市）
+   * 彻底解耦——盘态用精确时段判「开休」，宽度不管时段恒铺满，免疫不同源
+   * 切片起点与长度差异。股票固定白盘（cn/hk/kr/jp/tw/us/usstock/cffex/option）
+   * 不在列，保留「走到哪画到哪」的进度留白逻辑不动。 */
+  function isRolling(type) {
+    if (!type) return false;
+    if (type === 'crypto' || type === 'fx' || type === 'rate' || type === 'cmdty' ||
+        type === 'vix' || type === 'dxy' || type === 'brent' || type === 'glbfut' ||
+        type === 'a50') return true;
+    const cfg = SESSIONS[type];
+    return !!(cfg && (cfg.always || cfg.weekly || cfg.cme || cfg.sgx));
+  }
+
   /* v604【美股实时交易日信号】由 api.js 在拿到 Nasdaq 官方 chart 后写入：
    * setUsTradingDay(etDateStr, trading)。etDateStr = 美东当地 'YYYY-MM-DD'，
    * trading = 该日是否真有交易（nqFresh：timeAsOf 是否等于今天美东日期）。
@@ -517,12 +560,14 @@
    *   · 非24h 盘中(regular/reg) / 午休(break) → 累计已交易分钟 / 全天，午休冻结
    *   · 周末休市 → 1.0（显示上一交易日整场）
    */
-  const FULL_RATIO_TYPES = { crypto: 1, fx: 1, rate: 1, cmdty: 1, vix: 1, apac: 1 };
+  /* v782：rolling 判定统一改用 isRolling()（覆盖 crypto/fx/dxy/rate/cmdty/brent/
+   * vix/glbfut/a50 + always/weekly/cme/sgx），替代旧的 FULL_RATIO_TYPES 硬编码表，
+   * 与详情图 _minBars 共用同一口径，杜绝两处漂移。 */
   function getSessionFillRatio(type, phase, m, wd) {
     try {
       const cfg = SESSIONS[type];
-      /* 未知类型 / 24h 滚动类 → 铺满 */
-      if (!cfg || FULL_RATIO_TYPES[type] || cfg.always || cfg.weekly || cfg.cme || cfg.vix24) return 1.0;
+      /* 未知类型 / rolling 类 → 铺满 */
+      if (!cfg || isRolling(type)) return 1.0;
       if (!cfg.segs || !cfg.segs.length) return 1.0;
       /* 收盘 / 盘前盘后覆盖态 / 周末 → 铺满（整场已结束，展示上一场） */
       if (phase === 'closed' || phase === 'pre' || phase === 'post') return 1.0;
@@ -558,5 +603,5 @@
     } catch (e) { return 1.0; }
   }
 
-  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, usNightWindowNow: usNightWindowNow, overByData: overByData, getSessionFillRatio: getSessionFillRatio, fillRatioFor: fillRatioFor };
+  w.Session = { state: state, stateAt: stateAt, dayEnded: dayEnded, judge: judge, sessionLive: sessionLive, sessionNight: sessionNight, localTime: localTime, SESSIONS: SESSIONS, fullMinutes: fullMinutes, isRolling: isRolling, setUsTradingDay: setUsTradingDay, isUsNightCap: isUsNightCap, markUsNightCap: markUsNightCap, noteUsNightData: noteUsNightData, usNightCaps: usNightCaps, usNightReset: usNightReset, usNightWindowNow: usNightWindowNow, overByData: overByData, getSessionFillRatio: getSessionFillRatio, fillRatioFor: fillRatioFor };
 })(window);
