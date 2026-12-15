@@ -3385,7 +3385,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 91;
+  const GRADE_VER = 92;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -4184,9 +4184,15 @@
   function pctDir(t) {
     const m = String(t || '').match(/(\d+(?:\.\d+)?)\s*%/);
     if (!m) return null;
-    const s = String(t);
-    const dir = /跌|下挫|走低|跳水|暴跌|重挫|下行|回落/.test(s) ? -1
-      : /涨|走高|拉升|暴涨|上扬|上行|攀升/.test(s) ? 1 : 0;
+    const s = String(t || '');
+    /* v92【桶B·英文方向词】原方向正则只认中文（跌/涨…），英文行情标题
+     * （KOSPI fell 4.00% / down 4.51%）dir=0 → pctDir 返回 null → sameMoveBurst
+     * 整条判据对英文源失效，同一指数的盘中两个时点被当两件事。
+     * 补通用英文涨跌词（含词边界，避免 downgrade/downside 之类误命中），
+     * 与中文方向同等处理；纯数字/无关词仍返回 null。 */
+    const DOWN = /跌|下挫|走低|跳水|暴跌|重挫|下行|回落|\b(?:fell|fall|falls|fallen|dropped?|drops?|declined?|slipped?|slump(?:ped)?|plunged?|tumbled?|sank|sunk|down|lower|weaker|loss|lost)\b/i;
+    const UP = /涨|走高|拉升|暴涨|上扬|上行|攀升|\b(?:rose|rise|rises|risen|gained?|gains?|climbed?|soared?|surged?|jumped?|up|higher|stronger|rallied?|advance[sd]?)\b/i;
+    const dir = DOWN.test(s) ? -1 : UP.test(s) ? 1 : 0;
     if (!dir) return null;
     return { pct: parseFloat(m[1]), dir: dir };
   }
