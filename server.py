@@ -109,6 +109,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             'jin10.com': 'https://www.jin10.com/',
             '10jqka.com.cn': 'https://news.10jqka.com.cn/realtimenews.html',
             'sina.com.cn': 'https://finance.sina.com.cn/7x24/',
+            # v788【美股盘前通路】api.nasdaq.com chart 无 CORS、浏览器直连必败；
+            # 同源 /__proxy 转发（Referer/UA 补齐），盘前 716 根实时数据直达。
+            'nasdaq.com': 'https://www.nasdaq.com/',
         }
         ref = ''
         for k, v in REF.items():
