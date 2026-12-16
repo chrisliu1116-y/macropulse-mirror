@@ -4023,8 +4023,31 @@
         if (mm < openMin && uniq.length >= 2) latest = uniq[uniq.length - 2];
       } catch (e2) { /* 判断失败就保持最新一天 */ }
       const out = pts.filter((p, i) => days[i] === latest);
-      return out.length >= 5 ? out : pts;
+      /* v789：取消「<5 根回退全部多日 pts」——刚开盘今日仅 2~4 根时会把 5 日 316 根
+       * 整条吐出去（美股指数开盘 0–20 分钟多日拼接根因之一）。改为 out 非空即返回
+       * （只留最新一天，哪怕 1 根）；仅 out 为空才回退原序列。 */
+      return out.length > 0 ? out : pts;
     } catch (e) { return pts; }
+  }
+
+  /* v789：从「裁剪前」的原始分钟序列里取倒数第二个交易日的末点收盘价
+   *（Yahoo 5m/5d 兜底的昨收基准）。交易日归属与 trimToLatestSession 同口径：
+   * 真实时刻 = time - 8h 后按品种交易所时区取日期。找不到返回 0。 */
+  function prevDayCloseOf(pts, a) {
+    try {
+      const arr = pts || [];
+      if (arr.length < 2) return 0;
+      const type = (a && (a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session))) || 'cn';
+      const cfg = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[type] : null;
+      const tz = (cfg && cfg.tz) || 'America/New_York';
+      const fmt = fmtOf('en-CA', tz, { year: 'numeric', month: '2-digit', day: '2-digit' });
+      const day = t => fmt.format(new Date(t * 1000 - 8 * 3600e3));
+      const lastDay = day(arr[arr.length - 1].time);
+      for (let i = arr.length - 2; i >= 0; i--) {
+        if (day(arr[i].time) !== lastDay && arr[i].close > 0) return arr[i].close;
+      }
+    } catch (eP) {}
+    return 0;
   }
 
   /* v580【早盘短序列防误杀】按「当前交易所当地时刻距开盘的分钟数」给出分时
@@ -5127,6 +5150,7 @@
             try { yb = await yahooBars(ys, '1m', '1d', true); } catch (eY1) { yb = null; }
           }
           let pts = yahooScale(yb && yb.points, ys);
+          const rawYahoo = pts;   /* v789：裁剪前原始序列（昨收回退取值用） */
           /* v330：单日裁剪扩到外汇/美债 —— 这三类此前同样把 5 天拼成一条
            * （用户实测「外汇分时都是连续的」）。 */
           /* v362【台股/日韩跨日拼接真因】directKind() 把 twstock/jpstock/
@@ -5151,16 +5175,9 @@
              * (4.981-4.659)/4.659=+6.91% 假涨幅 + Y轴撑到 ±7%）。回退改为
              * points 倒数第二个交易日的末点 close（相邻日交界处）。
              * 优先仍是实时报价 prev（与头部同源）。 */
-            let prevDayClose = 0;
-            try {
-              const df = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' });
-              const lastDay = df.format(new Date((pts[pts.length - 1].time - 8 * 3600) * 1000));
-              for (let j = pts.length - 2; j >= 0; j--) {
-                if (df.format(new Date((pts[j].time - 8 * 3600) * 1000)) !== lastDay) {
-                  prevDayClose = pts[j].close; break;
-                }
-              }
-            } catch (eF) { /* 取不到就用首根 */ }
+            /* v789：必须从「裁剪前」的原始序列取倒数第二交易日末点——裁后 pts 只剩今天，
+             * 旧循环永远找不到前一日 → 落到 pts[0]（今开盘价）把昨收算错。 */
+            const prevDayClose = prevDayCloseOf(rawYahoo, a);
             const preFallback = prevDayClose > 0 ? prevDayClose : pts[0].close;
             /* v563：v398 已禁 yb.prevClose，但 q0.prev 仍可能脏（串品种/陈旧），同样校验 */
             const qPrev = sanePrev(key, q0.prev, pts[pts.length - 1].close);
@@ -5456,7 +5473,9 @@
       if (a.grp === 'us' && a.kind === 'index' && CNBC_IDX[key] && a.rt !== 'cnbc') {
         try {
           const c = await cnbcIdxIntraday(CNBC_IDX[key]);
-          if (c.points.length > 20) {
+          /* v789：固定 >20 在开盘 0–20 分钟必拒（实测 09:45 CNBC 今日仅 17~18 根）→ 误落
+           * Yahoo 多日拼接。复用 v580 动态门槛（按已开盘分钟数放宽，floor=4）：开盘即用 CNBC。 */
+          if (c.points.length >= minBarsForSession(a, 20, 4)) {
             /* 昨收必须是真的「上一交易日收盘」，不能拿首根当基准：
              * 标普首根 7593 而昨收 7520.93，拿首根算会把 +1.48% 写成 +0.66%。
              * 缓存里没有就用 CNBC 的 quick quote（last - change）补一次。 */
@@ -5499,13 +5518,16 @@
             try { yb = await yahooBars(ys, '1m', '1d', true); } catch (eY1) { yb = null; }
           }
           let pts = yahooScale(yb && yb.points, ys);
+          const rawYahoo = pts;   /* v789：裁剪前原始 5d 序列（昨收回退取值用） */
           if (pts && pts.length >= 15 && a.grp !== 'crypto') {
             pts = trimToLatestSession(pts, a);
           }
           if (pts && pts.length >= 15) {
             const q0 = cachedQuote(key) || {};
+            /* v789：禁用 yb.prevClose（5d range 的 chartPreviousClose=5 天前收盘 → 全天
+             * +12.83% 假涨幅）。缺失时从裁剪前原始 yb.points 取倒数第二交易日末点，最后才退首根。 */
             const prev = (q0.prev > 0 ? q0.prev : 0)
-              || (yb.prevClose ? yb.prevClose * yahooUnit(ys, yb.points) : 0)
+              || prevDayCloseOf(rawYahoo, a)
               || pts[0].close;
             return { points: pts, preClose: prev, synthetic: false, src: 'yahoo' };
           }
@@ -6002,6 +6024,24 @@
         }
       }
     } catch (e) { /* 校准失败不影响出图 */ }
+    /* v789【intraday 出口跨交易日防御闸·严格白名单防误杀】仅对「固定白盘且无 seg 分段」
+     * 的品种检测：若序列仍跨多个交易日（某源漏裁）→ 按交易所时区只留最后一个交易日。
+     * 严格排除：① rolling 品种（crypto/fx/rate/cmdty/vix/dxy/brent/glbfut/a50，跨午夜常态）；
+     *           ② 含 seg 延展分段的品种（usstock reg+pre/post 拼接、韩股盘后等）。 */
+    try {
+      const _aOut = U.get(key);
+      if (_aOut && r && !r.failed && !r.synthetic && r.points && r.points.length > 15) {
+        const _typeOut = _aOut.sess || (U.GROUPS[_aOut.grp] && U.GROUPS[_aOut.grp].session) || 'cn';
+        const _isRollOut = !!(w.Session && w.Session.isRolling && w.Session.isRolling(_typeOut));
+        const _hasSegOut = r.points.some(p => p && p.seg);
+        if (!_isRollOut && !_hasSegOut) {
+          const _trimOut = trimToLatestSession(r.points, _aOut);
+          if (_trimOut && _trimOut.length && _trimOut.length < r.points.length) {
+            r = Object.assign({}, r, { points: _trimOut });
+          }
+        }
+      }
+    } catch (eOut) { /* 闸异常不拦正常出图 */ }
     /* v398：成功后写本地缓存，供下次实时全挂时兜底 */
     writeMinCache(key, r);
     return r;
