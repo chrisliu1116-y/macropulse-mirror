@@ -927,7 +927,12 @@
    * 不放美股短名：「苹果概念股跌7.9%」必须走 US_STOCK 的蹭名闸出清 C，
    * 若在这里把「苹果」当个股命中，noAsset 闸就放行了，回归锁会挂。 */
   const GLOBAL_SHORT = (w.UNIVERSE && w.UNIVERSE.shortNames) || {};
-  const CN_ALL_NAMES = (function () {
+  /* v785 P1-4：CN_ALL_NAMES 懒初始化——原 IIFE 在脚本加载期同步遍历 18,600 只
+   * 股票建首字母桶，冷启动解析/执行阶段白烧数百 ms。改为首次 namedCN 调用时才建。 */
+  let CN_ALL_NAMES = null;
+  function _ensureCNAllNames() {
+    if (CN_ALL_NAMES) return CN_ALL_NAMES;
+    CN_ALL_NAMES = (function () {
     const all = w.CN_STOCKS || {};
     const buckets = Object.create(null);
     const usedName = Object.create(null);
@@ -959,7 +964,9 @@
     Object.keys(glob).forEach(c => add(glob[c][0], c, false, glob[c][2]));
     Object.keys(buckets).forEach(c => buckets[c].sort((a, b) => b[0].length - a[0].length));
     return buckets;
-  })();
+    })();
+    return CN_ALL_NAMES;
+  }
 
   /** 「中国人民银行 / 中国银行间市场」里的「中国银行」不是个股 */
   function cnContextOK(s, nm, i) {
@@ -975,7 +982,7 @@
     const out = [], seen = new Set(), used = new Uint8Array(s.length + 1);
     for (let i = 0; i < s.length && out.length < cap; i++) {
       if (used[i]) continue;
-      const bucket = CN_ALL_NAMES[s.charAt(i)];
+      const bucket = _ensureCNAllNames()[s.charAt(i)];
       if (!bucket) continue;
       for (let j = 0; j < bucket.length; j++) {
         const nm = bucket[j][0], code = bucket[j][1], mkt = bucket[j][2] || 'CN';
@@ -3397,7 +3404,25 @@
    * 不是把判低的东西重新摊到用户面前 —— 兜底区再弱化，也是几十条噪音。
    * 前端 `.c-review` 那一块保留未删：它只在池子里真有 C 时才渲染，现在是死代码。
    */
+  /* v785 P0-1：enrich 按 id LRU 缓存——每轮 95% 是旧闻，id 相同却重复跑 581 正则
+   * 是全站判级 CPU 第一大头（火焰图 enrich 15.3s）。键 = id|标题长度|important，
+   * 命中直接浅拷贝复用（数组字段各 slice，防调用方原地修改污染缓存）。 */
+  const _enrichCache = new Map();
+  const _enrichCacheMax = 1200;
   function enrich(raw) {
+    if (!raw || !raw.id) return null;
+    const _ck = raw.id + '|' + String(raw.title || '').length + '|' + (raw.important ? 1 : 0);
+    const _hit = _enrichCache.get(_ck);
+    /* 命中后额外校验 title 内容一致——防「同 id 同长度不同标题」误命中
+     * （合并/测试假 id 场景），title 真变了必须重算。 */
+    if (_hit && _hit.title === String(raw.title || '')) {
+      _enrichCache.delete(_ck); _enrichCache.set(_ck, _hit);   // LRU touch
+      return Object.assign({}, _hit, {
+        direct: (_hit.direct || []).slice(), cn: (_hit.cn || []).slice(),
+        us: (_hit.us || []).slice(), hk: (_hit.hk || []).slice(),
+        stocks: (_hit.stocks || []).slice(), chain: _hit.chain ? _hit.chain.slice() : _hit.chain
+      });
+    }
     /* v764：正则匹配前截断到前 600 字符，防超长快讯（正文贴长文/广告）触发
      * 灾难性正则回溯（gradeCoreRules 581+ 正则 + tagAssets/tagCN/geoAssets 多次全文匹配）。 */
     if (raw) {
@@ -3518,7 +3543,7 @@
 
     const noAsset = !direct.length && !cn.length && !us.length && !hk.length;
 
-    return {
+    const out = {
       id: raw.id,
       ts: raw.ts,
       level: lv,
@@ -3552,6 +3577,27 @@
        * 本地池子会把这条记录连同 gv 一起落盘，下次启动时版本对不上就重算。 */
       gv: GRADE_VER,
     };
+    /* v785 P0-1：写入 LRU 缓存（上限 1200 条，淘汰最旧） */
+    if (_enrichCache.size >= _enrichCacheMax) {
+      const _k0 = _enrichCache.keys().next().value;
+      if (_k0 !== undefined) _enrichCache.delete(_k0);
+    }
+    _enrichCache.set(_ck, out);
+    return out;
+  }
+
+  /* v785 P0-1：enrich 异步分片（10 条/片，setTimeout(0) 让出主线程）。
+   * onLate/backfill 等迟到补入路径用它，避免一次几十条 enrich 同步跑满主线程。 */
+  function _enrichChunkAsync(arr, onEach) {
+    return new Promise(res => {
+      let i = 0;
+      const step = () => {
+        const end = Math.min(i + 10, arr.length);
+        for (; i < end; i++) { const y = enrich(arr[i]); if (y && y.level !== 'C') onEach(y); }
+        if (i < arr.length) { setTimeout(step, 0); } else { res(); }
+      };
+      step();
+    });
   }
 
   /* ---------------- 标题指纹 / 同事件判定 / 合并 ----------------
@@ -4868,14 +4914,37 @@
 
   /** 长度差过大时的放行条件：有共享主体 / 命中任一专项判据 / 摘要包含，
    *  一律放行进入 dupVerdict，不再因长度比直接丢弃候选。 */
+  /* v785 P0-2：去重内核纯函数 LRU 缓存——findDup/dedupe 每轮对同一条目重复计算
+   * normTitle/canonClaim/dedupSlots/geoSet/syncOrgOf/syncTopicOf（火焰图 canonClaim
+   * ~2.7s / dedupSlots ~2.3s / ratio ~1.5s 均由同一标题串被反复算 N 次而来）。
+   * 字符串级缓存命中 O(1)；这些函数是纯函数（同输入必同输出），去重比对只读。 */
+  function _memo1(fn, cap) {
+    const m = new Map();
+    return function (s) {
+      const k = String(s == null ? '' : s);
+      const hit = m.get(k);
+      if (hit !== undefined) { m.delete(k); m.set(k, hit); return hit; }
+      const v = fn(s);
+      if (m.size >= cap) { const k0 = m.keys().next().value; if (k0 !== undefined) m.delete(k0); }
+      m.set(k, v);
+      return v;
+    };
+  }
+  normTitle = _memo1(normTitle, 3000);
+  canonClaim = _memo1(canonClaim, 3000);
+  dedupSlots = _memo1(dedupSlots, 2000);
+  /* geoSet(s, table) 双参数（table 为表数组引用），不能单参数 memoize——跳过 */
+  syncOrgOf = _memo1(syncOrgOf, 2000);
+  syncTopicOf = _memo1(syncTopicOf, 2000);
+
   function dupRelax(k, it) {
     const A = String(k.title || ''), B = String(it.title || '');
     /* 保留 v126 的纯子串豁免：短标题被长标题整句包含是最常见的改写形态，
      * 不能因为长度比超范围就丢掉（test_dedupe 第七组两条用例守着）。 */
     if (containsOther(A, B)) return true;
     if (sharedCore(A, B)) return true;
-    if (sameSyncEvent(A, B) || sameGeoEvent(A, B) || sameCorpPersonnel(A, B)) return true;
-    if (sameNewsBody(k, it)) return true;
+    /* v785 P0-2：删除 sameSyncEvent/sameGeoEvent/sameCorpPersonnel/sameNewsBody 的
+     * 提前调用——它们通过 dupRelax 后还会在 dupVerdict 里原样重跑一遍（双重计算）。 */
     const na = normTitle(A), nb = normTitle(B);
     if (coveredBy(na, nb) || coveredBy(nb, na)) return true;
     return false;
@@ -5344,7 +5413,9 @@
            * 应立刻换下一通道且不记 native 失败冷却——否则会误伤最优通道的评分。 */
           const isBusy503 = (P.id === 'native' || P.id === 'self') && httpCode && +httpCode[1] === 503;
           const channelOk = httpCode && +httpCode[1] !== 403 && +httpCode[1] !== 429 && !isBusy503;
-          if (isBusy503) pMark(P.id, false, why);   // 短暂退避，但只记通道失败不传 403/429 语义
+          /* v785 P1-4：503=壳层信号量并发满（非源站故障），只快速换下一通道、
+           * **不再 pMark 打进 5 分钟冷却**（旧代码把最优的 native 通道误伤）。 */
+          if (isBusy503) { /* 只切换不冷却 */ }
           else if (channelOk) pMark(P.id, true);
           else pMark(P.id, false, why);
           errs.push(P.id + ':' + why);
@@ -6701,8 +6772,10 @@
     const allResults = SOURCES.map(async ([name, fn]) => {
       const via = SOURCE_VIA[name] || '';
       const isProxy = /jina|代理/.test(via);
-      /* 走 /__fetch（native）或代理链的源参与错峰；直连快源不参与 */
-      const _viaNative = IS_SHELL && !isProxy;
+      /* 走 /__fetch（native）或代理链的源参与错峰；直连快源不参与。
+       * v785 P1-4：修正写反逻辑——旧 `IS_SHELL && !isProxy` 让直连快源错峰、
+       * 代理慢源反而并发，与注释意图相反。 */
+      const _viaNative = IS_SHELL && isProxy;
       if (_viaNative) await _staggerGate();
 
       /* 「源已接通就复用」：上次成功且在 TTL 内的源直接复用上次结果，
@@ -6795,10 +6868,11 @@
             const lateRaw = r.got.slice();
             zhPass(lateRaw).then(() => {
               const lateKept = [];
-              lateRaw.forEach(x => { const y = enrich(x); if (y && y.level !== 'C') lateKept.push(y); });
-              if (lateKept.length && typeof onLate === 'function') {
-                try { onLate(SOURCES[i][0], lateKept); } catch (e) {}
-              }
+              _enrichChunkAsync(lateRaw, y => lateKept.push(y)).then(() => {
+                if (lateKept.length && typeof onLate === 'function') {
+                  try { onLate(SOURCES[i][0], lateKept); } catch (e) {}
+                }
+              });
             }).catch(() => {});
           } catch (e) {}
         }).catch(() => {});
@@ -6825,10 +6899,11 @@
             const lateRaw = r.got.slice();
             zhPass(lateRaw).then(() => {
               const lateKept = [];
-              lateRaw.forEach(x => { const y = enrich(x); if (y && y.level !== 'C') lateKept.push(y); });
-              if (lateKept.length && typeof onLate === 'function') {
-                try { onLate(SOURCES[i][0], lateKept); } catch (e) {}
-              }
+              _enrichChunkAsync(lateRaw, y => lateKept.push(y)).then(() => {
+                if (lateKept.length && typeof onLate === 'function') {
+                  try { onLate(SOURCES[i][0], lateKept); } catch (e) {}
+                }
+              });
             }).catch(() => {});
           } catch (e) {}
         }).catch(() => {});
@@ -6945,8 +7020,9 @@
 
     if (items.length) {
       cache = { t: Date.now(), items: items, stats: stats };
-      // v456：突发新闻秒级直算（fire-and-forget，不阻塞）
-      try { if (w.__fastGradeFresh) w.__fastGradeFresh(); } catch (e) {}
+      /* v785 P1-4：AI 贴标已停用（NEWS_AI_LABELING=false），fastGradeFresh 不再调用——
+       * 旧代码每轮扫全页 DOM 发 22s POST，纯损耗。 */
+      try { if (NEWS_AI_LABELING && w.__fastGradeFresh) w.__fastGradeFresh(); } catch (e) {}
     }
     return { items: items, stats: stats };
   }
@@ -7162,18 +7238,21 @@
       const x = enrich(fresh[i]);
       // v119 回退：回溯同样保留全部非 C 快讯（含普通稿），与 pollFlash 口径一致
       if (x && x.level !== 'C') enriched.push(x);
-      // 几百条一次 enrich 会占住主线程，每 60 条让出一帧，保证页面还能滚
-      if (i && i % 60 === 0) await new Promise(r => setTimeout(r, 0));
+      // v785 P0-1：几百条一次 enrich 会占住主线程，每 10 条让出一帧，保证页面还能滚
+      if (i && i % 10 === 0) await new Promise(r => setTimeout(r, 0));
     }
 
     enriched.sort((a, b) => b.ts - a.ts);
     const kept = [];
-    for (const it of enriched) {
+    for (let bi = 0; bi < enriched.length; bi++) {
+      const it = enriched[bi];
       // 跨轮回溯也可能撞上同一件事：用与 pollFlash 完全一致的内核判重
       const dup = findDup(kept, it, 6 * 3600 * 1000);
       if (dup) { mergeNews(dup, it); continue; }
       kept.push(it);
       if (kept.length >= BF_MAX) break;
+      /* v785 P0-1：findDup 同步循环每 10 条让出主线程（判重是 O(池深) 多正则） */
+      if (bi && bi % 10 === 0) await new Promise(r => setTimeout(r, 0));
     }
     kept.sort((a, b) => b.ts - a.ts);
 
