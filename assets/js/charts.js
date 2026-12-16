@@ -901,8 +901,6 @@
           }
         } catch (eStaleD) { /* 校验异常不拦正常数据 */ }
       }
-      /* v746：分时取数成功 → 同步刷新列表缩略图（详情↔列表一致） */
-      try { if (w.__mpSparkRefresh && isMin) w.__mpSparkRefresh(key, data); } catch (e) { }
       if (!pts.length || rejected) {
         const reason = (data && data.failed)
           ? String(data.error || '数据源无响应')
@@ -931,6 +929,10 @@
         this._showFailHint(why);
         return;
       }
+      /* v788：只有校验通过的正常出图路径才回喂列表缩略图——v746 原本在
+       * rejected 判断之前就 __mpSparkRefresh，被 stale/sane 闸拦截的失败数据
+       * 也会反喂缩略图（「详情报错、退回缩略图反而有图」的不一致根源）。 */
+      try { if (w.__mpSparkRefresh && isMin) w.__mpSparkRefresh(key, data); } catch (e) { }
       /* v284【来源三要素】数据源 + 时间戳（图例里的 HH:MM）+ 是否延迟（app.js 的
        * 「延迟」角标）。来源直接标在图例上，用户不必猜这条线是谁给的。 */
       const srcName = (data && data.snapshot) ? (data.sparse ? '快照(稀疏)' : '快照数据') : SRC_NAME[data.src];
