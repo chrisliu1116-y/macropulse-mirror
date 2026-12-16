@@ -23,10 +23,8 @@
     mm_s_seen_v1: 1, mm_crash_log: 1, mm_proxy_health_v2: 1
   };
   const SENSITIVE = /(token|cred|otp|secret|passwd|password|pwd|hash|salt|auth|session|private|cipher|bearer|apikey|api_key)/i;
-  /* v773：可再生的易膨胀缓存键清单（启动期裁剪 + 设置页清理共用）。
-   * 绝不包含 mm_draw_* / mm_scale_* / mm_own / mm_watch* / mm_thr / mm_theme 等用户数据与偏好。 */
-  const CACHE_KEYS = ['mm_pool_v1', 'mm_pool_v2', 'mm_b3xp_quiet_n9', 'mm_quote_snap_v1',
-    'mm_dup_map', 'mm_seenS', 'mm_s_seen_v1', 'mm_crash_log', 'mm_proxy_health_v2'];
+  /* v786：手动「清理运行缓存」按钮已移除（卡顿与运行缓存无关）；缓存瘦身统一收敛为
+   * 冷启动 15s 后空闲运行的 autoHygiene（仅作 localStorage 5MB 防爆护栏）。 */
   function backupable(k) {
     return /^mm_/.test(k) && !SKIP[k] && !SENSITIVE.test(k);
   }
@@ -74,28 +72,6 @@
         }
       }
     } catch (e) {}
-  }
-  /* v773【清理运行缓存】保留自选/画图/偏好，清空全部可再生缓存后自动刷新。
-   * 范围：CACHE_KEYS 全部 localStorage 键 + IndexedDB mp_store（缩略图快照）+ SW CacheStorage。 */
-  function clearRuntimeCache() {
-    return new Promise((resolve) => {
-      const jobs = [];
-      try { CACHE_KEYS.forEach(k => localStorage.removeItem(k)); } catch (e) {}
-      try {
-        if (w.indexedDB && w.indexedDB.deleteDatabase) {
-          jobs.push(new Promise(res => {
-            const rq = w.indexedDB.deleteDatabase('mp_store');
-            rq.onsuccess = rq.onerror = rq.onblocked = () => res();
-          }));
-        }
-      } catch (e) {}
-      try {
-        if (w.caches && w.caches.keys) {
-          jobs.push(w.caches.keys().then(ks => Promise.all(ks.map(k => w.caches.delete(k)))).catch(() => {}));
-        }
-      } catch (e) {}
-      Promise.all(jobs).then(() => resolve());
-    });
   }
   function backupDate() {
     const t = new Date(), p = n => String(n).padStart(2, '0');
@@ -205,12 +181,6 @@
         <!-- v298：去掉 accept（部分 Android WebView 对 accept 会吞掉第一次文件选择），
              用定位隐藏替代 hidden 属性，保证 input.click() 稳定拉起系统选择器 -->
         <input type="file" id="acctRestoreFile" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0">
-      </div>
-
-      <div class="set-card">
-        <div class="set-card-h">运行缓存</div>
-        <div class="set-row"><div><b>清理运行缓存</b><span>清空快讯池、分时缩略图、报价快照、去重记录等可再生缓存；<b>保留</b>自选、画图与全部偏好设置。清理后自动刷新</span></div>
-          <button class="mini-btn" data-act="clearcache">清理</button></div>
       </div>`;
     bindRestoreInput(host);
   }
@@ -264,22 +234,6 @@
         if (input) input.click();
         return;
       }
-      if (act === 'clearcache') {
-        if (busy) return;
-        busy = true;
-        ui.err = ''; ui.info = '';
-        const doClear = function () {
-          ui.info = '正在清理运行缓存…';
-          refresh(btn.closest('#acctHost'));
-          clearRuntimeCache().then(function () {
-            try { w.location.reload(); } catch (e) {}
-          });
-        };
-        if (typeof w.appConfirm === 'function') {
-          w.appConfirm('清理运行缓存', '将清空<b>快讯池、分时缩略图、报价快照、去重记录</b>等可再生缓存，<b>自选、画图与偏好设置不受影响</b>。清理后自动刷新。', '清理', function (ok) { if (ok) doClear(); else busy = false; });
-        } else if (!w.confirm('清理运行缓存？自选、画图与偏好设置不受影响，清理后自动刷新。')) { busy = false; return; } else { doClear(); }
-        return;
-      }
     } catch (err) {
       ui.err = (err && err.message) ? err.message : '操作失败';
       refresh(btn.closest('#acctHost'));
@@ -324,7 +278,6 @@
     autoSync: function () {},
     localBackup: localBackup,
     applyLocalRestore: applyLocalRestore,
-    autoHygiene: autoHygiene,
-    clearRuntimeCache: clearRuntimeCache
+    autoHygiene: autoHygiene
   };
 })(window, document);
