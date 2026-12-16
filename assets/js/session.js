@@ -19,6 +19,9 @@
 
   // 取某时区的日期分量（避免依赖用户本机时区）
   const fmtCache = {};
+  /* v785 P1-5：zoned 同分钟缓存——formatToParts(Intl) 是高频重活（每品种每轮 judge/
+   * fillRatio/state 都调），同一分钟内同 tz 结果恒定，缓存 O(1) 命中。 */
+  const zonedCache = new Map();
   function zoned(tz, date) {
     let f = fmtCache[tz];
     if (!f) {
@@ -28,16 +31,22 @@
         hour: '2-digit', minute: '2-digit', weekday: 'short'
       });
     }
+    const _ck = tz + '|' + Math.floor(date.getTime() / 60000);
+    const _hit = zonedCache.get(_ck);
+    if (_hit) return _hit;
     const o = {};
     f.formatToParts(date).forEach(p => { o[p.type] = p.value; });
     const wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(o.weekday);
     let hh = parseInt(o.hour, 10);
     if (hh === 24) hh = 0;
-    return {
+    const out = {
       y: +o.year, m: +o.month, d: +o.day, wd: wd,
       hh: hh, mm: +o.minute,
       mins: hh * 60 + +o.minute
     };
+    if (zonedCache.size >= 5000) { const _k0 = zonedCache.keys().next().value; if (_k0 !== undefined) zonedCache.delete(_k0); }
+    zonedCache.set(_ck, out);
+    return out;
   }
 
   const inR = (m, a, b) => m >= a && m < b;
