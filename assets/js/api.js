@@ -342,14 +342,25 @@
        * 台积电全都中招）。盘前/盘后允许「上一交易日整场」，但绝不接受未来日期
        * （CNBC 源实测盘前会吐 12-05 01:00 的错位短序列 82 根 → 缩略图只画一小段）。
        * regular（真正在交易）仍要求末点=今天（v596 原本要修的场景不变）。 */
-      const _ph = _st && _st.phase;
+      /* v788【中债现券按 cn 场次】CN10Y/CN30Y 挂在 rate 组（美债 23h 场次），
+       * 中债实际是 A 股白天场：夜/收盘后美债场次仍判 regular → 昨日整场被
+       * 当「盘中陈旧」误拦。改按 A 股 cn 场次判决：收盘放行上一交易日，
+       * 盘中仍要求今天（CN30Y 换源另案，本轮只修判定口径）。 */
+      const _isCnBond = !!(a && (a.cnbc === 'CN10Y' || a.cnbc === 'CN30Y'));
+      let _ph;
+      if (_isCnBond) {
+        try { _ph = (w.Session && w.Session.judge) ? ((w.Session.judge('cn', new Date()) || {}).phase) : ''; }
+        catch (eCb) { _ph = ''; }
+      } else {
+        _ph = _st && _st.phase;
+      }
       /* v656：用 dayEnded 区分「真收盘」与「午休」——午休 phase 也是 closed，
        * 但本场未结束，必须要求末点是今天（否则昨天数据冒充午休进度）。 */
       let _ended = false;
-      try { _ended = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false; } catch (eD) {}
+      try { _ended = _isCnBond ? (_ph === 'closed') : ((w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false); } catch (eD) {}
       const _inPlay = (_ph === 'reg' || _ph === 'regular' || _ph === 'pre' || _ph === 'post') || !_ended;
       if (!_inPlay || !a || !pts || pts.length < 2) return false;
-      const _type = a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn';
+      const _type = _isCnBond ? 'cn' : (a.sess || (U.GROUPS[a.grp] && U.GROUPS[a.grp].session) || 'cn');
       const _cfg = (w.Session && w.Session.SESSIONS) ? w.Session.SESSIONS[_type] : null;
       /* v749【24×5 连续品种休市降闸】外汇(fx)/商品(cmdty)/美债(rate)/VIX 的
        * dayEnded 恒为 false（无「交易日结束」概念），周末/结算暂停时 phase=closed、
@@ -3937,6 +3948,10 @@
       if (a2.grp === 'jpstock') return k + '.T';
       return k + '.T';
     }
+    /* v788【铠侠 285A 长期 empty 真根因】JPX 新式代码为「3 位数字+字母」（285A 铠侠），
+     * 纯 \d{4} 匹配不到 → yahooSymbolFor 返回 null → 整个 Yahoo 分支被跳过 →
+     * 连 yahooBars 都到不了（降级重试无从谈起）。日股组补 3 数字+字母 → .T。 */
+    if (/^\d{3}[0-9A-Z]$/.test(k) && a && a.grp === 'jpstock') return k + '.T';
     if (/^\d{6}$/.test(k) && a && a.grp === 'krstock') return k + '.KS';
     /* v580【串源硬闸】字母 key 当美股 ticker 前，必须排除非美股品种：
      * 上证 AX/深证 SZ 这类内部缩写、港股字母 key 一旦落到 Yahoo 裸代码就会抓到
@@ -4484,8 +4499,24 @@
       if (typeof P !== 'function') throw new Error('no proxy channel');
       return jsonSlice(await P(target, { timeout: 5000 }));
     };
+    /* v788【服务器代理通道 · 美股盘前通路】浏览器直连 api.nasdaq.com 恒被 CORS 拦
+     * （见 4456 注释），旧链只剩 jina/代理池两条中转——盘前它们返回隔夜快照 →
+     * 被 nqFresh 拦 → v609 剔掉全部 pre 段 → 盘前只剩昨日 reg（79 根）。
+     * 服务器侧直连实测可拿 716 根实时盘前（滞后 1min）。把同源 /__proxy
+     * （server.py，已放行 api.nasdaq.com）加入竞速，与 jina 并行；谁先给出
+     * 「今天且完整」的 chart 用谁，nqFresh 判据不变。 */
+    const viaServer = async () => {
+      const r = await proxyFetch(target);
+      if (!r.ok) throw new Error('proxy HTTP ' + r.status);
+      const t = await r.text();
+      try { return JSON.parse(t); } catch (eJp) {
+        const i = t.indexOf('{'), k = t.lastIndexOf('}');
+        if (i >= 0 && k > i) return JSON.parse(t.slice(i, k + 1));
+        throw eJp;
+      }
+    };
     const raced = await new Promise((resolve) => {
-      let done = false, pending = 2, timer = 0;
+      let done = false, pending = 3, timer = 0;
       const finish = (d) => {
         if (done) return;
         done = true;
@@ -4503,6 +4534,7 @@
           if (!done && --pending === 0) finish(null);
         });
       };
+      run(viaServer);
       run(viaJina);
       timer = setTimeout(() => run(viaPool), 400);
     });
@@ -4893,8 +4925,10 @@
          * 与详情用同一条数据。只在前面都失败时走，正常情况零额外请求。 */
         if (a && a.grp === 'rate') {
           try {
-            /* v598：美债 24h 保持「最长段=上一场完整分时」既有行为，不选最新段 */
-            const cb = await cnbcIntraday(a.cnbc || key, false);
+            /* v788：相位动态——盘中(regular)选今日场（v598「最长段」在 v784 美债改
+             * 23h 场次后必选昨日整场 1228 根 → 撞新鲜度闸 stale），收盘才保留上一场。 */
+            const cb = await cnbcIntraday(a.cnbc || key,
+              !!(w.Session && w.Session.state && (w.Session.state(key) || {}).phase === 'regular'));
             const cbPts = (cb && cb.points) || [];
             if (cbPts.length >= 15) {
               return { points: cbPts,
@@ -5020,7 +5054,10 @@
         }
       }
       if (a && dk === 'sinafut') {
-        const mp = scaleMin(await sinaFutMin(key, a), a);
+        let mp = scaleMin(await sinaFutMin(key, a), a);
+        /* v788【期指/国债期货多日拼接】新浪 5 分线偶回 1023 根多日拼接（跨日空洞
+         * 撞 v733 sane gate → 收盘黑屏）。裁到最近一场（与台/日/韩同口径）。 */
+        if (mp && mp.length > 15) mp = trimToLatestSession(mp, a);
         if (mp && mp.length > 10) {
           return { points: mp, preClose: (cachedQuote(key) || {}).prev || mp[0].close,
             synthetic: false, src: 'sina' };
@@ -5044,8 +5081,10 @@
          * 改用已封装的 cnbcIntraday()（内部 pickDayBars 只留最近一场 + 45s 缓存）。
          * 昨收优先实时报价 prev（与头部同源），再退 CNBC 首根。 */
         try {
-          /* v598：美债 24h 保持「最长段」既有行为 */
-          const cb = await cnbcIntraday(a.cnbc || key, false);
+          /* v788：相位动态（与后台缩略图链 4897 同口径）——盘中取今日场，
+           * 收盘保留上一场；修 v784 场次改造后「最长段」必选昨日整场判 stale。 */
+          const cb = await cnbcIntraday(a.cnbc || key,
+            !!(w.Session && w.Session.state && (w.Session.state(key) || {}).phase === 'regular'));
           /* v398：cnbcIntraday 返回 {points:[]} 对象（不是裸数组），必须取 .points。
            * 首版误写 cb.length → undefined>10 恒 false → 每次都落 Yahoo 周五旧线。 */
           const cbPts = (cb && cb.points) || [];
@@ -5079,7 +5118,14 @@
            * 用户看到的横轴 12:00→14:00→09:3x 就是跨日拼接。这里按交易所时区
            * 只保留「今天」那一场；今天还没开盘（凌晨 0-4 点 ET）时保留最近一场。
            * 之后图表自带 whitespace 补到收盘，于是最左=开盘、最右=收盘。 */
-          const yb = await yahooBars(ys, '5m', '5d', true);
+          let yb = null;
+          try { yb = await yahooBars(ys, '5m', '5d', true); } catch (eY5) { yb = null; }
+          /* v788【铠侠 285A 降级重试】5m/5d 对 285A.T 实测常 429/空（1m/1d 有 387 根
+           * 可用）→ 退避 800ms 后降级 1m/1d 重试，后续走同一套 trimToLatestSession。 */
+          if (!yb || !yb.points || yb.points.length < 15) {
+            await new Promise(r => setTimeout(r, 800));
+            try { yb = await yahooBars(ys, '1m', '1d', true); } catch (eY1) { yb = null; }
+          }
           let pts = yahooScale(yb && yb.points, ys);
           /* v330：单日裁剪扩到外汇/美债 —— 这三类此前同样把 5 天拼成一条
            * （用户实测「外汇分时都是连续的」）。 */
@@ -5430,7 +5476,8 @@
       /* v302：国内期货（IF/IH/IC/IM/TL/T/TF/TS）东财断 → 新浪分钟线 */
       try {
         if (a && a.sinaf) {
-          const mp = await sinaFutMin(key, a);
+          let mp = await sinaFutMin(key, a);
+          if (mp && mp.length > 15) mp = trimToLatestSession(mp, a);   /* v788：同 5022 裁剪多日拼接 */
           if (mp && mp.length > 10) {
             const q = cachedQuote(key) || {};
             return { points: mp, preClose: q.prev || mp[0].close, synthetic: false, src: 'sina' };
@@ -5445,7 +5492,12 @@
           /* v332：外汇/美债的东财链路挂了会落这里，旧版用 1m/1d —— 时间戳是 UTC，
            * 图上显示 17:51（不是北京 01:51），且 1d 对 FX 是 UTC 日界，边界错位。
            * 统一 5m/5d + 北京时间 + 单日裁剪，与主分时分支同口径。 */
-          const yb = await yahooBars(ys, '5m', '5d', true);
+          let yb = null;
+          try { yb = await yahooBars(ys, '5m', '5d', true); } catch (eY5) { yb = null; }
+          if (!yb || !yb.points || yb.points.length < 15) {   /* v788：同 5082 降级 1m/1d */
+            await new Promise(r => setTimeout(r, 800));
+            try { yb = await yahooBars(ys, '1m', '1d', true); } catch (eY1) { yb = null; }
+          }
           let pts = yahooScale(yb && yb.points, ys);
           if (pts && pts.length >= 15 && a.grp !== 'crypto') {
             pts = trimToLatestSession(pts, a);
