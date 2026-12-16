@@ -9,7 +9,7 @@
  * 现在：先请求网络（最多等 2.5 秒），拿到就顺手更新缓存；
  * 网络慢/断网才回退缓存 —— 既保证「打开就是最新版」，又不丢秒开。
  * ============================================================ */
-const CACHE = 'macro-pulse-v784';
+const CACHE = 'macro-pulse-v785';
 /* VER 从 CACHE 名推导，升版只改上面一行即可；
  * 必须保留 'macro-pulse-vNNN' 字面量 —— app.js 的 syncVerPill 用正则读它做版本校验。 */
 const VER = CACHE.replace('macro-pulse-v', '');
@@ -78,8 +78,14 @@ self.addEventListener('install', e => {
   e.waitUntil(
     caches.open(CACHE)
       /* 逐条 add，单个失败不影响其它条目；原 addAll 是原子的，
-       * 一个 404 就整批失败并被 catch 吞掉，缓存里全是旧条目。 */
-      .then(c => Promise.all(CORE.concat(VERSIONED).map(p => c.add(p).catch(() => {}))))
+       * 一个 404 就整批失败并被 catch 吞掉，缓存里全是旧条目。
+       * v785 P1-5：不再把 35 个 JS/CSS 的「无版本号 + 带 ?v=」各存一份（双份浪费
+       * install 期 70 次 fetch）——JS/CSS 只缓存带 ?v= 的 VERSIONED；非 JS/CSS 核心
+       * （HTML/图标/manifest）才缓存无版本号。 */
+      .then(c => Promise.all(
+        CORE.filter(p => !/\.(js|css)$/.test(p)).concat(VERSIONED)
+          .map(p => c.add(p).catch(() => {}))
+      ))
       .then(() => self.skipWaiting())
   );
 });
