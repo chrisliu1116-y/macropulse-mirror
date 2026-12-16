@@ -1823,6 +1823,7 @@
 
   /* v756 P3：renderFeed 单次同步耗时独立计时（探针曾点名 16392ms）。 */
   let _feedDirty = false;   // v756 P0n：非快讯页被跳过时置脏，切回 feed 时补渲染
+  let _feedRenderSeq = 0;   // v785 P1-5：rAF 分片追加递增令牌，新一轮 renderFeed 使旧 _append 回调立刻退出
   /* v783【进场定位最新】一次性标记：冷启动 / switchTab('feed') / 回前台时置 true，
    * 下一轮 renderFeed 跳过 pin() 锚点补偿并固定 scrollTo(0,0)（显示最新一条）。
    * 停在新闻页期间用户主动触摸/滚动即清 false，绝不抢夺阅读；平时 false 时完整
@@ -1834,6 +1835,7 @@
      * 跳过 pin 锚点补偿。冷启动首屏（firstPaint）不清标记，等本轮 pollFlash 拉回
      * 最新数据渲染完成后再清。 */
     const _wantTopNow = _wantTopOnNextFeed;
+    const _seq = ++_feedRenderSeq;   // v785 P1-5：本轮令牌，旧 rAF _append 见令牌变化即退出
     const _feedT0 = (w.performance && performance.now) ? performance.now() : Date.now();
     /* v756 P0n：当前不在快讯页（feed 容器不可见）→ 跳过 16s 级全量重建，只标脏。
      * 切回快讯 Tab 时由 switchTab 触发补渲染。这是根治「行情页/详情页被快讯渲染
@@ -2065,6 +2067,7 @@
     if (restGroups && restGroups.length) {
       let _fi = 0;
       const _append = () => {
+        if (_seq !== _feedRenderSeq) return;   // v785 P1-5：新一轮 renderFeed 已触发，旧回调立即退出
         const _end = Math.min(_fi + CHUNK_STEP, restGroups.length);
         list.insertAdjacentHTML('beforeend', restGroups.slice(_fi, _end).join(''));
         _fi = _end;
@@ -8567,6 +8570,8 @@
       const SLICE_MS = 12;
       const GAP_MS = 220;
       let _pi = 0;
+      let _stepRunning = false;   // v785 P0-3：防重入——rIC 与 setInterval 可能同帧触发 _step
+      let _recalcTimer = null;    // v785 P0-3：10s 兜底定时器句柄，全部重算完即销毁
       let _gapMs = GAP_MS;     // v764：熔断后拉长
       let _syncAcc = 0;       // v763：poolSync 节流累计计数
       let _syncLastT = 0;     // v763：上次 poolSync 落盘时刻
@@ -8615,6 +8620,9 @@
       };
       const _step = () => {
         markTask('KV池enrich分片');
+        if (_stepRunning) return;              // v785 P0-3：重入直接跳过，防定时器裂变并发
+        _stepRunning = true;
+        try {
         try { if (d.hidden) { _idle(_step, 1500); return; } } catch (e) {}   // 页面隐藏即暂停
         /* v764：冷启动前 60 秒让路——历史池子 enrich 重算延后（新来的实时快讯照常
          * 走 collect 即时处理），避免与启动关键路径（行情/缩略图/报价）抢主线程。 */
@@ -8657,9 +8665,16 @@
           /* 全部重算完，把最后一批写回（不丢尾片） */
           try { _syncAcc = 0; poolSync(); } catch (eSync2) {}
         }
+        } finally { _stepRunning = false; }   // v785 P0-3
       };
       _idle(_step, 800);   // 首屏渲染完且真空闲后再开始
-      try { setInterval(() => { if (_pi < pending.length && !d.hidden) _idle(_step, 0); }, 10000); } catch (e) {}
+      /* v785 P0-3：兜底定时器保存句柄，_pi 全部走完立即 clearInterval 销毁（防裂变） */
+      try {
+        _recalcTimer = setInterval(() => {
+          if (_pi < pending.length && !d.hidden) _idle(_step, 0);
+          else if (_recalcTimer) { clearInterval(_recalcTimer); _recalcTimer = null; }
+        }, 10000);
+      } catch (e) {}
     }
     /* 【v56 存量窄合并】只走「地缘同事件」一条判据（同实体 + 同动作 + 6h + 数字不冲突），
      * 用来清掉用户截图里那几对历史重复（也门爆炸声 / 霍尔木兹油轮起火 / 胡塞空袭）。
@@ -8727,22 +8742,25 @@
     bfStarted = true;
     try { store.set('mm_bfAt', Date.now()); } catch (e) {}
 
-    w.LiveNews.backfill(72, items => {
+    w.LiveNews.backfill(72, async items => {
       if (!items || !items.length) return;
       let added = 0, merged = 0;
-      items.forEach(it => {
-        if (!it || !it.id || !it.title) return;
-        if (S.news.some(n => n.id === it.id)) return;
-        if (liveIds.has(it.id)) return;
+      /* v785 P0-3：回溯补入的 findDup 循环改 10 条/片异步让出 */
+      for (let _bi = 0; _bi < items.length; _bi++) {
+        const it = items[_bi];
+        if (!it || !it.id || !it.title) continue;
+        if (S.news.some(n => n.id === it.id)) continue;
+        if (liveIds.has(it.id)) continue;
         // 缓存条目和网络新条目共用同一套判重内核，绝不会出现两张重复卡
         const dup = w.LiveNews.findDup(S.news, it, 6 * 3600 * 1000);
-        if (dup) { w.LiveNews.mergeNews(dup, it); fixApply(dup); merged++; return; }
+        if (dup) { w.LiveNews.mergeNews(dup, it); fixApply(dup); merged++; continue; }
         liveIds.add(it.id);
         const n = normItem(it);
-        if (!n) return;              // 半成品不入流，避免 null 进渲染
+        if (!n) continue;            // 半成品不入流，避免 null 进渲染
         S.news.push(n);
         added++;
-      });
+        if (_bi && _bi % 10 === 0) await new Promise(r => setTimeout(r, 0));
+      }
       S.news.sort((a, b) => b.ts - a.ts);
       poolSync();
       if (added || merged) { renderFeed(); renderSNR(); renderSrcGrid(); }
@@ -8750,6 +8768,14 @@
   }
 
   async function pollFlash(soft) {
+    /* v785 P0-3【并发重入锁】定时 tick 撞上上一轮未结束→直接跳过；手动下拉/回前台
+     * 撞上→置 pendingSoft，当前轮结束立即补跑一次。严禁两轮并发改 S.news（雪崩/丢数据）。 */
+    if (pollFlash._running) { if (soft) pollFlash._pendingSoft = true; return; }
+    pollFlash._running = true;
+    try {
+    /* v785 P0-3【GV 未定义修复】pollFlash 体内 8917/8952/8958/8968 处引用 GV，
+     * 但 GV 只在 hydrateFromPool 内声明 → 每轮 ReferenceError 被 catch 吞、判级不升 gv。 */
+    const GV = (w.LiveNews && w.LiveNews.GRADE_VER) || 0;
     markTask('快讯轮询pollFlash');
     const firstPoll = !pollFlash._inited;
     pollFlash._inited = true;
@@ -8783,36 +8809,37 @@
      *  · 但只有「当前档位可见」的消息才触发重绘/横幅——重点页(=S+A)收到纯 B 级
      *    迟到消息时静默入池、不重绘、不弹提醒，不打扰阅读；B 级在后台自动补齐。
      * 这正是用户口径：「重点页只刷 A+S，B 级后台轮询；哪个源快先出、慢的后台补」。 */
-    const onLate = (srcName, items) => {
+    const onLate = async (srcName, items) => {
       if (!Array.isArray(items) || !items.length) return;
-      _syncTimed('pollFlash.onLate', () => {
       const LN = w.LiveNews;
       let changed = 0, visibleHere = 0;
-      items.forEach(it => {
-        if (!it || !it.id || !it.title) return;
-        if (S.news.some(n => n.id === it.id) || liveIds.has(it.id)) return;
+      /* v785 P0-3：迟到源补入也走 10 条/片异步分片（findDup 是 O(池深) 多正则重活） */
+      for (let _li = 0; _li < items.length; _li++) {
+        const it = items[_li];
+        if (!it || !it.id || !it.title) continue;
+        if (S.news.some(n => n.id === it.id) || liveIds.has(it.id)) continue;
         const norm = normItem(it);
-        if (!norm) return;
+        if (!norm) continue;
         if (LN && LN.findDup) {
           const dup = LN.findDup(S.news, norm, 6 * 3600 * 1000);
           if (dup) {
             LN.mergeNews(dup, norm); fixApply(dup); liveIds.add(it.id); changed++;
             if (passGrade(dup)) visibleHere++;
-            return;
+            continue;
           }
         }
         liveIds.add(it.id);
         S.news.push(norm);
         changed++;
         if (passGrade(norm)) visibleHere++;
-      });
+        if (_li && _li % 10 === 0) await new Promise(r => setTimeout(r, 0));
+      }
       if (!changed) return;
       S.news.sort((a, b) => b.ts - a.ts);
       poolSync();
       if (!visibleHere) return;              // 全是别的档位 → 静默入池，不重绘/不提醒
       renderFeed();                          // 当前档位有新内容才重绘
       if (!S.modalOn) showSoftSBanner();     // 软横幅兜底（不弹全屏，避免打断）
-      });
     };
     const res = soft && w.API && typeof w.API.newsSoft === 'function'
       ? await w.API.newsSoft(showStatus ? onProg : null, onLate)
@@ -9003,6 +9030,11 @@
         // 新闻补获的异动直接落到异动页，立即可见
         if (S.tab === 'radar') renderRadar(Object.values(radar.state), radar);
       }).catch(() => {});
+    }
+    } finally {
+      /* v785 P0-3：清重入锁；等待期间有手动下拉/回前台请求 → 立即补跑一次 */
+      pollFlash._running = false;
+      if (pollFlash._pendingSoft) { pollFlash._pendingSoft = false; try { pollFlash(true); } catch (eP) {} }
     }
   }
 
@@ -10115,10 +10147,12 @@
       __llmDownNotified = false;   // 恢复后复位，下次再断还能提醒
     }
   }
-  if (!window.__llmAlertTimer) {
-    window.__llmAlertTimer = setInterval(checkLlmDownAlert, 3000);
-    setTimeout(checkLlmDownAlert, 2000);
-  }
+  /* v785 P1-5：AI 贴标已停用（NEWS_AI_LABELING=false），checkLlmDownAlert 3s 定时器
+   * 已废弃，不再启动（每 3s 一次 LLM 状态探测 + 可能的 DOM 查询是纯损耗）。 */
+  // if (!window.__llmAlertTimer) {
+  //   window.__llmAlertTimer = setInterval(checkLlmDownAlert, 3000);
+  //   setTimeout(checkLlmDownAlert, 2000);
+  // }
 
   /* 事件页自动刷新：拉最新报价 + 重绘。
    * 只在事件页可见时干活，避免无谓的接口消耗。 */
@@ -11040,7 +11074,7 @@
    *   把底栏整体上移同样的距离，任何视口变化都重新夹一次。
    *   顺手保证 .main 的底部留白 ≥ 底栏高度，最后一条内容不会被盖住。 */
   let pinTick = 0;
-  function pinTabbar() {
+  function pinTabbar(force) {
     const bar = $('#tabs');
     if (!bar) return;
     // 万一被某个带 transform 的祖先「劫持」了定位上下文，直接挪回 body
@@ -11052,28 +11086,33 @@
     if (vv && vv.height) {
       bottom = Math.max(0, (w.innerHeight - vv.height - (vv.offsetTop || 0)));
     }
-    bar.style.bottom = bottom > 0.5 ? bottom + 'px' : '0px';
+    const newBottom = bottom > 0.5 ? bottom + 'px' : '0px';
     const h = bar.getBoundingClientRect().height || 46;
+    const newPad = (h + 30) + 'px';
+    /* v785 P1-5：先读后写，bottom/paddingBottom 均未变就不重写，仅 force（resize/
+     * orientationchange）强制刷新——消除滚动/点击每帧 getBoundingClientRect 强制重排。 */
     const main = d.querySelector('.main');
-    if (main) main.style.paddingBottom = (h + 30) + 'px';
+    if (!force && bar.style.bottom === newBottom && main && main.style.paddingBottom === newPad) return;
+    bar.style.bottom = newBottom;
+    if (main) main.style.paddingBottom = newPad;
   }
   function startPinTabbar() {
-    pinTabbar();
-    [120, 400, 1200].forEach(t => setTimeout(pinTabbar, t));
+    pinTabbar(true);
+    [120, 400, 1200].forEach(t => setTimeout(() => pinTabbar(), t));
     if (w.visualViewport) {
-      w.visualViewport.addEventListener('resize', pinTabbar);
+      w.visualViewport.addEventListener('resize', () => pinTabbar(true));
       w.visualViewport.addEventListener('scroll', pinTabbar);
     }
-    w.addEventListener('resize', pinTabbar);
-    w.addEventListener('orientationchange', () => setTimeout(pinTabbar, 350));
+    w.addEventListener('resize', () => pinTabbar(true));
+    w.addEventListener('orientationchange', () => setTimeout(() => pinTabbar(true), 350));
     // 滚动时也夹一次：WebView 里地址栏收起/展开只触发 scroll 不触发 resize
     w.addEventListener('scroll', () => {
       if (pinTick) return;
       pinTick = 1;
       (w.requestAnimationFrame || setTimeout)(() => { pinTick = 0; pinTabbar(); });
     }, { passive: true });
-    // 切 tab / 打开详情后布局会变，补一次
-    d.addEventListener('click', () => setTimeout(pinTabbar, 60), true);
+    /* v785 P1-5：移除全局 document.click 的 pinTabbar 绑定（每次点击都触发一次
+     * getBoundingClientRect + 可能的重写，是点击路径的隐性重排源）。 */
   }
 
   function startSrcPill() {
@@ -11901,8 +11940,13 @@
    * __mpLastTask 为 idle，临时标为 timer:<函数名>，与 markTask 同用时间戳方案（探针
    * 按时间戳判定归属，无需清除）。彻底杜绝「阻塞来自未知定时器」的盲区。
    * v763：追加单次同步耗时测量（_syncTimed），>=200ms 记 syncTop。 */
+  /* v785 P1-5：重型全局包装探针总开关——保留轻量 watchLongTask，停用 setInterval/
+   * setTimeout/rAF/rIC/JSON.parse/Response.text/Response.json/fetch 的 monkey-patch
+   * （每个请求/定时器/JSON 解析都过一层包装，是 6x 降频下固定损耗）。 */
+  const _PROBES_ON = false;
   (function wrapSetInterval() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.setInterval;
       if (!_orig || _orig.__mpWrapped) return;
       /* v758：暴露原始 setInterval 给 startBlockMonitor 专用——探针自己的 100ms tick
@@ -11934,6 +11978,7 @@
   /* v763：包装 setTimeout 同样测单次同步耗时（启动期的 setTimeout 回调是重灾区） */
   (function wrapSetTimeout() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.setTimeout;
       if (!_orig || _orig.__mpWrapped) return;
       const _wrap = function (fn, delay) {
@@ -11953,6 +11998,7 @@
    * rIC 里（v763 syncTop 盲区，真机 lt=16724ms 疑似 _enrich 单条卡死未被点名）。 */
   (function wrapRIC() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.requestIdleCallback;
       if (!_orig || _orig.__mpWrapped) return;
       const _wrap = function (fn, opts) {
@@ -11968,6 +12014,7 @@
   })();
   (function wrapRAF() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.requestAnimationFrame;
       if (!_orig || _orig.__mpWrapped) return;
       const _wrap = function (fn) {
@@ -12072,6 +12119,7 @@
    * 且 >=200ms 的同步段仍走 _syncTimed 上榜（text:<host>(KB)） */
   (function wrapResponseText() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.Response && w.Response.prototype && w.Response.prototype.text;
       if (!_orig || _orig.__mpWrapped) return;
       const _wrap = function () {
@@ -12115,6 +12163,7 @@
   /* v765：包装 JSON.parse——输入 >20KB 时测真实同步耗时，>200ms 上榜 syncTop（parse:<KB>KB） */
   (function wrapJSONParse() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.JSON && w.JSON.parse;
       if (!_orig || _orig.__mpWrapped) return;
       const _wrap = function (txt) {
@@ -12139,6 +12188,7 @@
    * 语义与原生 res.json() 完全一致（含空体抛 SyntaxError）。 */
   (function wrapResponseJson() {
     try {
+      if (!_PROBES_ON) return;
       const _origJson = w.Response && w.Response.prototype && w.Response.prototype.json;
       const _origText = w.Response && w.Response.prototype && w.Response.prototype.text;
       if (!_origJson || !_origText || _origJson.__mpWrapped) return;
@@ -12170,6 +12220,7 @@
    * 供 startBlockMonitor 捕获阻塞时拍快照 __mpBlockFetches，定位「卡前刚完成的是哪个接口」。 */
   (function wrapFetch() {
     try {
+      if (!_PROBES_ON) return;
       const _orig = w.fetch;
       if (!_orig || _orig.__mpWrapped) return;
       const _wrap = function (url, opts) {
@@ -12425,15 +12476,15 @@
     renderFeed();
     /* v750：render 段（首屏列表渲染完成） */
     try { _bootStat.render = Math.round((w.performance && performance.now ? performance.now() : 0) - _now0); } catch (eBoot3) {}
-    renderSettings();
+    /* v785 P1-5：移除冷启动同步 renderSettings()（设置页不可见，切 tab 时才渲染）；
+     * 移除同步遍历 U.ASSETS 调 sessionOf(k) 的预热循环（sessionOf 本有懒缓存，
+     * 首次访问时才算，启动关键路径不再被几十次 judge 阻塞）。 */
     updateShellPill();
 
-    Object.keys(U.ASSETS).forEach(k => { S.session[k] = null; });
-    Object.keys(U.ASSETS).forEach(k => sessionOf(k));
-    /* v750：session 段（时段判定循环，增量）+ total */
+    /* v750：session 段已移除（预热循环删除），total 直接记到 render 后 */
     try {
       const _now2 = (w.performance && performance.now) ? performance.now() : 0;
-      _bootStat.session = Math.max(0, Math.round(_now2 - _now0 - (_bootStat.render || 0)));
+      _bootStat.session = 0;
       _bootStat.total = Math.round(_now2 - _now0);
     } catch (eBoot4) {}
 
