@@ -5731,10 +5731,21 @@
           _full = Math.min(1, _cachePts.length * gran / total);
         }
       } catch (eF) {}
-      localStorage.setItem(minCacheKey(key), JSON.stringify({
+      const _payload = JSON.stringify({
         t: Date.now(), full: _full, r: { points: _cachePts, preClose: r.preClose, regClose: r.regClose,
           src: r.src, ext: r.ext, unit: r.unit }
-      }));
+      });
+      const _doWrite = () => { try { localStorage.setItem(minCacheKey(key), _payload); } catch (eW2) {} };
+      /* v785 P1-5：后台批量缩略图回调（isBg）期间连续几十次同步 setItem 是切行情页
+       * 卡顿源——改用 rIC / setTimeout 分批让出主线程；前台单条仍同步（保证详情秒读）。 */
+      if (isBg()) {
+        try {
+          if (w.requestIdleCallback) w.requestIdleCallback(_doWrite, { timeout: 2000 });
+          else setTimeout(_doWrite, 0);
+        } catch (eBgW) { _doWrite(); }
+      } else {
+        _doWrite();
+      }
     } catch (e) { /* 存储不可用（隐私模式/配额）不影响主链路 */ }
   }
   async function intraday(key) {
