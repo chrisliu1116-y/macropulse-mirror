@@ -190,39 +190,81 @@
   /* v265【数据不再永久静态】本地快照先渲染，随后静默竞速线上四源拿到
    * 更新的 breadth.json；只原地换数据、保留视口，绝不整页重载。
    * 远程全失败时静默回退本地，页面照常可用（收盘窗口每 3 分钟再查一次）。 */
-  var REMOTE_B = [
-    'https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/breadth.json',
-    'https://cdn.jsdelivr.net/gh/chrisliu1116-y/insum-cloud@main/breadth/data/breadth.json',
-    'https://chrisliu1116-y.github.io/insum-cloud/breadth/data/breadth.json'
-  ];
-  /* v276：上证 K 线也进云端跑批，与 breadth.json 同批成对提交。
-   * 用户实测出现过「insum 新 / 上证旧」，所以 SSE 也必须竞速远端。 */
-  var REMOTE_S = [
-    'https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/sse.json',
-    'https://cdn.jsdelivr.net/gh/chrisliu1116-y/insum-cloud@main/breadth/data/sse.json',
-    'https://chrisliu1116-y.github.io/insum-cloud/breadth/data/sse.json'
-  ];
-  /* v641【并行竞速】原串行 reduce：raw 超时 6s 才试 cdn，sse.json 近 1MB
-   * 在受限网络下 12-18s 才到首个成功源，且中途落到 CDN 旧缓存。改为三源
-   * 并行、谁先成功用谁（loadJSONTimeout 已带超时），超时放宽 10s。 */
-  function loadRemoteS() {
+  /* ============ v790【分发层根治：同源路径代理 + 动态 token + 日期仲裁】============
+   * v789 后尽调（12-17 15:02 延迟 5m43s）：跑批/轮询全对，卡在分发层——
+   *  ① raw.githubusercontent.com 最新但国内手机直连 6s 超时缺席；
+   *  ② chrisliu1116-y.github.io 整站 404（insum-cloud Pages 未开，永久死链）→ 移除；
+   *  ③ jsDelivr @main 分支引用 Cache-Control max-age=604800/s-maxage=43200，
+   *     webhook purge 节点间不同步（部分节点 15:07 刷出、部分 15:10 仍旧）。
+   * 修：① 主站域（*.workbuddy.host）加同源 /__proxy 代理源：服务器出海无墙、无 CDN
+   * 缓存；路径形态 /__proxy/<token>/<b64url(raw)> —— 平台网关按「路径」缓存响应且无视
+   * query/no-store（server.py 注释实录），token 必须每次请求现拼（Date.now 36 进制 +
+   * 随机后缀），绝不可在定义时拼一次；② 镜像域（github.io 镜像）无 server.py，跳过
+   * 代理源避免每次白送 404；③ raw 直连保第二位、jsDelivr 保最后兜底；
+   * ④ loadRemoteS 对齐 remoteBreadth：Promise.all 全收 + dates 末日期取最大仲裁
+   * （原「谁先到用谁」会被 jsDelivr 旧缓存抢答），超时放宽 12000ms（sse.json ~1MB）；
+   * ⑤ 每轮 tick 各源末日+耗时记入 window.__mpSseDiag（环形最近 10 轮）。 */
+  var IS_MAIN_HOST = (function () {
+    try { return /(^|\.)workbuddy\.host$/i.test(location.hostname || ''); } catch (e) { return false; }
+  })();
+  function mpB64u(s) {
+    var b = btoa(unescape(encodeURIComponent(s)));
+    return b.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function mpProxyPath(t) {
+    var tok = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    return '/__proxy/' + tok + '/' + mpB64u(t);
+  }
+  var RAW_B = 'https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/breadth.json';
+  var RAW_S = 'https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/sse.json';
+  var CDN_B = 'https://cdn.jsdelivr.net/gh/chrisliu1116-y/insum-cloud@main/breadth/data/breadth.json';
+  var CDN_S = 'https://cdn.jsdelivr.net/gh/chrisliu1116-y/insum-cloud@main/breadth/data/sse.json';
+  /* 每次调用现拼源表（代理路径 token 动态）；仅主站域含代理源 */
+  function remoteSources(kind) {
+    var raw = kind === 'S' ? RAW_S : RAW_B;
+    var cdn = kind === 'S' ? CDN_S : CDN_B;
+    var arr = [];
+    if (IS_MAIN_HOST) arr.push({ name: 'proxy', url: mpProxyPath(raw) });
+    arr.push({ name: 'raw', url: raw });
+    arr.push({ name: 'cdn', url: cdn });
+    return arr;
+  }
+  function diagPush(round) {
+    try {
+      var d = window.__mpSseDiag;
+      if (!d) d = window.__mpSseDiag = { v: 790, rounds: [] };
+      d.rounds.push(round);
+      if (d.rounds.length > 10) d.rounds.shift();
+    } catch (e) {}
+  }
+  /* v790：全收各源 + dates 末日期取最大仲裁；round 可选（回填观测） */
+  function loadRemoteS(round) {
     if (typeof fetch !== 'function') return Promise.reject(new Error('offline'));
-    var ps = REMOTE_S.map(function (u) { return loadJSONTimeout(u, 10000); });
-    return new Promise(function (resolve, reject) {
-      var n = ps.length, done = false;
-      ps.forEach(function (p) {
-        p.then(function (d) {
-          if (!done && d && d.dates && d.dates.length) { done = true; resolve(d); }
-        }).catch(function () {});
-      });
-      Promise.all(ps.map(function (p) { return p.catch(function () { return null; }); }))
-        .then(function (rs) {
-          if (done) return;
-          for (var i = 0; i < rs.length; i++) {
-            if (rs[i] && rs[i].dates && rs[i].dates.length) { done = true; resolve(rs[i]); return; }
-          }
-          if (!done) reject(new Error('all-fail'));
+    var t = Date.now();
+    var srcs = remoteSources('S');
+    var stats = [];
+    return Promise.all(srcs.map(function (s, i) {
+      var t0 = Date.now();
+      var u = s.name === 'proxy' ? s.url : (s.url + (s.url.indexOf('?') >= 0 ? '&' : '?') + 't=' + t);
+      return loadJSONTimeout(u, 12000)
+        .then(function (d) {
+          if (!d || !d.dates || !d.dates.length) throw new Error('empty');
+          stats[i] = { src: s.name, ms: Date.now() - t0, last: d.dates[d.dates.length - 1], ok: true };
+          return d;
+        })
+        .catch(function (e) {
+          stats[i] = { src: s.name, ms: Date.now() - t0, ok: false, err: String((e && e.message) || e).slice(0, 40) };
+          return null;
         });
+    })).then(function (arr) {
+      var best = null;
+      for (var i = 0; i < arr.length; i++) {
+        var d = arr[i]; if (!d) continue;
+        if (!best || d.dates[d.dates.length - 1] > best.dates[best.dates.length - 1]) best = d;
+      }
+      if (round) round.sse = { srcs: stats, best: best ? best.dates[best.dates.length - 1] : null, ms: Date.now() - t };
+      if (!best) throw new Error('all-fail');
+      return best;
     });
   }
   /* ============ v641【K线缺日补齐·用户口径】============
@@ -422,18 +464,32 @@
         function (e) { if (!done) { done = true; clearTimeout(t); reject(e); } });
     });
   }
-  function remoteBreadth() {
+  /* v790：全收各源 + dates 末日期取最大仲裁（原纯竞速谁先到用谁，v641 只修了 breadth）；
+   * round 可选（diag 回填）。 */
+  function remoteBreadth(round) {
     var t = Date.now();
-    return Promise.all(REMOTE_B.map(function (u) {
-      return loadJSONTimeout(u + (u.indexOf('?') >= 0 ? '&' : '?') + 't=' + t)
-        .then(function (d) { if (!d || !d.dates || !d.dates.length) throw new Error('empty'); return d; })
-        .catch(function () { return null; });
+    var srcs = remoteSources('B');
+    var stats = [];
+    return Promise.all(srcs.map(function (s, i) {
+      var t0 = Date.now();
+      var u = s.name === 'proxy' ? s.url : (s.url + (s.url.indexOf('?') >= 0 ? '&' : '?') + 't=' + t);
+      return loadJSONTimeout(u, 10000)
+        .then(function (d) {
+          if (!d || !d.dates || !d.dates.length) throw new Error('empty');
+          stats[i] = { src: s.name, ms: Date.now() - t0, last: d.dates[d.dates.length - 1], ok: true };
+          return d;
+        })
+        .catch(function (e) {
+          stats[i] = { src: s.name, ms: Date.now() - t0, ok: false, err: String((e && e.message) || e).slice(0, 40) };
+          return null;
+        });
     })).then(function (arr) {
       var best = null;
       for (var i = 0; i < arr.length; i++) {
         var d = arr[i]; if (!d) continue;
         if (!best || d.dates[d.dates.length - 1] > best.dates[best.dates.length - 1]) best = d;
       }
+      if (round) round.breadth = { srcs: stats, best: best ? best.dates[best.dates.length - 1] : null, ms: Date.now() - t };
       return best;
     });
   }
@@ -506,13 +562,15 @@
     }
 
     function tick() {
-      remoteBreadth().then(function (b) {
+      var round = { ts: Date.now() };
+      diagPush(round);
+      remoteBreadth(round).then(function (b) {
         if (b) {
           applyNewBreadth(b);
           if (hasToday()) stopPoll();              // 拿到今天数据 → 停
         }
       }).catch(function () {});
-      loadRemoteS().then(function (k) { applyNewSse(k); }).catch(function () {});
+      loadRemoteS(round).then(function (k) { applyNewSse(k); }).catch(function () {});
     }
 
     function startPoll() {
