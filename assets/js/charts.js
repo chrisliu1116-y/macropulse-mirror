@@ -256,7 +256,10 @@
       return chart;
     }
 
-    /* v204：主图 / 副图时间范围双向同步 —— 缩放、平移谁动都把另一边拉齐 */
+    /* v204 / v792：时间范围单向主控同步（仅 mainChart → volChart）。
+     * 副图手势早已禁用（handleScroll/handleScale:false）；旧实现双向 wire，
+     * 副图 fitContent 后会把更宽/错位的 range 反向推回主图（常规分时偶发
+     * 右侧留白的竞态来源）。现在只订阅主图，副图永远跟随主图。 */
     _syncTime() {
       const a = this.chart, b = this.volChart;
       if (!a || !b) return;
@@ -276,7 +279,36 @@
       };
       try {
         const h1 = wire(a, b); a.timeScale().subscribeVisibleLogicalRangeChange(h1); this._unsync.push([a, h1]);
-        const h2 = wire(b, a); b.timeScale().subscribeVisibleLogicalRangeChange(h2); this._unsync.push([b, h2]);
+      } catch (e) {}
+    }
+
+    /* v792：主图完成 fitContent / setVisibleLogicalRange 后，把主图当前可见范围
+     * 单向写给副图（不再让副图自己 fitContent 把范围回推主图）。 */
+    _syncVolRange() {
+      try {
+        if (!this.chart || !this.volChart) return;
+        const r = this.chart.timeScale().getVisibleLogicalRange();
+        if (r) this.volChart.timeScale().setVisibleLogicalRange(r);
+        this._diagMin();
+      } catch (e) {}
+    }
+
+    /* v792：只读诊断快照（无头验证用）：主/副图点数、可见逻辑范围、延展态。 */
+    _diagMin() {
+      try {
+        const ms = this._mainSeries, vs = this._volSeries;
+        const mainN = (ms && typeof ms.data === 'function') ? ms.data().length : 0;
+        const volN = (vs && typeof vs.data === 'function') ? vs.data().length : 0;
+        const r = this.chart ? this.chart.timeScale().getVisibleLogicalRange() : null;
+        const vr = this.volChart ? this.volChart.timeScale().getVisibleLogicalRange() : null;
+        w.__mpMinDiag = {
+          key: this.key, mode: this.mode, t: Date.now(),
+          mainPtsN: this._minPts ? this._minPts.length : 0,
+          mainN: mainN, volN: volN,
+          extAvailable: this.extAvailable === true, showExt: !!this.showExt,
+          range: r ? { from: Math.round(r.from * 100) / 100, to: Math.round(r.to * 100) / 100 } : null,
+          volRange: vr ? { from: Math.round(vr.from * 100) / 100, to: Math.round(vr.to * 100) / 100 } : null
+        };
       } catch (e) {}
     }
 
@@ -486,7 +518,7 @@
       if (this._extView) {
         try {
           this.chart.timeScale().fitContent();
-          if (this.volChart) this.volChart.timeScale().fitContent();
+          this._syncVolRange();
         } catch (e) {}
         return;
       }
@@ -512,7 +544,7 @@
         if (!(keepUserZoom && this._pinTo != null)) {
           try {
             this.chart.timeScale().fitContent();
-            if (this.volChart) this.volChart.timeScale().fitContent();
+            this._syncVolRange();
           } catch (e) {}
           this._pinTo = m.n - 1;
         }
@@ -530,10 +562,7 @@
             try {
               this.chart.timeScale().applyOptions({ barSpacing: 0.8 });
               this.chart.timeScale().setVisibleLogicalRange({ from: -1, to: _to });
-              if (this.volChart) {
-                this.volChart.timeScale().applyOptions({ barSpacing: 0.8 });
-                this.volChart.timeScale().setVisibleLogicalRange({ from: -1, to: _to });
-              }
+              this._syncVolRange();
             } catch (e2) {}
           };
           (w.requestAnimationFrame ? w.requestAnimationFrame(_req) : setTimeout(_req, 0));
@@ -551,7 +580,7 @@
         }
         const range = { from: -1, to: to };
         this.chart.timeScale().setVisibleLogicalRange(range);
-        if (this.volChart) this.volChart.timeScale().setVisibleLogicalRange(range);
+        this._syncVolRange();
         const rr = this.chart.timeScale().getVisibleLogicalRange();
         this._pinTo = rr ? rr.to : to;
       } catch (e) {}
@@ -736,7 +765,7 @@
       if (forceFit) {
         try {
           this.chart.timeScale().fitContent();
-          if (this.volChart) this.volChart.timeScale().fitContent();
+          this._syncVolRange();
           this._pinTo = this._minPts ? this._minPts.length - 1 : null;
           return;
         } catch (e) { /* 失败落回 _pinMin */ }
@@ -967,11 +996,21 @@
       if (this._paneSep && this._paneSep.parentNode) this._paneSep.parentNode.removeChild(this._paneSep);
       this._paneSep = null;
 
+      /* v792【主副图点集统一】分段判定提前到副图构建之前：
+       * 常规分时（!useExt）只画 regPts；延展态（useExt）才用全量 pts。
+       * 成交量/额、均价线与主图价格共用同一 shownPts，避免点数错位把轴撑出空白。 */
+      const _hasSeg = pts.some(p => p.seg);
+      const _hasExtPts = pts.some(p => p.seg === 'pre' || p.seg === 'post');
+      const _extAvail = !!(isMin && data && data.ext && _hasExtPts);
+      const _useExt = !!(isMin && this.showExt && _extAvail);
+      const _regPts = _hasSeg ? pts.filter(p => p.seg === 'reg') : pts;
+      const _shownPts = (isMin && _hasSeg && !_useExt && _regPts.length > 0) ? _regPts : pts;
+
       // ---------- 副图一：成交额优先，其次成交量，都没有就不画 ----------
       /* 用户口径：有成交额就显示成交额（AMO，单位亿/万），没有成交额退回成交量（VOL），
        * 两者都没有就别占地方（主图自己铺满）。 */
-      const hasAmt = pts.some(p => (p.amount || 0) > 0);
-      const hasVol = pts.some(p => (p.volume || 0) > 0);
+      const hasAmt = _shownPts.some(p => (p.amount || 0) > 0);
+      const hasVol = _shownPts.some(p => (p.volume || 0) > 0);
       const useAmt = hasAmt;
       const hasSub = useAmt || hasVol;
       /* v205：提到顶层 —— 顶部信息行也用同一个格式显示成交额/成交量
@@ -1001,13 +1040,13 @@
           lastValueVisible: false,
           priceLineVisible: false
         });
-        volSeries.setData(pts.map(p => ({
+        volSeries.setData(_shownPts.map(p => ({
           time: p.time,
           value: useAmt ? (p.amount || 0) : (p.volume || 0),
           color: (p.close >= p.open) ? 'rgba(246,70,93,0.42)' : 'rgba(14,203,129,0.42)'
         })));
         this._volSeries = volSeries;
-        this._volDataMap = new Map(pts.map(p => [p.time, useAmt ? (p.amount || 0) : (p.volume || 0)]));
+        this._volDataMap = new Map(_shownPts.map(p => [p.time, useAmt ? (p.amount || 0) : (p.volume || 0)]));
         /* 主图十字光标带动副图垂直线（单向；副图手势已禁用） */
         try {
           const self3 = this;
@@ -1040,11 +1079,13 @@
       /* v231：活线要用的两个值从 isMin 块里带出来（mainPts/hasSeg 都是块内 const） */
       let liveArr = null, liveHasSeg = false;
       if (isMin) {
-        const hasSeg = pts.some(p => p.seg);
+        const hasSeg = _hasSeg;
         /* 【盘后分时】用户口径：★默认点进去就是正常分时（和富途一样），
          * 另有一个「盘后分时」开关，打开了才把盘前 04:00–09:30 ET、
-         * 盘后 16:00–20:00 ET 的成交接上去，并分别上色。 */
-        useExt = !!this.showExt && !!data.ext;
+         * 盘后 16:00–20:00 ET 的成交接上去，并分别上色。
+         * v792：useExt 还要求「pts 真含 pre/post 点」（无延展数据的 OTC 标的
+         * 不切零轴、不亮按钮）。 */
+        useExt = _useExt;
         /* v236【盘前分时的 0% 基准】接了延展段之后，零轴必须是「最近一次常规收盘」
          * （regClose），不能再拿 preClose。preClose 是「上一交易日涨跌幅的分母」，
          * 比常规收盘早一天：美光现价 733.15 时 preClose=690（733.15 正是相对 690
@@ -1055,12 +1096,13 @@
         /* 把「这条序列到底有没有延展段」记在实例上，供 app.js 决定
          * 「盘后分时」开关要不要露出来。纳斯达克偶尔取数失败会回退东财
          * 常规时段（只有 reg 点），此时开关点下去没有任何变化 ——
-         * 用户看到的就是「盘后分时没加载出来」。 */
-        this.extAvailable = !!data.ext;
-        const regPts = hasSeg ? pts.filter(p => p.seg === 'reg') : pts;
+         * 用户看到的就是「盘后分时没加载出来」。
+         * v792：必须 data.ext 且实际有 pre/post 点才算（KXIAY 0 点 → false）。 */
+        this.extAvailable = _extAvail;
+        const regPts = _regPts;
         /* v319：不开延展段时只要存在常规点就只画常规段（哪怕刚开盘只有
          * 1~3 根）—— 不再把盘前点混进主图装成常规分时（11-13 22:33 SK海力士）。 */
-        view = (hasSeg && !useExt && regPts.length > 0) ? regPts : pts;
+        view = _shownPts;
         let mainPts = view;
         if (hasSeg && useExt) mainPts = regPts.length ? regPts : view;
         liveArr = mainPts; liveHasSeg = hasSeg;
@@ -1218,7 +1260,7 @@
          * 橙线（用户实测美元离岸人民币两条线并在一起），没有信息量。 */
         const _ua = U;   /* v293-bugfix：w.U 不存在（本模块是 U=w.UNIVERSE），上一版因此永远走 stock 兜底 */
         const _kind = _ua && this.key ? ((_ua.get(this.key) || {}).kind || '') : 'stock';
-        const avgPts = pts.filter(p => p.avg).map(p => ({ time: p.time, value: p.avg }));
+        const avgPts = _shownPts.filter(p => p.avg).map(p => ({ time: p.time, value: p.avg }));
         if (avgPts.length > 5 && _kind === 'stock') {
           const avgSeries = chart.addLineSeries({
             /* v288：均价线改橙色实线（目标详情页），与蓝色主线区分 */
@@ -1385,22 +1427,23 @@
       const prev = isMin ? (data.preClose || last.close) : pts[Math.max(0, pts.length - 2)].close;
       const byTime = new Map(pts.map(p => [p.time, p]));
 
-      /* 图上出现盘前/盘后段时，图例先标出这一段属于哪个时段，
-       * 再给「相对常规收盘」的盘后涨跌幅 —— 富途那儿的「盘后 +0.69%」就是这个口径，
-       * 和「全天 +5.85%（相对昨收）」不是一回事，两个都给才不歧义。 */
+      /* 图上出现盘前/盘后/夜盘段时，图例先标出这一段属于哪个时段，
+       * 再给「相对常规收盘」的涨跌幅 —— 与「全天 x%（相对昨收）」区分开。
+       * v792：夜盘点统一文案「夜盘 / 含夜盘」；未命中具体时段返回 ''（不再兜底
+       * 返回「含延展时段」制造假象）。 */
       const isNightPt = (p) => !!(p && p.seg === 'pre' && ((+p.etMin >= 1260) || (+p.etMin < 240)));
       const extTagText = (arr) => {
         const hasNight = arr.some(isNightPt);
         const hasPreDay = arr.some(p => p.seg === 'pre' && !isNightPt(p));
         const hasPost = arr.some(p => p.seg === 'post');
-        if (hasNight && hasPreDay && hasPost) return '含隔夜/盘前/盘后';
-        if (hasNight && hasPreDay) return '含隔夜/盘前';
-        if (hasNight && hasPost) return '含隔夜/盘后';
-        if (hasNight) return '含隔夜';
+        if (hasNight && hasPreDay && hasPost) return '含夜盘/盘前/盘后';
+        if (hasNight && hasPreDay) return '含夜盘/盘前';
+        if (hasNight && hasPost) return '含夜盘/盘后';
+        if (hasNight) return '含夜盘';
         if (hasPreDay && hasPost) return '含盘前盘后';
         if (hasPreDay) return '含盘前';
         if (hasPost) return '含盘后';
-        return '含延展时段';
+        return '';
       };
 
       const segChip = (p) => {
@@ -1412,7 +1455,7 @@
           const basePre = regClose || prev;
           const v = basePre ? (p.close - basePre) / basePre * 100 : null;
           const _night = isNightPt(p);
-          return `<span class="lg-item lg-pre">${_night ? '隔夜' : '盘前'}${v != null ? ' ' + (v >= 0 ? '+' : '') + v.toFixed(2) + '%' : ''}</span>`;
+          return `<span class="lg-item lg-pre">${_night ? '夜盘' : '盘前'}${v != null ? ' ' + (v >= 0 ? '+' : '') + v.toFixed(2) + '%' : ''}</span>`;
         }
         if (p.seg === 'post') {
           /* v62：韩股（KRX 시간외단일가）/ 台股（盤後定盤）的盘后是**定盘单一价**，
@@ -1473,7 +1516,7 @@
              * 延展时段的涨跌口径由上面的「盘前 / 盘后 x%」负责，这里不再重复且不冲突。 */
             ((p.seg && p.seg !== 'reg') ? '' :
               `<span class="lg-item ${cls}" title="相对昨收 ${priceFmt(prev)}">全天 ${chg >= 0 ? '+' : ''}${pct.toFixed(2)}%</span>`) +
-            (useExt ? `<span class="lg-item lg-ext" title="这条曲线把延展时段接进来了（美股：盘前 04:00–09:30 ET / 盘后 16:00–20:00 ET；韩股：收盘定价 15:40–16:00 + Nextrade 애프터마켓 16:00–20:00）">${extTagText(pts)}</span>` : '') +
+            (useExt && extTagText(pts) ? `<span class="lg-item lg-ext" title="这条曲线把延展时段接进来了（美股：夜盘 21:00–次日 04:00 ET / 盘前 04:00–09:30 ET / 盘后 16:00–20:00 ET；韩股：收盘定价 15:40–16:00 + Nextrade 애프터마켓 16:00–20:00）">${extTagText(pts)}</span>` : '') +
             amtTag(p) +
             (srcName ? `<span class="lg-item lg-src" title="分时数据源：${(!useExt && regSrcName) ? regSrcName : srcName}">${(!useExt && regSrcName) ? regSrcName : srcName}</span>` : '');
         } else {
@@ -1546,6 +1589,7 @@
        * 这时交给 fitContent 铺满全部点，两段都完整可见。 */
       this._extView = !!(isMin && useExt);
       if (isMin) this._pinMin(this._minPts, this._minKey, false);
+      if (isMin) { try { this._diagMin(); } catch (e) { } }
       /* v331：分时图标出「开盘 / 收盘」边界（北京时间）。用户看到右侧留白
        * 但没有刻度文字，会误判「最右不是收盘位置」——有了这两个角标，
        * 一眼能确认整段就是今天开盘→收盘，右侧空白就是还没走完的时段。 */
