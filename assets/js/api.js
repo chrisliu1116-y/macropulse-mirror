@@ -262,7 +262,7 @@
     });
   }
 
-  async function emHistJSON(pathQuery, ttl) {
+  async function emHistJSON(pathQuery, ttl, bgOpt) {
     if (EM_QUIET) throw new Error('em quiet (IP cooldown)');
     /* v366【历史接口失败熔断】2026-11-15 22:1x 实测（本机宽带出口）：
      * 东财对 clist / trends2 / kline 三类「批量取数」接口直接 RemoteDisconnected
@@ -277,7 +277,8 @@
         + Math.ceil((status.emHistCool - Date.now()) / 1000) + 's (IP 限流，稍后自动重试)');
     }
     const errs = [];
-    const _bg = isBg();
+    /* v793：后台标记支持显式参数（opts.bg）——不再依赖全局 _bgDepth 竞态 */
+    const _bg = (bgOpt != null) ? !!bgOpt : isBg();
     for (const host of EM_HIS_HOSTS) {
       await emHistSlot(_bg);       // v367 全局限速；v368 前台插队、后台排队
       try {
@@ -558,7 +559,7 @@
     return pts.every(p => p.close > 0 && p.low > 0 && p.high > 0);
   }
 
-  async function emTrend(secid, ndays) {
+  async function emTrend(secid, ndays, bgOpt) {
     /* 【v714 根治·美股盘中缩列图铺满】参数对照实验（2026-12-10 01:57 经 pages 网关实测）：
      *   iscr=0&iscca=0（原写法） → 美股 105.NVDA/MU/AMD 返回「上一交易日整场 391 根」
      *   只 iscr=0 / 只 iscca=0 / 都不带 → 返回「今日盘中」208~209 根
@@ -568,7 +569,7 @@
      * 去掉 iscca=0：A 股/港股/指数实测无副作用（恒指原参还会被截断成 151 根，去后完整 331 根）。 */
     const q = `${EM_TREND_PATH}?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8`
       + `&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays || 1}&iscr=0`;
-    const d = await emHistJSON(q, 15000);
+    const d = await emHistJSON(q, 15000, bgOpt);
     const data = (d && d.data) || {};
     const rows = data.trends || [];
     const pts = rows.map(r => {
@@ -1947,9 +1948,12 @@
       const hmFmt = fmtOf('en-GB', 'America/New_York', { hour: '2-digit', minute: '2-digit', hour12: false });
       const nowD = (nowEtMin == null || !isFinite(+nowEtMin)) ? new Date() : null;
       if (!today && nowD) today = dayFmt.format(nowD);
+      /* v793：部分旧安卓 WebView ICU 会把 00:00–00:59 格式化成 "24:xx" → 小时 24 归一为 0，
+       * 否则 24*60+xx 落到 1440+ 被当隔夜/剔除（夜盘丢段）。 */
+      const _hh24 = (h) => { const x = +h; return x === 24 ? 0 : x; };
       if (nowEtMin == null || !isFinite(+nowEtMin)) {
         const hmN = hmFmt.format(nowD);
-        nowEtMin = (+hmN.slice(0, 2)) * 60 + (+hmN.slice(3, 5));
+        nowEtMin = _hh24(hmN.slice(0, 2)) * 60 + (+hmN.slice(3, 5));
       }
       nowEtMin = +nowEtMin;
       const byDay = new Map();
@@ -1960,7 +1964,7 @@
         const dt = new Date(ms);
         const day = dayFmt.format(dt);
         const hm = hmFmt.format(dt);
-        const etMin = (+hm.slice(0, 2)) * 60 + (+hm.slice(3, 5));
+        const etMin = _hh24(hm.slice(0, 2)) * 60 + (+hm.slice(3, 5));
         let slot = '';
         if (etMin >= 1260) slot = 'nightEve';                      /* 21:00–23:59 ET */
         else if (etMin < 240) slot = 'nightMorn';                  /* 00:00–03:59 ET */
@@ -2035,7 +2039,8 @@
     const _nowD = new Date();
     const today = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(_nowD);
     const _hmN = fmtOf('en-GB', 'America/New_York', { hour: '2-digit', minute: '2-digit', hour12: false }).format(_nowD);
-    const _nowEtMin = (+_hmN.slice(0, 2)) * 60 + (+_hmN.slice(3, 5));
+    const _hhN = (+_hmN.slice(0, 2) === 24) ? 0 : (+_hmN.slice(0, 2));   /* v793：24:xx → 00:xx */
+    const _nowEtMin = _hhN * 60 + (+_hmN.slice(3, 5));
     const sgm = cnbcUsSegments(bars, today, _nowEtMin);
     if (!sgm || sgm.pts.length < 2) throw new Error('cnbc-us no session');
     let preClose = sgm.prevClose;
@@ -2047,6 +2052,15 @@
      * 不亮「盘前/盘后/夜盘分时」按钮、不切零轴）。 */
     const out = { points: sgm.pts, preClose: preClose || sgm.regClose, regClose: sgm.regClose,
       ext: !!sgm.ext, src: 'cnbc', regSrc: 'cnbc' };
+    /* v793【夜盘能力补记】返回点集里含夜盘点（21:00–23:59 / 00:00–03:59 ET）且 key 非空
+     * → 标记该品种有夜盘成交能力。避免不进列表（ensureUsNightCaps 没扫到）、直接从
+     * 搜索/快讯进详情时按钮误显示成「盘后分时」。 */
+    try {
+      if (key && sgm.pts.some(p => p.seg === 'pre' && (+p.etMin >= 1260 || +p.etMin < 240))
+          && w.Session && w.Session.markUsNightCap) {
+        w.Session.markUsNightCap(key);
+      }
+    } catch (eNc) { /* 标记失败不影响分时返回 */ }
     usMinCache.set(ck, { t: Date.now(), d: out });
     return out;
   }
@@ -2339,12 +2353,11 @@
   function emFirstMinKey(key, a) {
     if (!emFirstKey(key, a)) return false;
     if (a.grp === 'us') return false;
-    if (a.grp === 'usstock') {
-      try {
-        const j = w.Session.judge(a.sess || 'us', new Date());
-        return j.phase === 'regular';
-      } catch (e) { return false; }
-    }
+    /* v793【usstock 永久排除东财分时】v378 曾按时段放行 usstock（regular→东财），
+     * 导致盘中 31 只美股个股缩略图撞东财/走残缺后台链；且即便东财通，无 seg 的
+     * 序列也会被 app.js v791 守门闸拒画。现与 us 指数一致直接 false：
+     * 所有时段（盘中/盘前/盘后/夜盘/休市）统一走带 seg 的 cnbcUsMinutes（主链）。 */
+    if (a.grp === 'usstock') return false;
     return true;
   }
 
@@ -5074,8 +5087,11 @@
     return out;
   }
 
-  async function intradayRaw(key) {
+  async function intradayRaw(key, opts) {
     const a = U.get(key);
+    /* v793：显式后台标记（opts.bg）优先；未传时回退全局 isBg() 兼容旧调用方。
+     * 同一请求内只算一次并向下透传，避免并发期间全局深度被其他请求污染。 */
+    const bgCall = (opts && opts.bg != null) ? !!opts.bg : isBg();
     /* v353【分时第一优先】白名单且非美股（保盘前盘后延展段）。
      * v354：硬闸 4s → **2.5s**（用户要求防卡顿）；东财返回空数组 / 0 点
      * （美债/外汇个别接口会回 0 点）或超时，立即无缝回落原链：
@@ -5098,73 +5114,66 @@
        * 所有源集体超时（「有时候能出有时候出不来」「两网络都加载中」）。
        * 后台（缩略图预热）只走 东财→腾讯 串行、失败即止（占位 12s 补拉自愈）；
        * 只有用户主动点开详情页（前台）才 4 源竞速。 */
-      if (isBg()) {
-        /* v580：后台缩略图同样按已开盘分钟数放宽门槛，早盘短序列不再整批落缓存 */
+      if (bgCall) {
+        /* v793【后台缩略图复用主链·串行防风暴】保留「后台串行、不 4 路并发竞速」初衷，
+         * 但不再是一条残缺旧链：东财→腾讯→同花顺→新浪 串行试完后**直接向下穿透**
+         * 到 directKind 主链（sinafut 期指/国债期货、sinag 黄金、cnbc 美债、sinafx 外汇）
+         * 与 catch 里的 yahooBars 兜底（港股/亚太指数/美元指数），与详情同源同数据。
+         * 删除旧版 rate/fx 零散特例与 return failedRes('bg sources fail') 早退。 */
         const _bgMb15 = minBarsForSession(a, 15, 4);
         const _bgMb30 = minBarsForSession(a, 30, 5);
+        /* ① 东财 trends2（1.2s 硬闸 + 原校验：点数/去重/新鲜度） */
         try {
           const et = await Promise.race([
-            emTrend(a.secid, 1),
+            emTrend(a.secid, 1, true),
             new Promise((_, rej) => setTimeout(() => rej(new Error('em min timeout')), 1200))
           ]);
           let ep = (et && et.points) || [];
           if (ep.length >= _bgMb15) {
             ep = trimToLatestSession(ep, a);
             const uniq = new Set(ep.map(p => p.close));
-            /* 【v740 新鲜度闸】盘中末点滞后 >20min = 源在发陈旧骨架，视同失败
-             * 落腾讯，不再把「停在过去」的截断线画成缩略图（01:41 实测 SOX/DJI
-             * 只有 10% 宽、SPX/NDX 却是 26% 正常宽——同屏进度不一的根因）。 */
+            /* 【v740 新鲜度闸】盘中末点滞后 >20min = 源在发陈旧骨架，视同失败落主链 */
             const _lag = liveLagMin(a, ep);
             if (ep.length >= _bgMb30 && uniq.size > 3 && _lag <= 25) {
               return { points: ep, preClose: et.preClose || ep[0].close, synthetic: false, src: 'em' };
             }
           }
         } catch (eBg) { /* 东财失败落腾讯 */ }
+        /* ② A股/港股：腾讯分钟串行（txMinute → txMkMinute）；A股再补同花顺 → 新浪 */
+        const _sessBg = a.sess === 'hk' || a.grp === 'hkstock' ? 'hk' : 'cn';
         const tcBg = txStockCode(key);
         if (tcBg) {
-          try {
-            const r = await txMinute(tcBg, a.sess === 'hk' || a.grp === 'hkstock' ? 'hk' : 'cn');
-            if (r && r.points.length >= _bgMb30) {
-              return { points: r.points, preClose: r.prev || (cachedQuote(key) || {}).prev || r.points[0].close,
-                synthetic: false, src: 'tencent' };
-            }
-          } catch (eBg2) { /* 后台失败即止 */ }
+          let rB = null;
+          try { rB = await txMinute(tcBg, _sessBg); } catch (eBg2) { rB = null; }
+          if (!rB || !rB.points || rB.points.length < _bgMb30) {
+            try { rB = await txMkMinute(tcBg, _sessBg); } catch (eBg3) { rB = null; }
+          }
+          if (rB && rB.points && rB.points.length >= _bgMb30) {
+            return { points: rB.points, preClose: rB.prev || (cachedQuote(key) || {}).prev || rB.points[0].close,
+              synthetic: false, src: (rB && rB.srcTag) ? rB.srcTag : 'tencent' };
+          }
         }
-        /* v586【缩略图与详情同源】美债/外汇等 rate 组：东财 trends2 是填充序列
-         * （末端与上一条报价拼出竖线），腾讯无对应代码 → 后台链失败 → 缩略图落
-         * readMinCache 显示旧线（用户 11-25 20:26 截图：详情分时正确、列表缩略图
-         * 却是一根上翘怪线）。前台竞速因为有 cnbc/同花顺而正确。后台补一次
-         * cnbcIntraday（与主链同源、45s 内存缓存、不是重复请求风暴），让缩略图
-         * 与详情用同一条数据。只在前面都失败时走，正常情况零额外请求。 */
-        if (a && a.grp === 'rate') {
+        if (_sessBg === 'cn') {
           try {
-            /* v788：相位动态——盘中(regular)选今日场（v598「最长段」在 v784 美债改
-             * 23h 场次后必选昨日整场 1228 根 → 撞新鲜度闸 stale），收盘才保留上一场。 */
-            const cb = await cnbcIntraday(a.cnbc || key,
-              !!(w.Session && w.Session.state && (w.Session.state(key) || {}).phase === 'regular'));
-            const cbPts = (cb && cb.points) || [];
-            if (cbPts.length >= 15) {
-              return { points: cbPts,
-                preClose: sanePrev(key, (cachedQuote(key) || {}).prev, cbPts[cbPts.length - 1].close) || cbPts[0].close,
-                synthetic: false, src: 'cnbc' };
+            const th = await thsMinute(key);
+            if (th && th.points && th.points.length >= minBarsForSession(a, 20, 4)) {
+              return { points: th.points, preClose: th.preClose, synthetic: false, src: 'ths' };
             }
-          } catch (eCnbcBg) { /* 落失败，如实显示 */ }
+          } catch (eBgTh) { /* 串行补新浪 */ }
+          if (tcBg) {
+            try {
+              const rs = await sinaCnMinute(tcBg, 5);
+              if (rs && rs.points && rs.points.length >= _bgMb30) {
+                return { points: rs.points, preClose: rs.prev || (cachedQuote(key) || {}).prev || rs.points[0].close,
+                  synthetic: false, src: (rs && rs.srcTag) ? rs.srcTag : 'sina' };
+              }
+            } catch (eBgSina) { /* 穿透到主链 */ }
+          }
         }
-        /* v782：外汇 fx 组东财/腾讯都无分时代码（txStockCode 对 fx 返回 null），
-         * 补新浪 NewForexService.getMinKLine 兜底，修复 USDCNH 缩略图缺失。 */
-        if (a && a.grp === 'fx') {
-          try {
-            const sf = await sinaFxMin(key, a);
-            if (sf && sf.points.length >= 15) {
-              return { points: sf.points,
-                preClose: (cachedQuote(key) || {}).prev || sf.points[0].close,
-                synthetic: false, src: 'sina' };
-            }
-          } catch (eSinaFxBg) { /* 落失败，如实显示 */ }
-        }
-        return failedRes('bg sources fail');
-      }
-      const _racers = [];
+        /* ③ 以上未命中 → 不早退，直接落到下方 directKind 主链 + yahooBars 兜底
+         *    （_emMinTried 已置 true，主链不会再重复请求东财）。 */
+      } else {
+        const _racers = [];
       /* v580：动态门槛随已开盘分钟数增长，早盘短序列不再被误判为失败 */
       const _mb15 = () => minBarsForSession(a, 15, 4);
       const _mb30 = () => minBarsForSession(a, 30, 5);
@@ -5230,10 +5239,11 @@
           throw new Error('sinafx fail');
         })().catch(() => { throw new Error('sinafx fail'); }));
       }
-      try {
-        const win = await _firstSuccess(_racers);
-        if (win && win.points && win.points.length) return win;
-      } catch (eAny) { /* 全挂 → 落 Yahoo */ }
+        try {
+          const win = await _firstSuccess(_racers);
+          if (win && win.points && win.points.length) return win;
+        } catch (eAny) { /* 全挂 → 落 Yahoo */ }
+      }
     }
     /* v345：新浪外盘分钟线返回的是**原始报价单位**（铜是美分/磅 6xx），
      * a.pxScale 原本只在 sinaFut() 里应用，但 RT_OVERRIDE / sinafut 这两条
@@ -5947,7 +5957,7 @@
                note: sparse ? 'snapshot fallback (sparse, v752)' : 'snapshot fallback (v752)' };
     } catch (e) { return null; }
   }
-  function writeMinCache(key, r) {
+  function writeMinCache(key, r, bgOpt) {
     try {
       if (!w.localStorage || !r || r.failed || r.synthetic || !r.points || r.points.length < 15) return;
       /* src=cache 自身不回写，避免缓存链无限自我延续 */
@@ -5997,7 +6007,8 @@
       const _doWrite = () => { try { localStorage.setItem(minCacheKey(key), _payload); } catch (eW2) {} };
       /* v785 P1-5：后台批量缩略图回调（isBg）期间连续几十次同步 setItem 是切行情页
        * 卡顿源——改用 rIC / setTimeout 分批让出主线程；前台单条仍同步（保证详情秒读）。 */
-      if (isBg()) {
+      const _bgW = (bgOpt != null) ? !!bgOpt : isBg();
+      if (_bgW) {
         try {
           if (w.requestIdleCallback) w.requestIdleCallback(_doWrite, { timeout: 2000 });
           else setTimeout(_doWrite, 0);
@@ -6007,7 +6018,7 @@
       }
     } catch (e) { /* 存储不可用（隐私模式/配额）不影响主链路 */ }
   }
-  async function intraday(key) {
+  async function intraday(key, opts) {
     /* v656【休市优先缓存·秒进】用户 12-04 口径：收盘后有上一交易日完整分时，
      * 优先用本地缓存（秒进，不用等 1-2 秒网络）；盘中绝不用缓存（看不到最新
      * →误导），盘中一律走实时。判定集中在 API 层，详情分时与缩略图共用同一份
@@ -6033,7 +6044,7 @@
     let r;
     try {
       const _raw = await Promise.race([
-        intradayRaw(key),
+        intradayRaw(key, opts),
         new Promise((_, rej) => setTimeout(() => rej(new Error('intraday timeout 5s')), 5000))
       ]);
       r = finalize(await withLiveTip(key, _raw), 'intraday');
