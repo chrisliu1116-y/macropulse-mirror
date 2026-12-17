@@ -1928,12 +1928,30 @@
    *   today === regDay（盘中/盘后）  → today 的 pre + reg + post
    * time 统一站内口径 floor((ms + 8h)/60s)*60（北京墙上时间装进 UTC）。
    * 返回 { points, preClose, regClose, ext:true, src:'cnbc' }。 */
-  function cnbcUsSegments(bars, today) {
+  /* v792【五槽分类 + 按时段精确组装 + 夜盘】21:00–23:59 ET → nightEve（当日），
+   * 00:00–03:59 ET → nightMorn（当日）；两者 seg 均记 'pre' 但 etMin 保留真值供
+   * charts.js isNightPt 区分「夜盘 / 盘前 / 盘后」。20:00–20:59 ET 清算窗口剔除。
+   * 组装（nowEtMin=当前美东分钟；wd 由 today 推当前美东星期；周末强制回看）：
+   *   夜盘（周日21:00–周四23:59 / 周一至周五00:00–03:59，非周五晚/周六全天）：
+   *     nowEtMin >= 1260 → regDay.reg + today.nightEve
+   *     nowEtMin <  240  → regDay.reg + prevDay(today).nightEve + today.nightMorn
+   *   盘前 240≤nowEtMin<570  → regDay.reg + today.pre（仅 04:00–09:30）
+   *   盘中 570≤nowEtMin<960  → today.reg（尚无则 regDay.reg）
+   *   盘后/清算/休市回看      → regDay.reg + regDay.post
+   * ext = 实际输出点集是否含 pre/post（OTC ADR 如 KXIAY 无延展数据 → false）。 */
+  function cnbcUsSegments(bars, today, nowEtMin) {
     try {
       const arr = Array.isArray(bars) ? bars : [];
       if (!arr.length) return null;
       const dayFmt = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' });
       const hmFmt = fmtOf('en-GB', 'America/New_York', { hour: '2-digit', minute: '2-digit', hour12: false });
+      const nowD = (nowEtMin == null || !isFinite(+nowEtMin)) ? new Date() : null;
+      if (!today && nowD) today = dayFmt.format(nowD);
+      if (nowEtMin == null || !isFinite(+nowEtMin)) {
+        const hmN = hmFmt.format(nowD);
+        nowEtMin = (+hmN.slice(0, 2)) * 60 + (+hmN.slice(3, 5));
+      }
+      nowEtMin = +nowEtMin;
       const byDay = new Map();
       for (const b of arr) {
         const ms = +((b && b.tradeTimeinMills) || 0);
@@ -1943,14 +1961,17 @@
         const day = dayFmt.format(dt);
         const hm = hmFmt.format(dt);
         const etMin = (+hm.slice(0, 2)) * 60 + (+hm.slice(3, 5));
-        let seg = '';
-        if (etMin >= 240 && etMin < 570) seg = 'pre';
-        else if (etMin >= 570 && etMin < 960) seg = 'reg';
-        else if (etMin >= 960 && etMin < 1200) seg = 'post';
-        else continue;                        /* 隔夜点 20:00–04:00 ET 剔除 */
+        let slot = '';
+        if (etMin >= 1260) slot = 'nightEve';                      /* 21:00–23:59 ET */
+        else if (etMin < 240) slot = 'nightMorn';                  /* 00:00–03:59 ET */
+        else if (etMin >= 240 && etMin < 570) slot = 'pre';        /* 04:00–09:30 ET */
+        else if (etMin >= 570 && etMin < 960) slot = 'reg';        /* 09:30–16:00 ET */
+        else if (etMin >= 960 && etMin < 1200) slot = 'post';      /* 16:00–20:00 ET */
+        else continue;                        /* 20:00–20:59 ET 清算窗口剔除 */
         let g = byDay.get(day);
-        if (!g) { g = { pre: [], reg: [], post: [] }; byDay.set(day, g); }
-        g[seg].push({
+        if (!g) { g = { pre: [], reg: [], post: [], nightEve: [], nightMorn: [] }; byDay.set(day, g); }
+        const seg = slot === 'reg' ? 'reg' : (slot === 'post' ? 'post' : 'pre');
+        g[slot].push({
           time: Math.floor((ms + 8 * 3600e3) / 60000) * 60,
           open: +(b.open || c), high: +(b.high || c), low: +(b.low || c), close: c,
           volume: +(b.volume || 0), seg: seg, etMin: etMin
@@ -1960,12 +1981,36 @@
       byDay.forEach((g, day) => { if (g.reg.length && day > regDay) regDay = day; });
       if (!regDay) return null;
       const g0 = byDay.get(regDay);
-      let pts;
-      if (String(today) > regDay) {
-        const gt = byDay.get(today);
+      const todayStr = String(today);
+      const gt = byDay.get(todayStr);
+      const wd = new Date(todayStr + 'T12:00:00Z').getUTCDay();   /* 0=周日 … 6=周六 */
+      const isNightWin = (wd === 0 && nowEtMin >= 1260)
+        || (wd >= 1 && wd <= 4 && (nowEtMin >= 1260 || nowEtMin < 240))
+        || (wd === 5 && nowEtMin < 240);
+      const prevDate = (ds) => { const d = new Date(ds + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); };
+      let pts = [];
+      let mode = '';
+      if (isNightWin) {
+        if (nowEtMin >= 1260) {
+          pts = g0.reg.concat(gt ? gt.nightEve : []);
+          mode = 'night-eve';
+        } else {
+          const gp = byDay.get(prevDate(todayStr));
+          pts = g0.reg.concat(gp ? gp.nightEve : [], gt ? gt.nightMorn : []);
+          mode = 'night-morn';
+        }
+      } else if (wd === 0 || wd === 6) {
+        pts = g0.reg.concat(g0.post);
+        mode = 'post';
+      } else if (nowEtMin >= 240 && nowEtMin < 570) {
         pts = g0.reg.concat(gt ? gt.pre : []);
+        mode = 'pre';
+      } else if (nowEtMin >= 570 && nowEtMin < 960) {
+        if (gt && gt.reg.length) { pts = gt.reg; mode = 'regular'; }
+        else { pts = g0.reg.concat(g0.post); mode = 'post'; }   /* 节假日无 reg → 回看上一交易日 */
       } else {
-        pts = g0.pre.concat(g0.reg, g0.post);
+        pts = g0.reg.concat(g0.post);
+        mode = 'post';
       }
       if (!pts.length) return null;
       pts.sort((x, y) => x.time - y.time);
@@ -1973,7 +2018,8 @@
       byDay.forEach((g, day) => { if (g.reg.length && day < regDay && day > prevDay) prevDay = day; });
       const prevClose = prevDay ? byDay.get(prevDay).reg[byDay.get(prevDay).reg.length - 1].close : 0;
       const regClose = g0.reg[g0.reg.length - 1].close;
-      return { pts: pts, regDay: regDay, regClose: regClose, prevClose: prevClose };
+      const hasExt = pts.some(p => p.seg === 'pre' || p.seg === 'post');
+      return { pts: pts, regDay: regDay, regClose: regClose, prevClose: prevClose, ext: hasExt, mode: mode };
     } catch (e) { return null; }
   }
   async function cnbcUsMinutes(sym, key) {
@@ -1986,16 +2032,21 @@
     const d = await cnbcJSON(url);
     const bars = ((d && d.barData) || {}).priceBars || [];
     if (!bars.length) throw new Error('cnbc-us no bars');
-    const today = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    const sgm = cnbcUsSegments(bars, today);
+    const _nowD = new Date();
+    const today = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(_nowD);
+    const _hmN = fmtOf('en-GB', 'America/New_York', { hour: '2-digit', minute: '2-digit', hour12: false }).format(_nowD);
+    const _nowEtMin = (+_hmN.slice(0, 2)) * 60 + (+_hmN.slice(3, 5));
+    const sgm = cnbcUsSegments(bars, today, _nowEtMin);
     if (!sgm || sgm.pts.length < 2) throw new Error('cnbc-us no session');
     let preClose = sgm.prevClose;
     if (!(preClose > 0)) {
       try { preClose = sanePrev(key, (cachedQuote(key) || {}).prev, sgm.regClose) || sgm.regClose; }
       catch (e) { preClose = sgm.regClose; }
     }
+    /* v792：ext 不再无条件 true —— 严格按实际输出点集判定（KXIAY 0 延展点 → false，
+     * 不亮「盘前/盘后/夜盘分时」按钮、不切零轴）。 */
     const out = { points: sgm.pts, preClose: preClose || sgm.regClose, regClose: sgm.regClose,
-      ext: true, src: 'cnbc', regSrc: 'cnbc' };
+      ext: !!sgm.ext, src: 'cnbc', regSrc: 'cnbc' };
     usMinCache.set(ck, { t: Date.now(), d: out });
     return out;
   }
@@ -2009,13 +2060,15 @@
       const last = pts[pts.length - 1];
       if (!last.seg || last.seg === 'reg') return null;
       if (expectSeg && last.seg !== expectSeg) return null;
+      /* v792：夜盘末点（21:00–23:59 / 00:00–03:59 ET）统一标 night:true（文案 夜盘） */
+      const night = !!(last.seg === 'pre' && (+last.etMin >= 1260 || +last.etMin < 240));
       /* v791b：盘前/盘后涨跌基准 = 最近一次常规收盘 regClose（regDay 的 reg 末点）；
        * c.preClose 是「上一场常规分时」自身的昨收，拿它算盘前会多算一天的涨幅
        * （实测 ASML 盘前 +8.03% 应为 +3.36%）。 */
       const base = c.regClose || c.preClose;
       if (!(base > 0) || !(last.close > 0)) return null;
       return {
-        phase: last.seg, night: false, price: last.close,
+        phase: last.seg, night: night, price: last.close,
         pct: (last.close - base) / base * 100, chg: last.close - base, base: base,
         prevClose: c.preClose,
         regularPct: c.preClose ? (base - c.preClose) / c.preClose * 100 : null,
