@@ -39,6 +39,47 @@ PORT = int(os.environ.get('PORT') or 8000)
 UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
       'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
 
+# v790【sse 数据分发加速】线上出口到 raw.githubusercontent.com 单次转发 6-20s
+# （实测 6.1s / 10.3s / 一次 >20s 超时），sse 前端 proxy 源客户端超时仅 10s/12s
+# ——冷请求必超时。这里对 raw.githubusercontent.com 上游响应加 20s 短 TTL 内存缓存 +
+# in-flight 合并：同一 target 并发只发一次上游，完成即写缓存，后续请求 0ms 命中。
+# 数据为交易日 15:01 日更，20s TTL 无新鲜度风险（日期仲裁仍在客户端做）。
+_RAW_CACHE = {}          # target -> (expire_ts, data_bytes, ctype)
+_RAW_INFLIGHT = {}       # target -> [Event, result_or_None]
+_RAW_LOCK = threading.Lock()
+_RAW_TTL = 20.0
+_RAW_DIAG = {'alive': False, 'loop_ts': 0.0, 'last': {}}
+
+
+def _raw_cached(target, fetch_fn):
+    now = time.time()
+    with _RAW_LOCK:
+        e = _RAW_CACHE.get(target)
+        if e and e[0] > now:
+            return e[1], e[2]
+        slot = _RAW_INFLIGHT.get(target)
+        owner = slot is None
+        if owner:
+            slot = _RAW_INFLIGHT[target] = [threading.Event(), None]
+    if not owner:
+        slot[0].wait(19)
+        r = slot[1]
+        if r is None:
+            raise RuntimeError('upstream in-flight failed')
+        return r
+    try:
+        r = fetch_fn()
+        with _RAW_LOCK:
+            _RAW_CACHE[target] = (time.time() + _RAW_TTL, r[0], r[1])
+            if len(_RAW_CACHE) > 32:
+                _RAW_CACHE.clear()
+        slot[1] = r
+        return r
+    finally:
+        with _RAW_LOCK:
+            _RAW_INFLIGHT.pop(target, None)
+        slot[0].set()
+
 
 def _b64d(s):
     """base64url 解码（前端 btoa 后把 +/ 换成 -_、去掉 =）。失败返回空串。"""
@@ -122,7 +163,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             ref = origin + '/'
         if ref:
             hdr['Referer'] = ref
-        try:
+        # v790b：线上出口到 raw.githubusercontent.com 限速（275KB/6-10s，1MB sse.json >20s
+        # 超时）。转发时请求 gzip（实测 breadth 275→59KB、sse 1.52MB→541KB，下行缩 2.8–4.7x），
+        # 下方已有 gzip 解压分支。
+        if host.endswith('raw.githubusercontent.com'):
+            hdr['Accept-Encoding'] = 'gzip'
+        def _fetch_upstream():
             req = urllib.request.Request(target, headers=hdr)
             with urllib.request.urlopen(req, timeout=20) as r:
                 data = r.read()
@@ -131,13 +177,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         data = gzip.decompress(data)
                     except Exception:
                         pass
-                self.send_response(200)
-                self.send_header('Content-Type', r.headers.get('Content-Type') or 'application/octet-stream')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                return data, (r.headers.get('Content-Type') or 'application/octet-stream')
+        try:
+            # v790：raw.githubusercontent.com（sse 数据真源）走 20s 短 TTL 缓存 + in-flight 合并
+            if host.endswith('raw.githubusercontent.com'):
+                data, ctype = _raw_cached(target, _fetch_upstream)
+            else:
+                data, ctype = _fetch_upstream()
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         except Exception as e:
             msg = ('proxy error: %s' % e).encode('utf-8', 'ignore')
             self.send_response(502)
@@ -233,6 +286,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return self._send_json(200, {'zh': zh})
 
     def do_GET(self):
+        if self.path.startswith('/_rawdiag'):
+            now = time.time()
+            with _RAW_LOCK:
+                ck = {k.split('/')[-1]: round(v[0] - now, 1) for k, v in _RAW_CACHE.items()}
+            return self._send_json(200, {
+                'alive': _RAW_DIAG['alive'],
+                'loop_age': round(now - _RAW_DIAG['loop_ts'], 1) if _RAW_DIAG['loop_ts'] else None,
+                'cache_ttl_left': ck,
+                'last': _RAW_DIAG['last'],
+            })
         if self.path.startswith('/__proxy'):
             return self._proxy()
         if self.path.startswith('/__trump'):
@@ -318,8 +381,48 @@ def _zhipu_translate(text):
     return str((ch.get('message') or {}).get('content') or '').strip()
 
 
+# v790b【raw 数据后台预热】线上出口到 raw.githubusercontent.com 限速（breadth 6–10s，
+# sse.json 1.5MB 冷拉 >20s 超时）。后台 daemon 线程持续把两份 sse 数据刷进 _RAW_CACHE，
+# 客户端经 /__proxy 永远 0ms 命中；刷新失败保留上一份缓存（300s TTL 兜底）。
+_RAW_URLS = [
+    'https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/breadth.json',
+    'https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/sse.json',
+]
+
+
+def _raw_fetch_direct(url, timeout=45):
+    hdr = {'User-Agent': UA, 'Accept': '*/*', 'Accept-Encoding': 'gzip', 'Accept-Language': 'zh-CN,zh;q=0.9'}
+    req = urllib.request.Request(url, headers=hdr)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+        if (r.headers.get('Content-Encoding') or '').lower() == 'gzip':
+            try:
+                data = gzip.decompress(data)
+            except Exception:
+                pass
+        return data, (r.headers.get('Content-Type') or 'application/octet-stream')
+
+
+def _raw_prefetch_loop():
+    _RAW_DIAG['alive'] = True
+    while True:
+        _RAW_DIAG['loop_ts'] = time.time()
+        for u in _RAW_URLS:
+            nm = u.split('/')[-1]
+            try:
+                r = _raw_fetch_direct(u)
+                with _RAW_LOCK:
+                    _RAW_CACHE[u] = (time.time() + 300.0, r[0], r[1])
+                _RAW_DIAG['last'][nm] = {'t': time.time(), 'ok': True, 'bytes': len(r[0])}
+            except Exception as e:
+                _RAW_DIAG['last'][nm] = {'t': time.time(), 'ok': False, 'err': str(e)[:80]}
+            time.sleep(2)
+        time.sleep(8)
+
+
 if __name__ == '__main__':
     threading.Thread(target=_trump_loop, daemon=True).start()
+    threading.Thread(target=_raw_prefetch_loop, daemon=True).start()
     with ThreadingServer(('0.0.0.0', PORT), Handler) as s:
         print('macro-pulse publish server on', PORT)
         s.serve_forever()
