@@ -4239,11 +4239,17 @@
     if (now - _sparkFailWinT0 > 60000) { _sparkFailWinT0 = now; _sparkFailWinN = 0; }
     return false;
   }
-  function sparkFailMark(k) {
+  /* v793：每 key 最近失败原因（供 SparkDbg 自检；cls=net/gate/src） */
+  const _mkSparkFailWhy = new Map();
+  function sparkFailMark(k, cls, errText) {
     const f = _mkSparkFail.get(k);
-    _mkSparkFail.set(k, { at: Date.now(), n: ((f && f.n) || 0) + 1 });
-    /* v759 P0w：失败窗口累加 + 触发熔断 */
     const now = Date.now();
+    const _cls = cls || 'src';
+    _mkSparkFail.set(k, { at: now, n: ((f && f.n) || 0) + 1 });
+    try { _mkSparkFailWhy.set(k, { at: now, cls: _cls, err: String(errText || '').slice(0, 120) }); } catch (eW) {}
+    /* v793【熔断口径收紧】仅网络/超时类异常计入 60s 全局熔断窗口；单一品种无数据
+     * （如 CN30Y empty）只记该品种自身退避冷却，不再拖累健康品种触发 90s 全局熔断。 */
+    if (_cls !== 'net') return;
     if (now - _sparkFailWinT0 > 60000) { _sparkFailWinT0 = now; _sparkFailWinN = 0; }
     _sparkFailWinN++;
     if (_sparkFailWinN > 60) _sparkMeltUntil = now + 90000;
@@ -4469,10 +4475,9 @@
     if (_sparkNetReady && !cooling && !held && !sparkMeltActive() && (vals === undefined || stale || _aged)) {
       _sparkStatInc('fetch');
       try {
-        /* v368：缩略图属「后台预热」，标记后走低优先级串行队列 —— 用户在
-         * 详情页点开的请求会插队，不会被这 80 多个预热请求堵住。 */
-        if (w.API && w.API.bgBegin) w.API.bgBegin();
-        const r = await w.API.intraday(k);
+        /* v793【消灭全局竞态】缩略图改用显式 opts.bg 透传后台标记，不再调用全局
+         * bgBegin/bgEnd —— 后台 4 并发期间用户点进详情的请求绝不会被误判成后台。 */
+        const r = await w.API.intraday(k, { bg: true });
         /* v286 防假数据硬闸：API 出口有 trusted() 就以它为唯一判据，
          * 缺失时回退到 failed/synthetic 标记；不可信结果一律不画缩略图。 */
         /* v624：daily 分时图的「缓存」在图例会诚实标注，但缩略图没有标签，
@@ -4487,10 +4492,11 @@
         if (!trustOk) {
           _sparkStatInc('fail');
           /* v759：失败三类归因——按 r.error 分类到 网/源/闸 */
+          let _clsF = 'src';
           try {
             const _err = String((r && r.error) || '').toLowerCase();
-            if (/timeout|超时|failed to fetch|http|403|proxy|代理|abort/i.test(_err)) _sparkStatInc('failNet');
-            else if (/stale|insane|退化|sane|snapshot/i.test(_err)) _sparkStatInc('failGate');
+            if (/timeout|超时|failed to fetch|http|403|proxy|代理|abort/i.test(_err)) { _sparkStatInc('failNet'); _clsF = 'net'; }
+            else if (/stale|insane|退化|sane|snapshot/i.test(_err)) { _sparkStatInc('failGate'); _clsF = 'gate'; }
             else _sparkStatInc('failSrc');
           } catch (eC) {}
           /* v624【缩略图永久停在昨天】v596 后 intraday 遇「数据源返回昨日整场」
@@ -4501,7 +4507,7 @@
            * 修：trustOk=false 时把 key 重新标 stale + 记失败退避，让下轮继续拉，
            * 直到数据源给出今天的真实分时。 */
           _mkSparkStale.add(k);
-          sparkFailMark(k);
+          sparkFailMark(k, _clsF, (r && r.error) || 'untrusted');
           return;
         }
         const allPts = (r && r.points) || [];
@@ -4513,7 +4519,7 @@
          * 一律拒画缩略图——脏曲线比空白更糟（v790 尽调 图3「缩略图都是错的」根因）。 */
         if ((U.get(k) || {}).grp === 'usstock' && !hasSeg) {
           _sparkStatInc('fail'); _sparkStatInc('failGate');
-          _mkSparkStale.add(k); sparkFailMark(k); return;
+          _mkSparkStale.add(k); sparkFailMark(k, 'gate', 'usstock no seg'); return;
         }
         const regPts = hasSeg ? allPts.filter(p => p.seg === 'reg') : allPts;
         let pts = (regPts.length > 3 ? regPts : allPts);
@@ -4545,7 +4551,7 @@
             _sparkStatInc('fail');
             _sparkStatInc('failGate');   // v759：退化=APP 闸拦截
             _mkSparkStale.add(k);
-            sparkFailMark(k);
+            sparkFailMark(k, 'gate', 'degenerate spark');
             return;
           }
           vals = nv;
@@ -4558,7 +4564,7 @@
           _mkSparkAt.set(k, Date.now());   // v636
           /* v752【P1c】缩略图链成功后写分时缓存，打通缩略图↔详情——半导体类
            * 「缩略图有图、详情缓存 miss」的结构性根因（此前 writeMinCache 只在详情出口调用）。 */
-          try { if (w.API && w.API.writeMinCache) w.API.writeMinCache(k, r); } catch (eW) { /* 写缓存失败不拦缩略图 */ }
+          try { if (w.API && w.API.writeMinCache) w.API.writeMinCache(k, r, true); } catch (eW) { /* 写缓存失败不拦缩略图 */ }
           scheduleSparkSnap();             // v738：尾随防抖，静默 3 秒后整批写盘
         } else if (vals === undefined) {
           _sparkStatInc('fail');
@@ -4566,10 +4572,15 @@
           /* v242：只记失败，不永久写 null。
            * 原来失败即 set(k,null)，之后 vals===undefined 不成立、stale 也不成立，
            * 这一行再也不会重试 —— 网络抖一下就永久空白（用户截图里的灰块）。 */
-          sparkFailMark(k);
+          sparkFailMark(k, 'src', 'points<4');
         }
-      } catch (e) { if (vals === undefined) { _sparkStatInc('fail'); _sparkStatInc('failSrc'); sparkFailMark(k); } }
-      finally { if (w.API && w.API.bgEnd) w.API.bgEnd(); }
+      } catch (e) {
+        if (vals === undefined) {
+          _sparkStatInc('fail');
+          _sparkStatInc('failNet');
+          sparkFailMark(k, 'net', (e && e.message) || 'exception');
+        }
+      }
     }
     if (!vals) return;
     paintSparkSlot(k, vals);
@@ -4593,10 +4604,15 @@
       const sn = store.get(SPARK_SNAP_KEY, null);
       if (sn) { snapAt = sn.at || 0; snapN = Object.keys(sn.data || {}).length; }
     } catch (e) {}
+    const failWhy = {};
+    try { _mkSparkFailWhy.forEach((v, kk) => { failWhy[kk] = { cls: v.cls, err: v.err, n: ((_mkSparkFail.get(kk) || {}).n) || 0 }; }); } catch (eFW) {}
     return {
       memVals: _mkSpark.size, memN: _mkSparkN.size, stale: _mkSparkStale.size,
       hold: [..._mkSparkHold.values()].filter(t => t > Date.now()).length,
       fail: _mkSparkFail.size,
+      failWinN: _sparkFailWinN,
+      melt: _sparkMeltUntil > Date.now(),
+      failWhy,
       snapAt: snapAt ? new Date(snapAt).toLocaleString('zh-CN', { hour12: false }) : null,
       snapN
     };
