@@ -4509,6 +4509,12 @@
          * 直接拿来算就会「点数 > 全天格数」→ 不补 → 缩略图走满。
          * 详情页分时默认也只画常规段，这里保持一致。 */
         const hasSeg = allPts.some(p => p.seg);
+        /* v791：usstock 若落到无 seg 的兜底源（CNBC 原始隔夜/纯盘前杂段、Yahoo 无段）
+         * 一律拒画缩略图——脏曲线比空白更糟（v790 尽调 图3「缩略图都是错的」根因）。 */
+        if ((U.get(k) || {}).grp === 'usstock' && !hasSeg) {
+          _sparkStatInc('fail'); _sparkStatInc('failGate');
+          _mkSparkStale.add(k); sparkFailMark(k); return;
+        }
         const regPts = hasSeg ? allPts.filter(p => p.seg === 'reg') : allPts;
         let pts = (regPts.length > 3 ? regPts : allPts);
         /* v783【跨零点品种盘中数据裁剪】与详情图 _minBars 同口径：CME/ICE/SGX
