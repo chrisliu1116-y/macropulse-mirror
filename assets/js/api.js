@@ -399,8 +399,16 @@
       const _todayMs = Date.parse(_today + 'T00:00:00Z');
       const _lastMs = Date.parse(_lastDay + 'T00:00:00Z');
       if (_lastMs > _todayMs) return true;      // 未来 → 拒绝
-      return (_todayMs - _lastMs) > 2 * 86400000;  // 超过前天 → 拒绝
+      /* v791【盘前/盘后容差收紧为上一交易日】旧口径「超过前天才拒」把 SPX 12-15
+       * （距周四 12-17 正好 2 天）放进来。收紧：周一允许上周五（3 天），其余仅 1 天；
+       * 节假日顺延的罕见情形（节后首日盘前若被拒）按 v654 落上一场整场，不会黑屏。 */
+      return (_todayMs - _lastMs) > staleAllowMs(_today);
     } catch (e) { return false; }
+  }
+  /* v791：盘前/盘后 stale 容差（毫秒）——周一允许上周五（3 天），其余 1 天。 */
+  function staleAllowMs(todayDayStr) {
+    const dow = new Date(String(todayDayStr) + 'T00:00:00Z').getUTCDay();   // 0=周日 … 1=周一
+    return (dow === 1) ? 3 * 86400000 : 86400000;
   }
   function tDay(s) {
     const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
@@ -1718,6 +1726,7 @@
     + '?symbol=__SYM__&events=1&lang=en-US';
   const cnbcCache = new Map();
   const cnbcDailyCache = new Map();
+  const usMinCache = new Map();   /* v791：cnbcUsMinutes 30s 缓存 */
 
   /** CNBC 1D 会跨日：休市时常见「上一交易日几百根完整曲线 + 最新日几根孤立平点」。
    *  v227 的老逻辑只取「日期最大」那一天 —— 2026-11-15 实测返回
@@ -1755,20 +1764,28 @@
     }
     if (!rows.length) return [];
     rows.sort((a, z) => a.abs - z.abs);
-    let best = [], cur = [rows[0]];
+    const segs = [];
+    let cur = [rows[0]];
     for (let i = 1; i < rows.length; i++) {
       if (rows[i].abs - rows[i - 1].abs <= 30) cur.push(rows[i]);
-      else { if (cur.length > best.length) best = cur; cur = [rows[i]]; }
+      else { segs.push(cur); cur = [rows[i]]; }
     }
-    if (cur.length > best.length) best = cur;
-    /* v598【盘中选最新段而非最长段】旧逻辑取最长段——盘中时今天只走了半场
-     * (如130根)必然短于昨天整场(390根) → CNBC 兜底永远拿到昨天 → 被 v596/v597
-     * 新鲜度防线拦截 → 用户看到的全是"缓存"（11-25 23:41 标普/纳指/道指/VIX/
-     * 铠侠ADR 五图实锤：图例缓存、价是昨天、顶部报价却是今天实时）。
-     * 分时场景（cnbcIntraday/cnbcIdxIntraday）传 preferLatest=true：
-     * 取最后一段（最新交易日），点数 >=5 才认，太短回退最长段。
-     * 美债等日频调用不传，行为完全不变。 */
-    if (preferLatest && cur.length >= 5) return cur.map(x => x.b);
+    segs.push(cur);
+    /* v598/v791【盘中选最新段而非最长段 + 忽略单点杂段】
+     * v598 旧逻辑只看「最后一段」cur：若最新尾段是 1 根单点杂点（CNBC .SPX 实测
+     * 12-16 18:35 / 12-15 18:35 各带 1 根），<5 → 回退「最长段 best」；而 12-15 与
+     * 12-16 都是 412 根打平，`>` 不替换 → 选到 12-15（两天前）→ SPX 盘前显示旧场次。
+     * v791：preferLatest=true 时从后往前找「≥5 根」的最后一个有效段（忽略单点尾段）；
+     * 并列（同长）一律取靠后的交易日（>=）。preferLatest 省略/false（美债 24h）仍取最长段。 */
+    if (preferLatest) {
+      for (let i = segs.length - 1; i >= 0; i--) {
+        if (segs[i].length >= 5) return segs[i].map(x => x.b);
+      }
+    }
+    let best = segs[0];
+    for (let i = 1; i < segs.length; i++) {
+      if (segs[i].length >= best.length) best = segs[i];
+    }
     return best.map(x => x.b);
   }
 
@@ -1896,6 +1913,115 @@
     const out = { points: pts };
     cnbcCache.set(ck, { t: Date.now(), d: out });
     return out;
+  }
+
+  /* ============ v791【美股个股/ETF 分时：CNBC 同源分段·第一优先】============
+   * v790 尽调实锤：手机端 api.nasdaq.com 四通道全灭（直连 CORS、线上 /__proxy→
+   * nasdaq 403、jina 401、代理池挂）；CNBC 1D 兜底又无 seg → ①v727 拿不更新的
+   * 腾讯昨收报价误杀（盘前涨跌>2% 必判 preflight mixed series）②无 seg 杂段
+   * （隔夜/纯盘前）被当常规分时画进缩略图。改：同源一次取 CNBC 1D 原始 bars，
+   * 按美东墙上时钟直接切段（不跨源拼接、不走 pickDayBars）：
+   *   04:00 ≤ etMin < 09:30 → pre ；09:30 ≤ etMin < 16:00 → reg ；
+   *   16:00 ≤ etMin < 20:00 → post ；20:00–04:00 隔夜点剔除（不混入普通盘前段）。
+   * 段选取（today=美东当前日，regDay=最新含 reg 点的美东交易日）：
+   *   today >  regDay（盘前/开盘前）→ regDay 的 reg + today 的 pre
+   *   today === regDay（盘中/盘后）  → today 的 pre + reg + post
+   * time 统一站内口径 floor((ms + 8h)/60s)*60（北京墙上时间装进 UTC）。
+   * 返回 { points, preClose, regClose, ext:true, src:'cnbc' }。 */
+  function cnbcUsSegments(bars, today) {
+    try {
+      const arr = Array.isArray(bars) ? bars : [];
+      if (!arr.length) return null;
+      const dayFmt = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' });
+      const hmFmt = fmtOf('en-GB', 'America/New_York', { hour: '2-digit', minute: '2-digit', hour12: false });
+      const byDay = new Map();
+      for (const b of arr) {
+        const ms = +((b && b.tradeTimeinMills) || 0);
+        const c = +((b && b.close) || 0);
+        if (!(ms > 0) || !(c > 0)) continue;
+        const dt = new Date(ms);
+        const day = dayFmt.format(dt);
+        const hm = hmFmt.format(dt);
+        const etMin = (+hm.slice(0, 2)) * 60 + (+hm.slice(3, 5));
+        let seg = '';
+        if (etMin >= 240 && etMin < 570) seg = 'pre';
+        else if (etMin >= 570 && etMin < 960) seg = 'reg';
+        else if (etMin >= 960 && etMin < 1200) seg = 'post';
+        else continue;                        /* 隔夜点 20:00–04:00 ET 剔除 */
+        let g = byDay.get(day);
+        if (!g) { g = { pre: [], reg: [], post: [] }; byDay.set(day, g); }
+        g[seg].push({
+          time: Math.floor((ms + 8 * 3600e3) / 60000) * 60,
+          open: +(b.open || c), high: +(b.high || c), low: +(b.low || c), close: c,
+          volume: +(b.volume || 0), seg: seg, etMin: etMin
+        });
+      }
+      let regDay = '';
+      byDay.forEach((g, day) => { if (g.reg.length && day > regDay) regDay = day; });
+      if (!regDay) return null;
+      const g0 = byDay.get(regDay);
+      let pts;
+      if (String(today) > regDay) {
+        const gt = byDay.get(today);
+        pts = g0.reg.concat(gt ? gt.pre : []);
+      } else {
+        pts = g0.pre.concat(g0.reg, g0.post);
+      }
+      if (!pts.length) return null;
+      pts.sort((x, y) => x.time - y.time);
+      let prevDay = '';
+      byDay.forEach((g, day) => { if (g.reg.length && day < regDay && day > prevDay) prevDay = day; });
+      const prevClose = prevDay ? byDay.get(prevDay).reg[byDay.get(prevDay).reg.length - 1].close : 0;
+      const regClose = g0.reg[g0.reg.length - 1].close;
+      return { pts: pts, regDay: regDay, regClose: regClose, prevClose: prevClose };
+    } catch (e) { return null; }
+  }
+  async function cnbcUsMinutes(sym, key) {
+    const symU = String(sym || '').toUpperCase();
+    if (!symU) return null;
+    const ck = 'us:' + symU;
+    const hit = usMinCache.get(ck);
+    if (hit && Date.now() - hit.t < 30000) return hit.d;
+    const url = CNBC_CHART.replace('__SYM__', encodeURIComponent(symU));
+    const d = await cnbcJSON(url);
+    const bars = ((d && d.barData) || {}).priceBars || [];
+    if (!bars.length) throw new Error('cnbc-us no bars');
+    const today = fmtOf('en-CA', 'America/New_York', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const sgm = cnbcUsSegments(bars, today);
+    if (!sgm || sgm.pts.length < 2) throw new Error('cnbc-us no session');
+    let preClose = sgm.prevClose;
+    if (!(preClose > 0)) {
+      try { preClose = sanePrev(key, (cachedQuote(key) || {}).prev, sgm.regClose) || sgm.regClose; }
+      catch (e) { preClose = sgm.regClose; }
+    }
+    const out = { points: sgm.pts, preClose: preClose || sgm.regClose, regClose: sgm.regClose,
+      ext: true, src: 'cnbc', regSrc: 'cnbc' };
+    usMinCache.set(ck, { t: Date.now(), d: out });
+    return out;
+  }
+  /* v791：列表延展报价（盘前/盘后价）改用 cnbcUsMinutes 同源末点；不再打
+   * 已失效的 nasdaqExtOf（线上 403 每次白等 5s）。expectSeg=本场时段，非本场残留拒。 */
+  async function cnbcUsExtOf(sym, expectSeg, key) {
+    try {
+      const c = await cnbcUsMinutes(sym, key);
+      const pts = (c && c.points) || [];
+      if (!pts.length) return null;
+      const last = pts[pts.length - 1];
+      if (!last.seg || last.seg === 'reg') return null;
+      if (expectSeg && last.seg !== expectSeg) return null;
+      /* v791b：盘前/盘后涨跌基准 = 最近一次常规收盘 regClose（regDay 的 reg 末点）；
+       * c.preClose 是「上一场常规分时」自身的昨收，拿它算盘前会多算一天的涨幅
+       * （实测 ASML 盘前 +8.03% 应为 +3.36%）。 */
+      const base = c.regClose || c.preClose;
+      if (!(base > 0) || !(last.close > 0)) return null;
+      return {
+        phase: last.seg, night: false, price: last.close,
+        pct: (last.close - base) / base * 100, chg: last.close - base, base: base,
+        prevClose: c.preClose,
+        regularPct: c.preClose ? (base - c.preClose) / c.preClose * 100 : null,
+        src: 'cnbc', at: Date.now()
+      };
+    } catch (e) { return null; }
   }
 
   /* v284：美股**指数**分时改用 CNBC 1D 分钟线。
@@ -2883,7 +3009,8 @@
         const chunk = nqKeys.slice(bi, bi + BATCH);
         const part = await Promise.all(chunk.map(async k => {
           const st = w.Session.state(k);
-          return [k, await nasdaqExtOf(U.get(k).extSym, st.phase, k)];
+          /* v791：Nasdaq 同源（线上 403 已死）→ 改 CNBC 分段同源末点（cnbcUsMinutes） */
+          return [k, await cnbcUsExtOf(U.get(k).extSym, st.phase, k)];
         }));
         got.push.apply(got, part);
         if (bi + BATCH < nqKeys.length) await new Promise(r => setTimeout(r, 0));  // 批间让出主线程
@@ -2990,7 +3117,7 @@
       const BATCH2 = 4;
       for (let bi = 0; bi < miss.length; bi += BATCH2) {
         const chunk = miss.slice(bi, bi + BATCH2);
-        const part = await Promise.all(chunk.map(async k => [k, await nasdaqExtOf(U.get(k).extSym, null, k)]));
+        const part = await Promise.all(chunk.map(async k => [k, await cnbcUsExtOf(U.get(k).extSym, null, k)]));
         got.push.apply(got, part);
         if (bi + BATCH2 < miss.length) await new Promise(r => setTimeout(r, 0));
       }
@@ -4506,10 +4633,9 @@
      *    （microlink 通道要等它自己的超时），串行等会把冷启动拖到 10 秒以上。
      *    两条都按括号配对抠 JSON（jsonSlice），并用 nqFresh 挡掉隔夜快照。 */
     const viaJina = async () => {
-      /* 5 秒硬超时：jina 平时 0.6~1s，偶发排队到 10s 以上（实测 INTC 9.9s）。
-       * 超时就认输走代理池 / 东财兜底，不能让一条慢通道把详情页拖成白屏。 */
+      /* v791：5s → 1.5s（nasdaqChart 只作次位兜底，不能一条挂起通道吃满 5s 总闸）。 */
       const ac = (typeof AbortController === 'function') ? new AbortController() : null;
-      const to = ac ? setTimeout(() => { try { ac.abort(); } catch (e) {} }, 5000) : 0;
+      const to = ac ? setTimeout(() => { try { ac.abort(); } catch (e) {} }, 1500) : 0;
       try {
         const r = await fetch('https://r.jina.ai/' + target,
           { cache: 'no-store', signal: ac ? ac.signal : undefined });
@@ -4520,7 +4646,7 @@
     const viaPool = async () => {
       const P = w.LiveNews && w.LiveNews.proxy;
       if (typeof P !== 'function') throw new Error('no proxy channel');
-      return jsonSlice(await P(target, { timeout: 5000 }));
+      return jsonSlice(await P(target, { timeout: 1500 }));
     };
     /* v788【服务器代理通道 · 美股盘前通路】浏览器直连 api.nasdaq.com 恒被 CORS 拦
      * （见 4456 注释），旧链只剩 jina/代理池两条中转——盘前它们返回隔夜快照 →
@@ -4557,9 +4683,20 @@
           if (!done && --pending === 0) finish(null);
         });
       };
-      run(viaServer);
-      run(viaJina);
-      timer = setTimeout(() => run(viaPool), 400);
+      /* v791：每路通道硬限 1.5s（含 viaServer 的 proxyFetch 链路与延迟 400ms 才发的
+       * viaPool）——整体 nasdaqChart 最坏 ≤1.9s，给 CNBC/Yahoo 兜底留足 5s 总闸预算。 */
+      const cap = (fn, ms) => () => new Promise((resolve, reject) => {
+        let fired = false;
+        const tm = setTimeout(() => { if (!fired) { fired = true; reject(new Error('chan timeout ' + ms + 'ms')); } }, ms);
+        Promise.resolve().then(fn).then((d) => {
+          if (!fired) { fired = true; clearTimeout(tm); resolve(d); }
+        }, (e) => {
+          if (!fired) { fired = true; clearTimeout(tm); reject(e); }
+        });
+      });
+      run(cap(viaServer, 1500));
+      run(cap(viaJina, 1500));
+      timer = setTimeout(() => run(cap(viaPool, 1500)), 400);
     });
     if (raced) {
       nasdaqLast.set(sym, raced);
@@ -5296,6 +5433,13 @@
       if (a.grp === 'usstock' && (a.kind === 'stock' || a.kind === 'etf')) {
         const nsym = a.extSym || (a.tv ? a.tv.split(':')[1] : null);
         if (nsym) {
+          /* v791【美股个股/ETF 主源换 CNBC 同源分段】nasdaq 出口 403/401 全灭；
+           * 先取 CNBC 1D 按美东时钟切 pre/reg/post（同源一次取全、不跨源拼接），
+           * 失败才降级 nasdaqMinutes（各通道已限时 ≤1.5s，不再吃满 5s 总闸）。 */
+          try {
+            const c = await cnbcUsMinutes(nsym, key);
+            if (c && c.points && c.points.length) return c;
+          } catch (eUsC) { /* CNBC 分段失败 → 降级 nasdaqMinutes */ }
           try {
             const n = await nasdaqMinutes(nsym, key);
             if (n.points.length) {
@@ -5363,21 +5507,9 @@
               };
             }
           } catch (e) {
-            /* v597【美股 OTC/ADR 分时兜底】KXIAY(铠侠ADR)等 OTC 品种 Nasdaq
-             * 官方 chart 无任何数据(stocks/etf/index 全0根)，旧代码 catch 后
-             * 落 yahoo(5m/1d)只有昨日残缺 → 用户看到缓存。CNBC 实测有 KXIAY
-             * 739 根今日实时(末点 10:37 ET)，这里补一条兜底。
-             * 仅 usstock 且 CNBC 有该符号时走；正常 Nasdaq 品种不会进 catch。 */
-            if (a.grp === 'usstock' && (a.cnbc || /^[A-Z.]{1,8}$/.test(key))) {
-              try {
-                const c = await cnbcIntraday(a.cnbc || key);
-                if (c.points.length > 15) {
-                  return { points: c.points,
-                    preClose: sanePrev(key, (cachedQuote(key) || {}).prev, c.points[c.points.length - 1].close) || c.points[0].close,
-                    synthetic: false, src: 'cnbc' };
-                }
-              } catch (eCnbc) { /* 落原东财/yahoo 链 */ }
-            }
+            /* v791：撤掉 v597 的「无 seg CNBC 原始段」兜底——cnbcUsMinutes 已是第一
+             * 优先（含分段），此处再落 cnbcIntraday 只会拿到无 seg 的隔夜/盘前杂段
+             * （v727 误杀 + 缩略图错图根源）。失败则继续外层兜底链。 */
           }
         }
       }
@@ -5912,7 +6044,11 @@
     try {
       const _aTr = U.get(key);
       const _phTr = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
-      if (!r.failed && !r.synthetic && _aTr && (_aTr.grp === 'us' || _aTr.grp === 'usstock')
+      /* v791：已分段数据（r.ext 或带 seg，如 cnbcUsMinutes 的「昨日 reg + 今日 pre」）
+       * 天然有 ~12h 休市间隔，v728 的一刀切会把它砍成只剩前段 → 遇到已分段数据直接跳过。
+       * v728 只服务历史上「东财无 seg 混合序列」场景。 */
+      const _segExt = !!(r.ext || (r.points && r.points.some(p => p.seg)));
+      if (!r.failed && !r.synthetic && !_segExt && _aTr && (_aTr.grp === 'us' || _aTr.grp === 'usstock')
           && (_phTr === 'pre' || _phTr === 'post') && r.points && r.points.length > 40) {
         let cut = -1;
         for (let i = 1; i < r.points.length; i++) {
@@ -5944,7 +6080,11 @@
        * 这里不能拿"跨度不足全场一半"去误拒盘中前几小时的正常数据。 */
       const _sgEnded = (w.Session && w.Session.dayEnded) ? !!w.Session.dayEnded(key) : false;
       const _sgPh = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
-      if (_sgEnded && _sgPh !== 'regular' && !r.failed && !r.synthetic
+      /* v791：已分段数据（r.ext / 带 seg，如 cnbcUsMinutes 的「昨日 reg + 今日 pre」）
+       * 的 reg→pre 12h 休市空洞是设计如此，minPtsSane 的 120min 空洞闸只针对无 seg
+       * 单场序列（东财混合/残缺杂段）→ 已分段数据跳过本闸。 */
+      const _sgSegExt = !!(r.ext || (r.points && r.points.some(p => p.seg)));
+      if (_sgEnded && _sgPh !== 'regular' && !r.failed && !r.synthetic && !_sgSegExt
           && r.points && r.points.length && !minPtsSane(key, r.points)) {
         r = Object.assign({}, r, { failed: true, error: 'insane series (v733 sane gate)' });
       }
@@ -5954,14 +6094,16 @@
      * 时间骨架 + 今日盘前名义价」的混合序列：时间戳是昨天的、价格混入今天
      * 盘前价，在昨收处形成断层（无头取证 NDX 缓存末点 24063 vs 顶部报价
      * 23334，偏差 3%+；标普/纳指/费半三条同时"尾部上勾"）。铺满画出来=
-     * 尾部断层上勾。防线：美股组在收盘/盘前态，序列末点 close 与当前报价
+     * 尾部断层上勾。防线：美股指数在收盘/盘前态，序列末点 close 与当前报价
      * （q 缓存）偏差 >2% → 判 failed（不画、不固化缓存）。必须放在 v310
-     * 尾点校准**之前**（校准会反向改报价）。纯盘前个股走 ext 段，其末点=
-     * 盘前最新价=报价，天然放行；rate/fx 组（24h）不在此校验范围。 */
+     * 尾点校准**之前**（校准会反向改报价）。
+     * v791：仅 grp==='us'（指数，报价来自 CNBC 实时）生效——usstock 盘前报价
+     * 来自腾讯 usXXX，盘前不更新（停在昨收），拿它当基准会把所有盘前涨跌>2%
+     * 的个股判死（v790 尽调 13/31 只被误杀根因）；个股已改 cnbcUsMinutes 分段。 */
     try {
       const _aPf = U.get(key);
       const _phPf = (w.Session && w.Session.state) ? ((w.Session.state(key) || {}).phase || '') : '';
-      if (!r.failed && !r.synthetic && _aPf && (_aPf.grp === 'us' || _aPf.grp === 'usstock')
+      if (!r.failed && !r.synthetic && _aPf && _aPf.grp === 'us'
           && (_phPf === 'pre' || _phPf === 'post' || _cacheOK)
           && r.points && r.points.length > 8) {
         const _lastPf = r.points[r.points.length - 1];
@@ -6276,6 +6418,8 @@
   }
 
   w.API = {
+    /* v791：纯函数单测钩子（无网络/无副作用） */
+    _test: { cnbcUsSegments: cnbcUsSegments, pickDayBars: pickDayBars, staleAllowMs: staleAllowMs },
     candles, intraday, minutes, quote, batchQuote, dexQuote, extQuote, extQuotes, hlQuote, hlMids, jpPtsQuote, krNaverMinutes,
     warmVix, cnbcDaily, cnbcIntraday,
     status, tradingViewURL, tMin, tDay, emQuiet: EM_QUIET, bgBegin, bgEnd, isBg,
