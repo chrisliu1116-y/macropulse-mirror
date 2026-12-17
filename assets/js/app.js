@@ -5029,8 +5029,8 @@
    */
   function extLabel(ext, k) {
     if (!ext || !ext.phase) return '';
-    /* v616/v680：隔夜价对外 phase 仍是 pre，靠 night 标记写「隔夜」 */
-    const t = ext.night ? '隔夜' : (ext.phase === 'pre' ? '盘前' : '盘后');
+    /* v616/v680：隔夜价对外 phase 仍是 pre，靠 night 标记写文案；v792 统一叫「夜盘」 */
+    const t = ext.night ? '夜盘' : (ext.phase === 'pre' ? '盘前' : '盘后');
     const px = ext.price != null ? ' ' + U.fmt(k, ext.price) : '';
     const pc = ext.pct != null ? ' · ' + (ext.pct >= 0 ? '+' : '') + ext.pct.toFixed(2) + '%' : '';
     return t + px + pc;
@@ -5099,7 +5099,7 @@
     if (!ex || !ex.phase) return;
     const sessEl = document.querySelector('#sheet .sh-sess');
     if (sessEl && sessEl.textContent === '已收盘') {
-      sessEl.textContent = ex.phase === 'pre' ? '盘前' : '盘后';
+      sessEl.textContent = ex.night ? '夜盘' : (ex.phase === 'pre' ? '盘前' : '盘后');
       sessEl.classList.add('open');
     }
   }
@@ -6805,12 +6805,15 @@
     const _ownOn = S.own.indexOf(key) >= 0;
     const _showOwn = _ownOn || !_isDefault;
     /* v215：美股指数没有连续盘前/盘后成交，头部也不挂「盘前/盘后」，统一「已收盘」。
-     * v255：与列表同口径 —— 拿到真实延展报价（VIX 的 CNBC 盘前）时不强制「已收盘」。 */
+     * v255：与列表同口径 —— 拿到真实延展报价（VIX 的 CNBC 盘前）时不强制「已收盘」。
+     * v792：usstock 同口径 —— 盘前/盘后/夜盘若 cnbcUsExtOf 无延展价（如 OTC ADR
+     * KXIAY 无延展成交），头部不得误标「盘前」制造有盘前成交的假象；先按「已收盘」
+     * 如实显示昨收，extQuotes 到位后 renderExtHead 会自动切回 盘前/盘后/夜盘。 */
     const _extNow = S.ext[key];
-    const _idxExt = (a.grp === 'us' || a.grp === 'usstock') && a.kind === 'index'
+    const _idxExt = (a.grp === 'usstock' || (a.grp === 'us' && a.kind === 'index'))
       && (sess.phase === 'pre' || sess.phase === 'post')
       && !(_extNow && _extNow.phase);
-    const _sessLbl = _idxExt ? '已收盘' : sess.label;
+    const _sessLbl = _idxExt ? '已收盘' : ((sess && sess.night) ? '夜盘' : sess.label);
     sheet.innerHTML = `
       <div class="sh-panel">
         <div class="sh-head">
@@ -7076,12 +7079,10 @@
      * 11:01→11:02，与接口实测一致。故隔夜时段的「隔夜分时」按钮点开是冻结/残缺
      * 曲线（用户看到「副图与列表价不一致」的根因），隔夜时段不再显示；
      * 列表隔夜价仍走实时 lastSalePrice + 常规收盘基准，保持准确。 */
-    let _isNightNow = false;
-    try {
-      const _st0 = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
-      _isNightNow = !!(_st0 && _st0.night);
-    } catch (e) {}
-    const show = S.sheetMode === 'min' && hasExt && !_isNightNow &&
+    /* v792【夜盘分时复用单按钮】CNBC 1D 已提供 21:00–次日04:00 ET 夜盘分钟线，
+     * 取消 v690 的夜盘隐藏门控：夜盘时段（phase 仍为 pre + night:true）与盘前/
+     * 盘后共用同一互斥单按钮，文案「夜盘分时」；无延展数据仍由 dataOk 隐藏。 */
+    const show = S.sheetMode === 'min' && hasExt &&
       (phaseNow === 'pre' || phaseNow === 'post' || krPostReview);
     bar.hidden = !show;
     const note = $('#shMinNote');
@@ -7114,7 +7115,7 @@
       const _st = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
       _isNight = !!(_st && _st.night);
     } catch (e) {}
-    const secLabel = _isNight ? '隔夜分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
+    const secLabel = _isNight ? '夜盘分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
     const secBtn = bar.querySelector('button[data-x="1"]');
     if (secBtn) secBtn.textContent = secLabel;
     const on = effMinExt();
