@@ -280,7 +280,7 @@
     '09988':  { name: '阿里巴巴-W', short: '阿里', src: 'em', secid: '116.09988', dec: 2, grp: 'hkstock', kind: 'stock', unit: '港元' },
     /* v307【手机矩阵 unknown asset 补齐】 */
     '07709': { name: '南方东英SK海力士2x', short: '海力士2x', src: 'em', secid: '116.07709', dec: 3, grp: 'hkstock', kind: 'stock', unit: '港元' },
-    'SPY':   { name: 'SPDR标普500ETF', short: 'SPY', src: 'em', secid: '107.SPY', dec: 2, grp: 'usstock', kind: 'stock', unit: 'USD', tv: 'AMEX:SPY' },
+    'SPY':   { name: 'SPDR标普500ETF', short: 'SPY', src: 'em', secid: '107.SPY', dec: 2, grp: 'usstock', kind: 'stock', unit: 'USD', extSym: 'SPY', tv: 'AMEX:SPY' },   /* v794：补 extSym——全库唯一无 extSym 的美股，夜盘窗口 TV 旧盘后价会绕过 gateRec 且角标不翻「隔夜」 */
     /* v610【默认列表去重】IXIC(=纳斯达克综合)与 NDX(100.NDX，中文名"纳斯达克指数")
      * 是同一个标的的两个 key；IXIC 是 v307 为搜索补的 Yahoo 代码，却因 kind:index
      * 且无 _searchOnly 被 baseKeys() 自动收进美股默认区，与 NDX 重复、且删不掉。

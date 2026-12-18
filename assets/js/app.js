@@ -3447,13 +3447,20 @@
     _lastNightMarkAt = now;
     try {
       if (!w.Session || !w.Session.usNightWindowNow || !w.Session.usNightWindowNow()) return;
-      const keys = (S.watch || []).concat(baseKeys());
-      keys.forEach(k => {
+      /* v794【全库统一】旧逻辑只扫 S.watch + baseKeys()，而 baseKeys() 排除个股/ETF
+       * （app.js baseKeys: kind!=='stock' && kind!=='etf'）→ 默认列表（非自选）的
+       * 美股个股永远不被标记 → 夜盘窗口里自选行「隔夜」、默认行「休市」同屏混杂
+       * （12-18 图3 实锤）。改为全库扫描；OTC（tv 前缀 OTC:，如 KXIAY）无夜盘交易，
+       * 明确排除、走原 judge 逻辑如实显示休市。 */
+      U.keys().forEach(k => {
         const a = U.get(k);
         if (!a || a.grp !== 'usstock') return;
         if (a.kind !== 'stock' && a.kind !== 'etf') return;
         if (!a.extSym) return;
-        w.Session.markUsNightCap(k);
+        if (a.tv && String(a.tv).indexOf('OTC:') === 0) return;
+        const newly = w.Session.markUsNightCap(k);
+        /* 新打标立即失效该行角标缓存——不再苦等 30–90s 分片清 S.session */
+        if (newly) { try { delete S.session[k]; } catch (eSess) { } }
       });
     } catch (e) { }
   }
@@ -5049,7 +5056,15 @@
     const t = ext.night ? '夜盘' : (ext.phase === 'pre' ? '盘前' : '盘后');
     const px = ext.price != null ? ' ' + U.fmt(k, ext.price) : '';
     const pc = ext.pct != null ? ' · ' + (ext.pct >= 0 ? '+' : '') + ext.pct.toFixed(2) + '%' : '';
-    return t + px + pc;
+    /* v794：清算窗口/休市回看的最近延展价带时间标注，不误导为实时 */
+    let staleTxt = '';
+    if (ext.stale === true) staleTxt = ' · 上一场';
+    else if (ext.staleMin != null && ext.staleMin > 30) {
+      staleTxt = ext.staleMin >= 60
+        ? ' · ' + Math.round(ext.staleMin / 60) + '小时前'
+        : ' · ' + ext.staleMin + '分钟前';
+    }
+    return t + px + pc + staleTxt;
   }
 
   let extBusy = false;
@@ -5130,10 +5145,22 @@
     if (!el) {
       el = d.createElement('span');
       el.className = 'mk-alt mk-ext';
-      el.title = '美股盘前 04:00–09:30 ET / 盘后 16:00–20:00 ET 的成交价与相对昨收的涨跌幅（CNBC 延展时段报价）。上面那个大数字仍是最近一次常规收盘价。';
       row.appendChild(el);
     }
+    el.title = '美股盘前 04:00–09:30 ET / 盘后 16:00–20:00 ET / 夜盘 21:00–次日04:00 ET（纳斯达克 23/5 隔夜）的成交价与相对最近常规收盘的涨跌幅（CNBC 分段同源）。清算窗口/休市回看显示最近一场延展价并标注时间。上面那个大数字仍是最近一次常规收盘价。';
     el.textContent = extLabel(ext, k);
+    /* v794：就地同步时段角标——延展价补上时，行的「休市/隔夜」角标可能还是整行
+     * 重绘时的旧状态（S.session 30s 分片清缓存最坏 90s 延迟），出现「休市角标 +
+     * 夜盘价」同屏打架（12-18 图3 实锤）。用 Session.state 现值就地改写。 */
+    try {
+      const stEl = row.querySelector('.mk-st');
+      const sessN = (w.Session && w.Session.state) ? w.Session.state(k) : null;
+      if (stEl && sessN && sessN.label) {
+        if (stEl.textContent !== sessN.label) stEl.textContent = sessN.label;
+        const clsN = sessN.open ? 'open' : (sessN.phase || 'closed');
+        if (stEl.className !== ('mk-st ' + clsN)) stEl.className = 'mk-st ' + clsN;
+      }
+    } catch (eSt) { }
     /* 有延展成交时，「收盘价」这个灰标记会误导（价格其实是昨收），撤掉。
      * 暗盘那行保留 —— 盘前/盘后与暗盘/链上并存展示（v146），不再互相覆盖。 */
     const closedTag = row.querySelector('u');
@@ -7119,6 +7146,16 @@
         /* VIX 例外：它走 CNBC 的 1 分钟线，覆盖 03:15–16:15 ET 的 GTH 全时段，
          * 那条「只有常规时段」的说明对它不成立，挂上去反而自相矛盾。 */
         else if ((a.grp === 'us' || a.grp === 'usstock') && a.kind === 'index' && !a.minSpan) text = '美股指数没有盘前盘后逐笔行情（东财 / Nasdaq / Yahoo 三源均只提供常规时段 9:30–16:00 ET），故不提供延展时段分时';
+      }
+      /* v794：清算窗口（20:00–21:00 ET，北京 09:00–10:00）回看上一场盘后段时，
+       * 提示夜盘即将开盘（官方清算 1 小时无成交）。 */
+      if (S.sheetMode === 'min' && show && a && (a.grp === 'usstock' || (a.grp === 'us' && a.kind !== 'index'))) {
+        try {
+          const _stN = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
+          if (_stN && _stN.phase === 'closed' && phaseNow === 'post') {
+            text = '现在是收盘后清算窗口（20:00–21:00 ET）；夜盘 21:00 ET（北京 10:00）开盘后自动切换夜盘分时';
+          }
+        } catch (eN2) { }
       }
       note.textContent = text;
       note.hidden = !text;

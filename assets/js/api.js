@@ -2050,15 +2050,37 @@
     }
     /* v792：ext 不再无条件 true —— 严格按实际输出点集判定（KXIAY 0 延展点 → false，
      * 不亮「盘前/盘后/夜盘分时」按钮、不切零轴）。 */
+    /* v794b【最近延展末点兜底】夜盘/清算窗口（nowEtMin≥1260 或 <240）下
+     * cnbcUsSegments 走 night-eve/night-morn 视角，同日盘后点（16:00–20:00）会被
+     * 剔除 → sgm.ext=false → 无夜盘成交品种连「最近盘后价」都拿不到（gateRec 的
+     * stale 回落收不到数据）。这里不改详情主链 points，只额外用「盘后回看视角」
+     * （nowEtMin=1000 → mode=post）再切一次，附在 extPts 上，供 cnbcUsExtOf 在
+     * expectSeg=null（closed / 夜盘窗口）时回落取最近延展末点。 */
+    let extPts = null;
+    if (!sgm.ext) {
+      try {
+        const sg2 = cnbcUsSegments(bars, today, 1000);
+        if (sg2 && sg2.ext && sg2.pts.length) extPts = sg2.pts;
+      } catch (eX2) { /* 回看兜底失败不影响主链 */ }
+    }
     const out = { points: sgm.pts, preClose: preClose || sgm.regClose, regClose: sgm.regClose,
       ext: !!sgm.ext, src: 'cnbc', regSrc: 'cnbc' };
-    /* v793【夜盘能力补记】返回点集里含夜盘点（21:00–23:59 / 00:00–03:59 ET）且 key 非空
-     * → 标记该品种有夜盘成交能力。避免不进列表（ensureUsNightCaps 没扫到）、直接从
-     * 搜索/快讯进详情时按钮误显示成「盘后分时」。 */
+    if (extPts) out.extPts = extPts;
+    /* v793/v794【夜盘能力补记】返回点集里含夜盘点（21:00–23:59 / 00:00–03:59 ET）且 key 非空
+     * → markUsNightCap 标记夜盘能力（不进列表、从搜索/快讯直接进详情时按钮也正确）；
+     * v794 再补 noteUsNightData（末点 ET 日期+分钟），恢复 judgeUsNight 第三层
+     * 「20 分钟无成交 → 无成交」判定——此前只有已死的 nasdaqMinutes 在记，
+     * _us235Data 恒空 → 薄品种夜盘停成交仍恒显「隔夜」。 */
     try {
-      if (key && sgm.pts.some(p => p.seg === 'pre' && (+p.etMin >= 1260 || +p.etMin < 240))
-          && w.Session && w.Session.markUsNightCap) {
-        w.Session.markUsNightCap(key);
+      const _np = key ? sgm.pts.filter(p => p.seg === 'pre' && (+p.etMin >= 1260 || +p.etMin < 240)).pop() : null;
+      if (_np && w.Session) {
+        if (w.Session.markUsNightCap) w.Session.markUsNightCap(key);
+        if (w.Session.noteUsNightData) {
+          const _nd = new Date(_np.time * 1000 - 8 * 3600e3);
+          w.Session.noteUsNightData(key,
+            new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(_nd),
+            _np.etMin);
+        }
       }
     } catch (eNc) { /* 标记失败不影响分时返回 */ }
     usMinCache.set(ck, { t: Date.now(), d: out });
@@ -2068,9 +2090,15 @@
    * 已失效的 nasdaqExtOf（线上 403 每次白等 5s）。expectSeg=本场时段，非本场残留拒。 */
   async function cnbcUsExtOf(sym, expectSeg, key) {
     try {
-      const c = await cnbcUsMinutes(sym, key);
-      const pts = (c && c.points) || [];
-      if (!pts.length) return null;
+    const c = await cnbcUsMinutes(sym, key);
+    let pts = (c && c.points) || [];
+    /* v794b：expectSeg=null（closed 清算窗口 / 夜盘窗口回看）且主链点集末点是 reg
+     * （夜盘视角剔掉了同日盘后点）→ 回落 extPts（盘后回看视角）取最近延展末点。 */
+    if (expectSeg == null && c && c.extPts && c.extPts.length
+      && (!pts.length || !pts[pts.length - 1].seg || pts[pts.length - 1].seg === 'reg')) {
+      pts = c.extPts;
+    }
+    if (!pts.length) return null;
       const last = pts[pts.length - 1];
       if (!last.seg || last.seg === 'reg') return null;
       if (expectSeg && last.seg !== expectSeg) return null;
@@ -2081,11 +2109,15 @@
        * （实测 ASML 盘前 +8.03% 应为 +3.36%）。 */
       const base = c.regClose || c.preClose;
       if (!(base > 0) || !(last.close > 0)) return null;
+      /* v794：末点距当前分钟数（pts.time = 真实epoch秒 + 8h 北京偏移）——
+       * 清算窗口/休市回看的最近延展价供 extLabel 追加时间标注，不误导为实时。 */
+      const staleMin = Math.max(0, Math.round((Date.now() / 1000 + 8 * 3600 - last.time) / 60));
       return {
         phase: last.seg, night: night, price: last.close,
         pct: (last.close - base) / base * 100, chg: last.close - base, base: base,
         prevClose: c.preClose,
         regularPct: c.preClose ? (base - c.preClose) / c.preClose * 100 : null,
+        staleMin: staleMin,
         src: 'cnbc', at: Date.now()
       };
     } catch (e) { return null; }
@@ -3055,28 +3087,43 @@
      * 盘前分时**完全同源**，nasdaqMinutes 60s 缓存与详情共享，点过详情的品种
      * 零额外请求）；TV/CNBC 仅对 Nasdaq 失败的品种兜底（下面各阶段跳过
      * 已有结果的 key）。查不到/非本场 → 不显示，宁缺勿假。 */
+    /* v794【_syncT 提升到函数顶】v765 曾把它声明在 if(nqKeys.length) 块内，而块外
+     * ext:tv / ext:cnbc / ext:fallback 三处引用（其中 fallback 无 try/catch）——
+     * 只要批里有任何一只拿不到延展价的品种（无夜盘成交的 KXIAY/DIS/GM/QCOM/XOM 等）
+     * 就 ReferenceError 直接炸掉整个 extQuotes → refreshExt 整轮失败 → 全列表
+     * 盘前/盘后/夜盘行消失（12-18 三张截图实锤），TV/CNBC 兜底也从此恒失效
+     * （韩股/台股列表盘后价静默丢失）。提升后全部恢复。 */
+    const _syncT = (name, fn) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(name, fn) : fn());
     const nqKeys = want.filter(k => {
       const a = U.get(k);
       /* v588【美股ETF盘前】LYTE(Roundhill Photonics & Optics ETF)等美股 ETF
        * 同样有 Nasdaq 盘前盘后交易；旧门控 kind!=='stock' 把 ETF 全挡在
-       * 盘前价/盘前分时之外。这里与详情分支一致，放行 usstock 的 stock/etf。 */
+       * 盘前价/盘前分时之外。这里与详情分支一致，放行 usstock 的 stock/etf。
+       * v794：放行 closed（20:00–21:00 ET 清算窗口 / 周末休市回看）——取最近一场
+       * 延展末点附 staleMin，清算窗口列表不再全灭（用户口径：至少显示盘后价）；
+       * 并移除 slice(0,12) 硬截断，覆盖 want 内全部美股个股/ETF。 */
       if (!a || a.grp !== 'usstock' || (a.kind !== 'stock' && a.kind !== 'etf') || !a.extSym) return false;
       const st = w.Session && w.Session.state ? w.Session.state(k) : null;
-      return !!(st && (st.phase === 'pre' || st.phase === 'post'));
-    }).slice(0, 12);
+      return !!(st && (st.phase === 'pre' || st.phase === 'post' || st.phase === 'closed'));
+    });
     const nqMap = {};   // v570：Nasdaq 同源结果（TV/CNBC 都不得覆盖）
     if (nqKeys.length) {
-      /* v765：12 并发 Promise.all 改分批（每批 4）+ 批间 setTimeout(0) 让出——
-       * 防止多个大响应同时返回连成单个超长微任务链（真机 16.5s 阻塞）。 */
-      const _syncT = (name, fn) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(name, fn) : fn());
+      /* v765：并发改分批 + 批间 setTimeout(0) 让出——防止多个大响应同时返回
+       * 连成单个超长微任务链（真机 16.5s 阻塞）。v794：批量 4→6（覆盖全量，
+       * cnbcUsMinutes 30s 缓存命中几乎零额外网络开销）。 */
       const got = [];
-      const BATCH = 4;
+      const BATCH = 6;
       for (let bi = 0; bi < nqKeys.length; bi += BATCH) {
         const chunk = nqKeys.slice(bi, bi + BATCH);
         const part = await Promise.all(chunk.map(async k => {
           const st = w.Session.state(k);
-          /* v791：Nasdaq 同源（线上 403 已死）→ 改 CNBC 分段同源末点（cnbcUsMinutes） */
-          return [k, await cnbcUsExtOf(U.get(k).extSym, st.phase, k)];
+          /* v791：Nasdaq 同源（线上 403 已死）→ 改 CNBC 分段同源末点（cnbcUsMinutes）。
+           * v794：closed 态 expectSeg=null → 最近一场延展末点（盘后/夜盘旧点 + staleMin）。
+           * v794b：夜盘窗口（st.night）同样 expectSeg=null——若在此处仍传 'pre'，
+           * 无夜盘成交品种的「最近盘后末点」会在 cnbcUsExtOf 内被 expectSeg 过滤掉，
+           * gateRec 的 stale 回落永远收不到数据（清单位置形同虚设）。
+           * 放行后由 gateRec 统一裁决：night=true 保留 / post 打 stale / 其余留空。 */
+          return [k, await cnbcUsExtOf(U.get(k).extSym, (st.night === true || st.phase === 'closed') ? null : st.phase, k)];
         }));
         got.push.apply(got, part);
         if (bi + BATCH < nqKeys.length) await new Promise(r => setTimeout(r, 0));  // 批间让出主线程
@@ -3150,22 +3197,37 @@
         status.ext = 'fail';   // 失败保留旧值（45 秒内仍可用），不抛给调用方
       }
     }
-    const out = {};
-    want.forEach(k => {
-      const h = extCache.get(k);
-      const rec = h && h.d;
-      if (!rec) return;
+    /* v794：出口守门抽成公共函数——want 缓存路径与 nqMap 覆盖路径共用同一规则，
+     * 否则 nqMap 末尾覆盖会把夜盘过滤绕过去。 */
+    const gateRec = (k, rec) => {
+      if (!rec) return null;
+      const stp = w.Session && w.Session.state ? w.Session.state(k) : null;
+      /* 夜盘窗口（stp.night，phase 仍是 pre）只认实时夜盘价 rec.night——TV/CNBC
+       * 上一场盘后/盘前残留价绝不冒充夜盘价；无夜盘成交的品种回落「最近盘后价 +
+       * stale 标注」（清算/休市回看口径），两者都无 → 留空。 */
+      if (stp && stp.night === true) {
+        if (rec.night === true) return rec;
+        if (rec.phase === 'post') return Object.assign({}, rec, { stale: true });
+        return null;
+      }
       /* v200：盘前时段不认「上一场残留的盘后价」。
        * TV / CNBC 在 04:00–09:30 ET 有时还挂着上一交易日的 postmarket_close，
        * 若原样透出，行情页会在盘前时段误标成「盘后 xxx」——用户问的就是这个。
        * 盘前只认真实盘前价（phase=pre）；拿不到就留空，绝不拿旧盘后价冒充。 */
-      const stp = w.Session && w.Session.state ? w.Session.state(k) : null;
-      if (stp && stp.phase === 'pre' && rec.phase === 'post') return;
-      out[k] = rec;
+      if (stp && stp.phase === 'pre' && rec.phase === 'post') return null;
+      return rec;
+    };
+    const out = {};
+    want.forEach(k => {
+      const rec = gateRec(k, (extCache.get(k) || {}).d);
+      if (rec) out[k] = rec;
     });
     /* v570：Nasdaq 同源结果最后覆盖一遍——它的 phase/price 与详情页盘前分时
      * 完全同源同口径，任何 TV/CNBC 缓存残留都不得抢在它前面。 */
-    Object.keys(nqMap).forEach(k => { out[k] = nqMap[k]; });
+    Object.keys(nqMap).forEach(k => {
+      const r = gateRec(k, nqMap[k]);
+      if (r) out[k] = r; else delete out[k];
+    });
 
     /* 【兜底】CNBC 偶发抽风（限流 / 该时段不给 ExtendedMktQuote）时，个股改用
      * 纳斯达克官方分时推一条盘前/盘后价 —— 那份数据本来就要抓来画分时图，
@@ -3190,8 +3252,11 @@
       _syncT('ext:fallback', () => {
         got.forEach(([k, rec]) => {
           if (!rec) return;
-          extCache.set(k, { at: now, d: rec });
-          out[k] = rec;
+          /* v794：fallback 通道同样过 gateRec——夜盘窗口不得让旧盘后价绕闸冒充实时价 */
+          const gr = gateRec(k, rec);
+          if (!gr) return;
+          extCache.set(k, { at: now, d: gr });
+          out[k] = gr;
         });
       });
     }
@@ -4440,7 +4505,27 @@
          * 按「官方优先、够长才用」的顺序补：① Nasdaq historical（国内可达）
          * ② Yahoo（国内一般不通，留作海外网络下的兜底）。谁长用谁。 */
         const need = mode === 'd' ? 1200 : mode === 'w' ? 260 : 60;
-        if (pts.length < need && a.ndq) {
+        /* v794b【美股指数日K CNBC 补长】费半（251.SOX）东财历史极短（v166 实测 89 根，
+         * 2026-07 起），触发补长链后 nasdaqHistorical（api.nasdaq.com 国内不可达 +
+         * 20s 代理闸）与 Yahoo ^SOX（国内常不通）双双挂死 → 详情页 6s 总闸先到
+         * →「数据加载失败：详情加载超时 6s」（12-18 用户截图实锤；SPX/NDX/DJI 能出
+         * 是因为其东财段+补长恰好凑够或未走到死源）。实测 CNBC 1Y.json 就是日线
+         * （.SOX/.SPX/.IXIC/.DJI 各 501 根、2024-12-18 起全 OHLC，0.6–1.8s，CORS 全开，
+         * .SOX 末根 close 10180.03 与页面报价一致）——插到慢源之前补长；
+         * CNBC 命中 ≥450 根（≈两年日线全量）即视为补足，跳过慢速 nasdaq/yahoo，
+         * 避免 6s 预算被拖爆。CNBC 2 年之外的更早历史仍可在快网络下由 nasdaq 补。 */
+        let _cnbcFull = false;
+        if (pts.length < need && a.grp === 'us' && a.kind === 'index' && CNBC_IDX[key]) {
+          try {
+            const cb = await cnbcDaily(CNBC_IDX[key]);
+            if (cb && cb.length > pts.length) {
+              const longPts = mode === 'd' ? cb : aggregate(cb, mode);
+              pts = mergeKlineHistory(pts, longPts, mode);
+            }
+            _cnbcFull = pts.length >= 450;
+          } catch (e) { /* CNBC 挂 → 落 nasdaq/yahoo 原序 */ }
+        }
+        if (pts.length < need && a.ndq && !_cnbcFull) {
           try {
             const rows = await nasdaqHistorical(a.ndq.sym, a.ndq.cls);
             if (rows.length > pts.length) {
@@ -4450,7 +4535,7 @@
             }
           } catch (e) { /* 取不到就维持东财那段 */ }
         }
-        if (pts.length < need && a.yh) {
+        if (pts.length < need && a.yh && !_cnbcFull) {
           try {
             const iv = mode === 'd' ? '1d' : mode === 'w' ? '1wk' : '1mo';
             const y = await yahooBars(a.yh, iv, 'epoch');
@@ -4526,6 +4611,12 @@
         if (oi) tasks.push(wrap(okxCandles(oi, '1D', m).then(ps => shift(ps, 28800)), 'okx'));
       }
       if (a && a.sinaf) tasks.push(wrap(sinaFutDaily(key, a, m), 'sina'));
+      /* v794b【美股指数日K CNBC 兜底】东财全挂（251.SOX 空包等）时，SOX/SPX/NDX/DJI
+       * 的竞速层原本没有任何可用源（无腾讯/新浪码）→ 只剩国内常不通的 Yahoo 最后一道
+       * → 必超时。CNBC 1Y 日线 0.6–1.8s 实测可用，进竞速并列（快且稳）。 */
+      if (a && a.grp === 'us' && a.kind === 'index' && CNBC_IDX[key]) {
+        tasks.push(wrap(cnbcDaily(CNBC_IDX[key]), 'cnbc'));
+      }
       const code = txStockCode(key);
       if (code) tasks.push(wrap(txDaily(code, m), 'tencent'));
       /* v543【同花顺日K已移出竞速】实测 `line/<sym>/01/last.js` 只返回 140 根（≈7 个月；
