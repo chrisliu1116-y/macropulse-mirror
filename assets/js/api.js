@@ -2677,6 +2677,41 @@
         }
       }
     }
+    /* v796【新美股 ETF 常规收盘价 -- 兜底】LYTE 等新 ETF：腾讯无码 / Yahoo 国内不通
+     * → batchQuote 全链拿不到常规报价，列表与详情右上角大数字恒 `--`（12-18 用户
+     * 截图实锤：暗盘/夜盘行都有、常规收盘 `--`）。而 extQuotes 的 cnbcUsExtOf 已拿到
+     * regClose（=rec.base，最近常规收盘）与 prevClose（上一场常规昨收）→
+     * regularPct=(regClose-preClose)/preClose 正是「最近常规收盘 + 全天涨幅」，
+     * 与列表大数字口径一致。常规报价缺失的 usstock 用它补漏（先查 extCache 命中，
+     * 未命中限 8 只现拉），regFallback 标记如实标注来源。 */
+    try {
+      const _qfNeed = keys.filter(k => {
+        if (out[k]) return false;
+        const a = U.get(k);
+        return !!(a && a.grp === 'usstock');
+      });
+      if (_qfNeed.length) {
+        const _qfLive = [];
+        _qfNeed.forEach(k => {
+          const rec = (extCache.get(k) || {}).d;
+          if (rec && rec.base > 0 && rec.prevClose > 0) {
+            out[k] = { price: rec.base, prev: rec.prevClose, chg: rec.base - rec.prevClose,
+              pct: rec.regularPct, prevClose: rec.prevClose, regFallback: true, src: 'cnbc', at: Date.now() };
+          } else if (_qfLive.length < 8) _qfLive.push(k);
+        });
+        await Promise.all(_qfLive.map(async k => {
+          try {
+            const a = U.get(k);
+            if (!a.extSym) return;
+            const rec = await cnbcUsExtOf(a.extSym, null, k);
+            if (rec && rec.base > 0 && rec.prevClose > 0) {
+              out[k] = { price: rec.base, prev: rec.prevClose, chg: rec.base - rec.prevClose,
+                pct: rec.regularPct, prevClose: rec.prevClose, regFallback: true, src: 'cnbc', at: Date.now() };
+            }
+          } catch (eQ3) { /* 单只失败不影响整批 */ }
+        }));
+      }
+    } catch (eQF2) { /* 回填失败不影响主链 */ }
     Object.keys(out).forEach(k => { cache.set('q:' + k, { t: Date.now(), d: out[k] }); });
     return out;
   }
@@ -3286,6 +3321,27 @@
         });
       });
     }
+    /* v796【新美股 ETF 常规收盘价 -- 兜底】LYTE 等新 ETF：腾讯无码 / Yahoo 国内不通
+     * → 常规报价缺失，列表与详情右上角大数字恒 `--`（12-18 用户截图实锤：暗盘/夜盘
+     * 行都有、常规收盘 `--`）。而 cnbcUsExtOf 已拿到 regClose（=rec.base，12-17 收盘）
+     * 与 prevClose（上一场常规昨收）→ regularPct=(regClose-preClose)/preClose——语义
+     * 就是「最近常规收盘 + 全天涨幅」，与列表大数字口径一致。这里对常规报价缺失的
+     * usstock 用它回填 'q:' 报价缓存（regFallback 标记），消除空白。 */
+    try {
+      want.forEach(k => {
+        const a = U.get(k);
+        const rec = out[k];
+        if (!a || a.grp !== 'usstock' || !rec) return;
+        const q0 = cachedQuote(k);
+        if (q0 && q0.price > 0) return;                       // 已有常规报价，不覆盖
+        if (!(rec.base > 0) || !(rec.prevClose > 0)) return;  // 无有效常规收盘基准
+        cache.set('q:' + k, { t: now, d: {
+          price: rec.base, prev: rec.prevClose,
+          chg: rec.base - rec.prevClose, pct: rec.regularPct,
+          prevClose: rec.prevClose, regFallback: true, src: 'cnbc', at: now
+        } });
+      });
+    } catch (eQF) { /* 回填失败不影响延展价 */ }
     return out;
   }
 

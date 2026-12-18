@@ -7111,6 +7111,19 @@
         return ph;
       } catch (e) { return ''; }
     })();
+    /* v796【夜盘窗口内「无成交」≠清算窗口】夜盘候选窗口（21:00–次日04:00 ET）里
+     * 薄流动性品种（LYTE 类新 ETF/OTC）夜盘末点 >20 分钟无新成交 → judgeUsNight
+     * 返回 closed（label 无成交）——上面 v609 映射会把它错当「盘后/清算窗口」：
+     * note 误报「收盘后清算窗口」、按钮误叫「盘后分时」（12-18 用户截图实锤）。
+     * 这里标记出来，按钮文案保持「夜盘分时」、note 走清淡成交专用文案。 */
+    const _nightNoTrade = (() => {
+      try {
+        const st0 = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
+        return !!(st0 && st0.phase === 'closed'
+          && w.Session.usNightWindowNow && w.Session.usNightWindowNow()
+          && U.get(S.sheetKey) && U.get(S.sheetKey).grp === 'usstock');
+      } catch (e) { return false; }
+    })();
     /* v576【用户 20:05 截图根因】韩股盘后 20:00 KST 一结束，phase 就从 post 变 closed；
      * 旧条件把按钮立刻隐藏，哪怕 Naver 已拿到完整盘后分钟、chart.extAvailable=true。
      * 韩股闭市后保留「常规分时 / 盘后分时」入口供回看；美股及其它品种门控不变。 */
@@ -7148,11 +7161,16 @@
         else if ((a.grp === 'us' || a.grp === 'usstock') && a.kind === 'index' && !a.minSpan) text = '美股指数没有盘前盘后逐笔行情（东财 / Nasdaq / Yahoo 三源均只提供常规时段 9:30–16:00 ET），故不提供延展时段分时';
       }
       /* v794：清算窗口（20:00–21:00 ET，北京 09:00–10:00）回看上一场盘后段时，
-       * 提示夜盘即将开盘（官方清算 1 小时无成交）。 */
+       * 提示夜盘即将开盘（官方清算 1 小时无成交）。
+       * v796：夜盘窗口内的「无成交」（薄流动性品种夜盘末点 >20 分钟，如 LYTE）
+       * 不是清算窗口——usNightWindowNow() 与清算窗口互斥（candidate 从 21:00 起），
+       * 这里优先给清淡成交专用文案，不再误报清算窗口。 */
       if (S.sheetMode === 'min' && show && a && (a.grp === 'usstock' || (a.grp === 'us' && a.kind !== 'index'))) {
         try {
           const _stN = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
-          if (_stN && _stN.phase === 'closed' && phaseNow === 'post') {
+          if (_nightNoTrade) {
+            text = '该品种夜盘交投较清淡（免费源聚合延迟），当前显示最近一笔夜盘成交；夜盘持续至次日 04:00 ET';
+          } else if (_stN && _stN.phase === 'closed' && phaseNow === 'post') {
             text = '现在是收盘后清算窗口（20:00–21:00 ET）；夜盘 21:00 ET（北京 10:00）开盘后自动切换夜盘分时';
           }
         } catch (eN2) { }
@@ -7168,7 +7186,7 @@
       const _st = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
       _isNight = !!(_st && _st.night);
     } catch (e) {}
-    const secLabel = _isNight ? '夜盘分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
+    const secLabel = (_isNight || _nightNoTrade) ? '夜盘分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
     const secBtn = bar.querySelector('button[data-x="1"]');
     if (secBtn) secBtn.textContent = secLabel;
     const on = effMinExt();
