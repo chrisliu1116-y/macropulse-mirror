@@ -1422,6 +1422,18 @@
 
       // ---------- 十字光标图例 ----------
       const regClose = (isMin && data.regClose) || 0;
+      /* v795【图例基准最后一道防线】盘前/盘后/夜盘涨跌幅基准必须=蓝段(reg)末点
+       * close（用户 12-18 口径：以上一次常规收盘价为基准）。若 data.regClose 与
+       * 当前蓝段末点偏差 >1%（说明 regClose 被上游链路污染成旧场收盘），强制以
+       * 蓝段末点为准——保证图例涨幅与图上蓝线收盘严格一致。 */
+      const regCloseSafe = (() => {
+        if (!isMin || !regClose) return regClose;
+        try {
+          const _lr = pts.filter(p => p.seg === 'reg').pop();
+          if (_lr && _lr.close > 0 && Math.abs(_lr.close - regClose) / regClose > 0.01) return _lr.close;
+        } catch (eRcs) {}
+        return regClose;
+      })();
       const last = view[view.length - 1];
       this._lastPtTime = last ? last.time : null;
       const prev = isMin ? (data.preClose || last.close) : pts[Math.max(0, pts.length - 2)].close;
@@ -1452,7 +1464,7 @@
           /* v215：盘前涨跌幅的基准是「上一交易日常规收盘」（regClose），
            * 不是 data.preClose（那是常规段的昨收，比常规收盘早一天）。
            * 以前拿 preClose 当分母，盘前 +1.18% 会被算成 +2.x%。 */
-          const basePre = regClose || prev;
+          const basePre = regCloseSafe || prev;
           const v = basePre ? (p.close - basePre) / basePre * 100 : null;
           const _night = isNightPt(p);
           return `<span class="lg-item lg-pre">${_night ? '夜盘' : '盘前'}${v != null ? ' ' + (v >= 0 ? '+' : '') + v.toFixed(2) + '%' : ''}</span>`;
@@ -1464,8 +1476,8 @@
           const auc = p.auction
             ? '<span class="lg-item lg-ext" title="韩股 15:40–16:00 的收盘定价（장후 종가매매）：整段只有一个成交价，之后 16:00 起才是 Nextrade 连续盘后">收盘定价</span>'
             : '';
-          if (!regClose) return '<span class="lg-item lg-post">盘后</span>' + auc;
-          const v = (p.close - regClose) / regClose * 100;
+          if (!regCloseSafe) return '<span class="lg-item lg-post">盘后</span>' + auc;
+          const v = (p.close - regCloseSafe) / regCloseSafe * 100;
           return `<span class="lg-item lg-post">盘后 <b>${priceFmt(p.close)}</b> ${v >= 0 ? '+' : ''}${v.toFixed(2)}%</span>` + auc;
         }
         return '';

@@ -2892,6 +2892,32 @@
   const CNBC_IDX = { SPX: '.SPX', NDX: '.IXIC', SOX: '.SOX', DJI: '.DJI', VIX: '.VIX' };
   const extCache = new Map();   // key -> { at, d }
 
+  /* v795【全品种 CNBC 日K符号映射】供 candles 补长/兜底（cnbcDaily）。2026-12-18
+   * 全量实测（charts/1Y.json≈501 根/2 年日线）：美股指数 .XXXX、美股个股/ADR/ETF
+   * 纯 ticker（=extSym）、港股 XXXX.HK（≥4 位）、韩股 XXXXXX.KS、日股 XXXX.T
+   * （兼容 4 位纯数字与 JPX 新式 3位+字母如 285A.T）、台股 XXXX.TW、
+   * 港/韩/日/台指数 .HSI/.HSTECH/.KS11/.N225/.TWII；A股/商品/外汇/加密
+   * CNBC 该端点无数据（200 空包实测）→ 返回 null 不接入。 */
+  function cnbcDailySym(key, a) {
+    if (!a || !key) return null;
+    const s = String(key);
+    if (a.grp === 'us') return (a.kind === 'index' && CNBC_IDX[s]) || null;
+    if (a.grp === 'usstock') return a.extSym ? String(a.extSym).toUpperCase() : null;
+    if (a.grp === 'hkstock') return /^\d{1,5}$/.test(s) ? ('0000' + s).slice(-4) + '.HK' : null;
+    if (a.grp === 'krstock') return /^\d{6}$/.test(s) ? s + '.KS' : null;
+    if (a.grp === 'jpstock') return (/^\d{4}$/.test(s) || /^\d{3}[0-9A-Z]$/.test(s)) ? s + '.T' : null;
+    if (a.grp === 'twstock') return /^\d{4}$/.test(s) ? s + '.TW' : null;
+    if (a.grp === 'apac') {
+      if (s === 'HSI') return '.HSI';
+      if (s === 'HSTECH') return '.HSTECH';
+      if (s === 'KS11') return '.KS11';
+      if (s === 'N225') return '.N225';
+      if (s === 'TWII') return '.TWII';
+      return null;
+    }
+    return null;
+  }
+
   function cnbcSym(key, a) {
     if (!a) return '';
     if (a.grp === 'usstock') return a.extSym || '';
@@ -4505,19 +4531,18 @@
          * 按「官方优先、够长才用」的顺序补：① Nasdaq historical（国内可达）
          * ② Yahoo（国内一般不通，留作海外网络下的兜底）。谁长用谁。 */
         const need = mode === 'd' ? 1200 : mode === 'w' ? 260 : 60;
-        /* v794b【美股指数日K CNBC 补长】费半（251.SOX）东财历史极短（v166 实测 89 根，
-         * 2026-07 起），触发补长链后 nasdaqHistorical（api.nasdaq.com 国内不可达 +
-         * 20s 代理闸）与 Yahoo ^SOX（国内常不通）双双挂死 → 详情页 6s 总闸先到
-         * →「数据加载失败：详情加载超时 6s」（12-18 用户截图实锤；SPX/NDX/DJI 能出
-         * 是因为其东财段+补长恰好凑够或未走到死源）。实测 CNBC 1Y.json 就是日线
-         * （.SOX/.SPX/.IXIC/.DJI 各 501 根、2024-12-18 起全 OHLC，0.6–1.8s，CORS 全开，
-         * .SOX 末根 close 10180.03 与页面报价一致）——插到慢源之前补长；
-         * CNBC 命中 ≥450 根（≈两年日线全量）即视为补足，跳过慢速 nasdaq/yahoo，
-         * 避免 6s 预算被拖爆。CNBC 2 年之外的更早历史仍可在快网络下由 nasdaq 补。 */
+        /* v794b→v795【CNBC 日K补长，扩展到全品种映射】费半（251.SOX）东财历史极短
+         * （v166 实测 89 根），触发补长链后 nasdaqHistorical（20s 代理闸）与 Yahoo
+         * （国内常不通）双双挂死 → 详情 6s 总闸先到（12-18 用户截图实锤）。
+         * v795 经 cnbcDailySym 扩展到美股个股/港/韩/日/台（实测 .SOX/NVDA/0700.HK/
+         * 005930.KS/9984.T/2330.TW 等 478–501 根、0.6–1.9s、CORS 全开）——插到慢源
+         * 之前补长；命中 ≥450 根（≈两年日线全量）置 _cnbcFull 跳过慢速 nasdaq/yahoo，
+         * 防止 6s 预算被拖爆。CNBC 挂 → 落 nasdaq/yahoo 原序；不动东财主源。 */
+        const _cdSym = cnbcDailySym(key, a);
         let _cnbcFull = false;
-        if (pts.length < need && a.grp === 'us' && a.kind === 'index' && CNBC_IDX[key]) {
+        if (pts.length < need && _cdSym) {
           try {
-            const cb = await cnbcDaily(CNBC_IDX[key]);
+            const cb = await cnbcDaily(_cdSym);
             if (cb && cb.length > pts.length) {
               const longPts = mode === 'd' ? cb : aggregate(cb, mode);
               pts = mergeKlineHistory(pts, longPts, mode);
@@ -4611,11 +4636,13 @@
         if (oi) tasks.push(wrap(okxCandles(oi, '1D', m).then(ps => shift(ps, 28800)), 'okx'));
       }
       if (a && a.sinaf) tasks.push(wrap(sinaFutDaily(key, a, m), 'sina'));
-      /* v794b【美股指数日K CNBC 兜底】东财全挂（251.SOX 空包等）时，SOX/SPX/NDX/DJI
-       * 的竞速层原本没有任何可用源（无腾讯/新浪码）→ 只剩国内常不通的 Yahoo 最后一道
-       * → 必超时。CNBC 1Y 日线 0.6–1.8s 实测可用，进竞速并列（快且稳）。 */
-      if (a && a.grp === 'us' && a.kind === 'index' && CNBC_IDX[key]) {
-        tasks.push(wrap(cnbcDaily(CNBC_IDX[key]), 'cnbc'));
+      /* v794b→v795【CNBC 日K竞速兜底，扩展到全品种映射】东财全挂时原竞速层对
+       * 美股个股/港/韩/日/台基本无源（美股无腾讯日K码、韩日台 Yahoo 国内常不通）
+       * → 只剩 Yahoo 最后一道必超时。cnbcDaily 0.6–1.9s 实测可用，按 cnbcDailySym
+       * 映射并列进竞速（门槛 wrap ≥20 根）。 */
+      {
+        const _cdSym = cnbcDailySym(key, a);
+        if (_cdSym) tasks.push(wrap(cnbcDaily(_cdSym), 'cnbc'));
       }
       const code = txStockCode(key);
       if (code) tasks.push(wrap(txDaily(code, m), 'tencent'));
@@ -6092,7 +6119,15 @@
         }
       } catch (eF) {}
       const _payload = JSON.stringify({
-        t: Date.now(), full: _full, r: { points: _cachePts, preClose: r.preClose, regClose: r.regClose,
+        t: Date.now(), full: _full, r: { points: _cachePts, preClose: r.preClose,
+          /* v795【regClose 以缓存 reg 段末点重算】不再透传 r.regClose——v659 拼接
+           * 产物（regFromCache）的 regClose 可能已被污染成旧场收盘，固化后第二天
+           * 夜盘窗口会把旧收盘当「最近常规收盘」→ 详情夜盘涨幅全错（12-18
+           * 用户实锤：列表 -2.78% vs 详情 +12.59%）。缓存里 reg 段末点 close
+           * 就是该场真实收盘，regClose 与数据永远自洽。 */
+          regClose: _cachePts.some(p => p.seg === 'reg')
+            ? (_cachePts.filter(p => p.seg === 'reg').pop() || {}).close || r.regClose
+            : r.regClose,
           src: r.src, ext: r.ext, unit: r.unit }
       });
       const _doWrite = () => { try { localStorage.setItem(minCacheKey(key), _payload); } catch (eW2) {} };
@@ -6161,17 +6196,44 @@
      * 今天数据。真收盘/盘中仍走各自原逻辑（收盘整条缓存已在上面 return）。 */
     try {
       const _ph = (w.Session && w.Session.state) ? (w.Session.state(key) || {}).phase : '';
-      if ((_ph === 'pre' || _ph === 'post') && r && r.points && r.points.some(p => p.seg)) {
-        const _cached = readMinCache(key);
-        if (_cached && _cached.points && _cached.points.length >= 15) {
-          const _ext = r.points.filter(p => p.seg && p.seg !== 'reg');   // 今天的盘前/盘后段
-          const _liveReg = r.points.filter(p => p.seg === 'reg');
-          const _reg = _cached.points.map(p => (p.seg === 'reg' ? p : Object.assign({}, p, { seg: 'reg' })));
-          /* 只在缓存 reg 不比实时 reg 短时才替换（残缺缓存不能覆盖完整实时段） */
-          if (_reg.length >= _liveReg.length && _ext.length) r = Object.assign({}, r, {
-            points: _reg.concat(_ext), regClose: _cached.regClose || _reg[_reg.length - 1].close,
-            regFromCache: true    // 独立标记：蓝色reg段来自缓存、黄色段实时（不污染src白名单）
-          });
+      /* v795【夜盘窗口禁用 v659 缓存拼接 · 夜盘涨幅基准统一】
+       * 12-18 用户实锤（列表 -2.78% vs 详情 +12.59%）：夜盘窗口（phase='pre'，
+       * v794 全库夜盘标记后个股有成交即保持 pre）v659 会触发，而缓存里躺着
+       * 旧场 reg + 被透传污染的旧 regClose——只比根数（420==420 恒成立）→ 旧蓝段
+       * 覆盖实时 reg、图例夜盘涨幅拿旧收盘当基准 → 每只都是假的「涨」。
+       * 夜盘窗口 cnbcUsMinutes 同源已给「最近常规场完整 reg + 今晚夜盘」，
+       * regClose 天然正确，不需要也不允许缓存拼接。 */
+      const _stN = (w.Session && w.Session.state) ? (w.Session.state(key) || {}) : null;
+      if (_stN && _stN.night === true) {
+        /* 夜盘窗口直接跳过拼接（包括不读缓存） */
+      } else if ((_ph === 'pre' || _ph === 'post') && r && r.points && r.points.some(p => p.seg)) {
+        const _liveRegCnt = r.points.filter(p => p.seg === 'reg').length;
+        /* v795【实时 reg 完整时禁拼】实时链（v791 起 = cnbcUsMinutes 同源）已带
+         * 「最近常规场完整 reg + 实时延展段」，regClose 天然正确；v659 只服务
+         * 「实时链缺 reg / reg 残缺」的降级场景（v215 nasdaq 缺 reg → 东财补）。
+         * 实时 reg ≥60 根即视为完整，任何缓存都不得覆盖。 */
+        if (_liveRegCnt < 60) {
+          const _cached = readMinCache(key);
+          if (_cached && _cached.points && _cached.points.length >= 15) {
+            const _ext = r.points.filter(p => p.seg && p.seg !== 'reg');   // 今天的盘前/盘后段
+            const _liveReg = r.points.filter(p => p.seg === 'reg');
+            /* v795【只认缓存里真正的 reg 段】旧逻辑 map 强转把缓存里残留的
+             * 夜盘/盘前段也标成 reg，这里只取 seg==='reg'。 */
+            const _reg = _cached.points.filter(p => p.seg === 'reg');
+            /* v795【日期守卫】缓存 reg 末点必须 ≥ 实时 reg 末点 -60s——
+             * 旧场缓存不得覆盖新场实时 reg（否则基准收盘退回旧场，涨幅全错）。 */
+            const _regEnd = _reg.length ? _reg[_reg.length - 1] : null;
+            const _liveRegEnd = _liveReg.length ? _liveReg[_liveReg.length - 1] : null;
+            const _ok = _regEnd && _liveRegEnd ? (_regEnd.time >= _liveRegEnd.time - 60) : (_reg.length >= _liveReg.length);
+            /* 缓存 reg 不比实时 reg 短时才替换（残缺缓存不能覆盖完整实时段） */
+            if (_ok && _reg.length >= _liveReg.length && _ext.length) r = Object.assign({}, r, {
+              points: _reg.concat(_ext),
+              /* v795【regClose 以所选 reg 段末点重算】不透传缓存自带的 regClose
+               * 字段（可能已被上一轮拼接污染成旧收盘）。 */
+              regClose: _reg[_reg.length - 1].close,
+              regFromCache: true    // 独立标记：蓝色reg段来自缓存、黄色段实时（不污染src白名单）
+            });
+          }
         }
       }
     } catch (eSeg) {}
@@ -6574,7 +6636,7 @@
 
   w.API = {
     /* v791：纯函数单测钩子（无网络/无副作用） */
-    _test: { cnbcUsSegments: cnbcUsSegments, pickDayBars: pickDayBars, staleAllowMs: staleAllowMs },
+    _test: { cnbcUsSegments: cnbcUsSegments, pickDayBars: pickDayBars, staleAllowMs: staleAllowMs, cnbcDailySym: cnbcDailySym },
     candles, intraday, minutes, quote, batchQuote, dexQuote, extQuote, extQuotes, hlQuote, hlMids, jpPtsQuote, krNaverMinutes,
     warmVix, cnbcDaily, cnbcIntraday,
     status, tradingViewURL, tMin, tDay, emQuiet: EM_QUIET, bgBegin, bgEnd, isBg,
