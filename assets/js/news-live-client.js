@@ -1797,7 +1797,7 @@
     const V94_NORM_GEO = /胡塞|也门|乌克兰|俄军|乌军|基辅|扎波罗热|顿巴斯|敖德萨|彼尔姆|塔甘罗格|列宁格勒|涅温诺梅斯克|克拉斯诺达尔|黑海|无人机|科威特|阿里·萨利姆|霍尔木兹|油轮|商船|船只|船运|中央司令部|美军将继续.{0,4}封锁|扬言打破.{0,4}封锁|部署导弹计划/;
     if (/导弹.{0,6}(?:坠入|落入|击中).{0,6}(?:波兰|北约|罗马尼亚|立陶宛)/.test(t) && !/尚不清楚|评估仍在进行/.test(t)) return true;
     if (STATE_WAR.test(t) && HARD_REAL.test(t) && !/核设施/.test(t)
-      && !V94_NORM_GEO.test(t) && !SPECULATION.test(t) && !/尚不清楚|评估仍在进行/.test(t)) return true;
+      && !V94_NORM_GEO.test(t) && !SPECULATION.test(t) && !/尚不清楚|评估仍在进行|联合生产|生产线|意向书|军售|采购|测试了|试射|军演|演习|尽管面临|海关数据|过去.{0,6}(?:个月|年)内/.test(t)) return true;
 
     /* ---- 支柱 3 扩展：关键航道实质封锁/断航或连带油价异动才进 A ---- */
     if (/(红海|霍尔木兹|苏伊士|曼德海峡|波斯湾)/.test(t)
@@ -3072,7 +3072,8 @@
       if (/美元指数|DXY/.test(head) && mxPct >= VOL_THRESHOLDS.DXY_A) return ['A', '外汇'];
       if (/离岸人民币|在岸人民币|人民币汇率|USDCNH/.test(head)
         && (mxPct >= VOL_THRESHOLDS.CNH_PCT_A || maxBp >= VOL_THRESHOLDS.CNH_BP_A)) return ['A', '外汇'];
-      if (/日元|欧元|USDJPY|EURUSD/.test(head) && mxPct >= VOL_THRESHOLDS.FX_MAJOR_A) return ['A', '外汇'];
+      if (/日元|欧元(?!区)|USDJPY|EURUSD/.test(head) && mxPct >= VOL_THRESHOLDS.FX_MAJOR_A
+        && !/年率|月率|季率|同比|环比|产出|零售|通胀|CPI|PPI|GDP|失业率/.test(head)) return ['A', '外汇'];
       if (/(10年期|十年期|10Y).{0,8}美债|美债.{0,8}(10年期|十年期|10Y)/.test(head)
         && maxBp >= VOL_THRESHOLDS.US10Y_BP_A) return ['A', '美债'];
 
@@ -3481,7 +3482,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 94;
+  const GRADE_VER = 95;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
