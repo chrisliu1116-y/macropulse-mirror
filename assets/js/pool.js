@@ -180,23 +180,27 @@
       load();
       if (!items || !items.length) return 0;
       var have = Object.create(null);
-      for (var i = 0; i < mem.length; i++) have[mem[i].id] = mem[i];
+      var pos = Object.create(null);
+      for (var i = 0; i < mem.length; i++) { have[mem[i].id] = mem[i]; pos[mem[i].id] = i; }
       var added = 0, upgraded = 0;
       for (var j = 0; j < items.length; j++) {
         var o = slim(items[j]);
         if (!o) continue;
         var old = have[o.id];
         if (old) {
-          /* 同 id 已有：默认不覆盖（池子里那份是富化过的、更完整）。
-           * 但【分级口径版本】不同时必须覆盖 —— 只补 gv 字段、保留原有富化内容，
-           * 这样既不会每次启动都重算，也不会把池子的挂载信息冲掉。 */
+          /* 同 id 已有：同口径默认不覆盖（池子里那份是富化过的、更完整）。
+           * 【分级口径变了】old.gv !== o.gv 且 o.gv 有效时，用新口径重算后的
+           * 整条覆盖（级别/分类/挂载都随新规则刷新），不能只补 gv ——
+           * 只补 gv 会留下「新 gv + 旧 level」的脏条目，下次重载不再重算。 */
           if ((Number(old.gv) || 0) !== (Number(o.gv) || 0) && o.gv) {
-            old.gv = o.gv;
+            mem[pos[o.id]] = o;
+            have[o.id] = o;
             upgraded++;
           }
           continue;
         }
         have[o.id] = o;
+        pos[o.id] = mem.length;
         mem.push(o);
         added++;
       }
@@ -207,6 +211,31 @@
         scheduleSave();
       }
       return added;
+    } catch (e) {
+      lastErr = String((e && e.message) || e);
+      return 0;
+    }
+  }
+
+  /**
+   * 按 id 删除条目（存量重算后判 C 出清用），返回实际删除条数。
+   * 必须同步 scheduleSave，否则下次重载又把旧 C 条目读回池子。
+   */
+  function remove(ids) {
+    try {
+      load();
+      if (!ids || !ids.length) return 0;
+      var set = Object.create(null);
+      for (var k = 0; k < ids.length; k++) set[String(ids[k])] = 1;
+      var before = mem.length;
+      var out = [];
+      for (var i = 0; i < mem.length; i++) {
+        if (!set[String(mem[i].id)]) out.push(mem[i]);
+      }
+      mem = out;
+      var dropped = before - mem.length;
+      if (dropped > 0) scheduleSave();
+      return dropped;
     } catch (e) {
       lastErr = String((e && e.message) || e);
       return 0;
@@ -380,6 +409,7 @@
     KEY: KEY,
     load: load,
     merge: merge,
+    remove: remove,
     prune: prune,
     list: list,
     save: save,

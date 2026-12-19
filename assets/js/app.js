@@ -8608,7 +8608,7 @@
        * → 旧级永久残留（用户实测 5 小时后哥伦比亚 FARC 稿仍标 S）。
        * 修：首屏保留条目原 gv（pending 条目不洗白），重算完成后再写 GV
        * 并 poolSync 持久化（见重算器 _step 尾部）。 */
-      if (GV && it.gv === GV) n.gv = GV;   // 已是当前口径才写；pending 条目保留旧 gv
+      if (GV) n.gv = (it.gv === GV) ? GV : (Number(it.gv) || 0);   // 已是当前口径才写；pending 条目必保留旧 gv（防 normItem 默认填新 GV）
       /* v646【存量已洗白的自愈】历史版本曾把「旧S级+新gv」写回池子，这些条目
        * gv 已等于 GV、不会再进 pending，于是旧 S 永久残留（用户实测 5 小时
        * 前的哥伦比亚 FARC 稿仍标 S）。对 gv 已匹配的 S 条目做一次轻量 _grade
@@ -8679,13 +8679,26 @@
             }
           } catch (e2) {}
         } else {
-          /* v626 假 S 出清：原级 S 且当前规则不再判 S → 出清 */
+          /* 出清：_enrich 返回 null 即当前口径判 C（C 级一律不入流），
+           * 无论旧级是 S/A/B 都必须从内存流与本地池同步删除。
+           * 原逻辑只处理「旧 S 降级」，旧 A/B 升 v94 后新判 C 会永久留在池里
+           * （每次启动重算又保留）→ 存量 C 残留展示。 */
           try {
             const _regrade = w.LiveNews._grade
               ? w.LiveNews._grade(it.title, it.brief, it.important, it.stocks, it.src) : null;
-            if (String(it.level || '').toUpperCase() === 'S'
-              && _regrade && _regrade[0] !== 'S') {
+            if (_regrade && _regrade[0] === 'C') {
               S.news = S.news.filter(x => !(x && x.id === it.id));
+              try {
+                if (w.NewsPool && typeof w.NewsPool.remove === 'function') w.NewsPool.remove([it.id]);
+              } catch (eRm) {}
+            } else if (_regrade && String(it.level || '').toUpperCase() === 'S' && _regrade[0] !== 'S') {
+              /* 异常兜底（_enrich 抛错但 _grade 可判非 C）：就地更新为当前规则级别 */
+              const _idxR = S.news.findIndex(x => x && x.id === it.id);
+              if (_idxR >= 0) {
+                const _oldR = S.news[_idxR];
+                const _newR = Object.assign({}, _oldR, { level: _regrade[0], cat: _regrade[1] || _oldR.cat, gv: GV });
+                S.news[_idxR] = _newR;
+              }
             }
           } catch (eGrade) {}
         }
