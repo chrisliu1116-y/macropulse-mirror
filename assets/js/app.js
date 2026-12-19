@@ -8653,9 +8653,18 @@
       let _gapMs = GAP_MS;     // v764：熔断后拉长
       let _syncAcc = 0;       // v763：poolSync 节流累计计数
       let _syncLastT = 0;     // v763：上次 poolSync 落盘时刻
+      let _renderLastT = 0;   // v797b：重算改判后节流重绘
       const _bootT0 = Date.now();   // v764：冷启动时刻（60s 让路基准）
+      /* v797b【升级洗池首屏仍见旧A】存量条目 gv 落后时首屏先按旧级渲染；
+       * 以前一律等 60s 才重算，用户升级后立刻打开会看到旧 A 级（霍尔木兹等）
+       * 挂在「重点」里几十秒。若待重算队列里有旧 S/A，跳过 60s 让路并优先
+       * 处理 S/A（新口径下多降为 B），改判后立刻节流重绘。只对升级首次生效。 */
+      const _rkPend = (x) => ({ S: 3, A: 2, B: 1 }[String((x && x.level) || '').toUpperCase()] || 0);
+      const _legacyHot = pending.some(x => _rkPend(x) >= 2);
+      if (_legacyHot) { try { pending.sort((a, b) => _rkPend(b) - _rkPend(a)); } catch (eSort) {} }
       const _byId = new Map();
       try { out.forEach(x => { if (x && x.id) _byId.set(x.id, x); }); } catch (e) {}
+      /* 返回 true = 可见分级/分类变化（或出清），供 _step 触发重绘 */
       const _recalcOne = (it) => {
         let fresh = null;
         try {
@@ -8675,7 +8684,12 @@
               n.fromCache = true;
               if (GV) n.gv = GV;
               const idx = S.news.findIndex(x => x && x.id === it.id);
-              if (idx >= 0) S.news[idx] = n;
+              if (idx >= 0) {
+                const _prev = S.news[idx];
+                S.news[idx] = n;
+                return !_prev || String(_prev.level) !== String(n.level)
+                  || String(_prev.cat || '') !== String(n.cat || '');
+              }
             }
           } catch (e2) {}
         } else {
@@ -8687,10 +8701,12 @@
             const _regrade = w.LiveNews._grade
               ? w.LiveNews._grade(it.title, it.brief, it.important, it.stocks, it.src) : null;
             if (_regrade && _regrade[0] === 'C') {
+              const _had = S.news.some(x => x && x.id === it.id);
               S.news = S.news.filter(x => !(x && x.id === it.id));
               try {
                 if (w.NewsPool && typeof w.NewsPool.remove === 'function') w.NewsPool.remove([it.id]);
               } catch (eRm) {}
+              return _had;
             } else if (_regrade && String(it.level || '').toUpperCase() === 'S' && _regrade[0] !== 'S') {
               /* 异常兜底（_enrich 抛错但 _grade 可判非 C）：就地更新为当前规则级别 */
               const _idxR = S.news.findIndex(x => x && x.id === it.id);
@@ -8698,10 +8714,12 @@
                 const _oldR = S.news[_idxR];
                 const _newR = Object.assign({}, _oldR, { level: _regrade[0], cat: _regrade[1] || _oldR.cat, gv: GV });
                 S.news[_idxR] = _newR;
+                return true;
               }
             }
           } catch (eGrade) {}
         }
+        return false;
       };
       const _idle = (fn, ms) => {
         /* v635：不设 timeout——不再强制 deadline，纯空闲才跑；
@@ -8716,16 +8734,18 @@
         try {
         try { if (d.hidden) { _idle(_step, 1500); return; } } catch (e) {}   // 页面隐藏即暂停
         /* v764：冷启动前 60 秒让路——历史池子 enrich 重算延后（新来的实时快讯照常
-         * 走 collect 即时处理），避免与启动关键路径（行情/缩略图/报价）抢主线程。 */
-        if (Date.now() - _bootT0 < 60000) { _idle(_step, 2000); return; }
+         * 走 collect 即时处理），避免与启动关键路径（行情/缩略图/报价）抢主线程。
+         * v797b：队列含旧 S/A（升级后首屏仍是旧 A）时不等，立即开始洗池。 */
+        if (!_legacyHot && Date.now() - _bootT0 < 60000) { _idle(_step, 2000); return; }
         const t0 = Date.now();
         let n = 0;
+        let _chunkChanged = false;
         while (_pi < pending.length && n < CHUNK && Date.now() - t0 < SLICE_MS) {
           /* v764：单条熔断——_recalcOne 单条 >500ms 记 ID 跳过并拉长片间间隔，
            * 绝不允许单条 8~16s 的 _enrich 占轴（真机 lt=16724ms 根因）。 */
           const _oneT0 = (w.performance && performance.now) ? performance.now() : Date.now();
           let _slow = false;
-          try { _recalcOne(pending[_pi]); } catch (e) {}
+          try { _chunkChanged = !!_recalcOne(pending[_pi]) || _chunkChanged; } catch (e) {}
           const _oneMs = Math.round(((w.performance && performance.now) ? performance.now() : Date.now()) - _oneT0);
           if (_oneMs > 500) {
             _slow = true;
@@ -8750,11 +8770,20 @@
             try { poolSync(); } catch (eSync) {}
           }
         }
+        /* v797b：改判/出清后必须主动重绘，否则只是 S.news 数据变了，
+         * 界面仍显示旧 A 卡（直到下一轮有新稿触发 renderFeed）。 */
+        if (_chunkChanged && Date.now() - _renderLastT > 1200) {
+          _renderLastT = Date.now();
+          try { renderFeed(true); } catch (eRd) {}
+        }
         if (_pi < pending.length) {
           _idle(_step, _gapMs);   // 片间让出（熔断后 _gapMs=5s），且只在空闲时继续
-        } else if ((_syncAcc || 0) > 0) {
-          /* 全部重算完，把最后一批写回（不丢尾片） */
-          try { _syncAcc = 0; poolSync(); } catch (eSync2) {}
+        } else {
+          if ((_syncAcc || 0) > 0) {
+            /* 全部重算完，把最后一批写回（不丢尾片） */
+            try { _syncAcc = 0; poolSync(); } catch (eSync2) {}
+          }
+          if (_chunkChanged) { try { renderFeed(true); } catch (eRd2) {} }
         }
         } finally { _stepRunning = false; }   // v785 P0-3
       };
