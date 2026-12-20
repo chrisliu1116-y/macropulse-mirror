@@ -603,12 +603,25 @@
   }
 
   /* ---------------- 时间 ---------------- */
-  function agoText(ts) {
-    const s = Math.floor((Date.now() - ts) / 1000);
-    if (s < 60) return '刚刚';
-    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
-    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
-    return Math.floor(s / 86400) + ' 天前';
+  /* v805【新闻日期口径】按自然日分档（前面 HH:MM 不变）：
+   *   当天 → 刚刚 / N 分钟前 / N 小时前（沿用原相对时间）
+   *   昨天 → 「昨天」（15:30 · 昨天）
+   *   前天及更早 → 日期「MM-DD」（16:50 · 12-01），不再显示「2 天前/3 天前」。
+   * 第二参 nowTs 仅用于回归测试；线上不传 = Date.now()。 */
+  function agoText(ts, nowTs) {
+    if (!isFinite(ts)) return '';
+    const now = new Date(nowTs == null ? Date.now() : nowTs);
+    const t = new Date(ts);
+    const day0 = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dayDiff = Math.round((day0(now) - day0(t)) / 86400000);
+    if (dayDiff === 0) {
+      const s = Math.floor((now.getTime() - ts) / 1000);
+      if (s < 60) return '刚刚';
+      if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+      return Math.floor(s / 3600) + ' 小时前';
+    }
+    if (dayDiff === 1) return '昨天';
+    return String(t.getMonth() + 1).padStart(2, '0') + '-' + String(t.getDate()).padStart(2, '0');
   }
   function hhmm(ts) {
     const t = new Date(ts);
