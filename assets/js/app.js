@@ -226,17 +226,23 @@
   function fixPrompt() {
     const json = fixJson();
     if (!json) return '';
-    return '请严格按《误判台账》的四桶归因法处理以下纠错单，严禁突破 tools/test_grade.js 的反补丁棘轮锁现行 v2.0 上限（gradeCoreRules ≤ 118 / Gates ≤ 35 / 总和 ≤ 153，只准下调不准上调）：\n\n'
+    return '请按《误判台账》的四桶归因法处理以下纠错单。\n\n'
       + '【客户端纠错单导出数据】：\n' + json + '\n\n'
       + '【强制执行要求】：\n'
-      + '1. 第 0 步（读诊断与原因）：读取每条记录的 `ruleId`、`stage` 以及我在 `reason` 字段填写的业务定级口径。\n'
-      + '2. 第 1 步（四桶归因）：将每条误判归入以下四桶之一，并在台账根因列写明【桶X】：\n'
-      + '   - 【桶A 词表缺漏】→ 仅修改顶层 ENTITIES；\n'
-      + '   - 【桶B 数值语境误读】→ 仅修改通用数值提取器或 THRESHOLDS；\n'
-      + '   - 【桶C 支柱/守门边界】→ 仅在 croVeto() / croPillar() / aCap() 或既有阶段内修正边界条件；\n'
-      + '   - 【桶D 纯个例怪异标题】→ 仅保留本机 mm_fix_v1 映射，不改任何规则代码。\n'
-      + '   * 铁律：严禁为单条新闻编写一次性表面特征正则，严禁在 gradeCoreRules 或 Gate 函数中新增独立早退 return 分支！\n'
-      + '3. 第 2 步（验证与落盘）：在 tools/test_grade.js 中补充正反回归用例，确保 441+ 分级测试、80+ 去重测试及四面棘轮锁 100% 通过；随后将 GRADE_VER +1，追加登记至 docs/误判台账.md，并同步发版。';
+      + '1. 第 0 步（机制核对与现状读取）：先读 SYSTEM_TOPOLOGY.md §0 新闻分级 / 快讯池权威行与废弃机制清单，'
+      + '再直接读取当前 tools/test_grade.js 与 tools/test_dedupe.js 中的现行棘轮锁上限与全量用例数（以文件当前内容为准，不硬编码历史数字）。\n'
+      + '2. 第 1 步（按 kind 分类归因）：\n'
+      + '   - 分级纠错（无 kind 或非 dup）：按四桶归因——【桶A 词表缺漏→ENTITIES】仅修改顶层 ENTITIES；'
+      + '【桶B 数值语境→提取器/THRESHOLDS】仅修改通用数值提取器或 THRESHOLDS；'
+      + '【桶C 支柱或守门边界→croVeto/croPillar/aCap/既有阶段】仅在对应既有阶段内修正边界条件；'
+      + '【桶D 纯个例→仅本机映射不改规则】只保留本机 mm_fix_v1 映射，不改任何规则代码。\n'
+      + '   - 去重纠错（kind=dup）：定位文本判重、槽位冲突或合并时间窗根因，按通用语义/结构边界修复，不写单条特例。\n'
+      + '   - 硬约束：严禁为单条新闻写表面特征正则或单条词表；严禁新增顶层短路门或突破 tools/test_grade.js（棘轮锁 v2/v3）与 tools/test_dedupe.js 的现行上限；严禁修改 DATA_VER。\n'
+      + '3. 第 2 步（全套验证与发版）：\n'
+      + '   - 在对应测试文件补充正反回归用例，跑通 node tools/test_grade.js 与 node tools/test_dedupe.js；\n'
+      + '   - 若涉及分级规则改动，必须同步跑 node tools/verify_golden_regression.js --benchmark=tools/golden_benchmark_1988.json --min-acc=0.95 做黄金基准回归，'
+      + '并做现网实时池新旧版本对比；将 GRADE_VER +1，确保 app.js/pool.js 中存量自动洗池逻辑完整保留；\n'
+      + '   - 追加登记至 docs/误判台账.md，递增 H5 资源版本号（同步 index.html、sw.js、dist/ 与镜像）后汇报验证结果。';
   }
 
   /* 改判面板：长按卡片弹出。走独立遮罩，不复用 #sheet ——

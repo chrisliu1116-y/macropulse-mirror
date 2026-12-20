@@ -3486,7 +3486,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 98;
+  const GRADE_VER = 99;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -3730,6 +3730,9 @@
     WIN_SYNC: 6 * 3600000,     // 跨轮 / 同主体同议题 / 地缘 / 人事
     WIN_BURST: 2 * 3600000,    // 同一波行情
     WIN_BODY: 12 * 3600000,    // 正文交叉判重
+    WIN_DELAY_REPOST: 12 * 3600000, // 延迟转载：仅规范化后近乎同标题可放宽到此窗（不拉长普通同主题窗）
+    // 延迟转载近乎同标题阈值（规范化后 exact 或 Dice ≥ 0.93，且无数字/槽位冲突）
+    SIM_DELAY_REPOST: 0.93,
     // 长度预筛
     LEN_RATIO_MIN: 0.4,
     LEN_RATIO_MAX: 2.4,
@@ -5044,6 +5047,20 @@
     return false;
   }
 
+  /** 延迟转载判定（v99，纠错单 dup-cls-2566914）：
+   * 跨源转载/二次播报可能晚 8~12 小时才到，标题规范化后近乎一致。
+   * 只对「规范化后近乎同标题 + 无数字/槽位冲突」放宽到 WIN_DELAY_REPOST；
+   * 普通同主题/新进展不享受放宽，避免误合并。 */
+  function nearExactDelayedTitle(t1, t2) {
+    const na = normTitle(t1), nb = normTitle(t2);
+    if (na.length < 12 || nb.length < 12) return false;
+    if (numConflict(na, nb) || slotConflict(t1, t2)) return false;
+    if (na === nb) return true;
+    const mn = Math.min(na.length, nb.length), mx = Math.max(na.length, nb.length);
+    if (mx && mn / mx < 0.9) return false;
+    return ratio(na, nb) >= DEDUP_CONFIG.SIM_DELAY_REPOST;
+  }
+
   /** 单一判重内核。a / b 为条目对象（title / brief / ts / src）。 */
   function dupVerdict(a, b, ctx) {
     if (!a || !b) return { dup: false, rule: 'empty' };
@@ -5053,6 +5070,13 @@
     const dt = Math.abs((a.ts || 0) - (b.ts || 0));
     const win = (ctx && ctx.win) || DEDUP_CONFIG.WIN_SYNC;
     const mode = (ctx && ctx.mode) || 'full';
+
+    /* 延迟转载通道：超出普通窗（6h）但≤12h，且规范化后近乎同标题、无数字冲突才合并。
+     * 不拉长普通同主题/同事件进展的时间窗（它们仍受 win 限制）。 */
+    if (dt > DEDUP_CONFIG.WIN_SYNC && dt <= DEDUP_CONFIG.WIN_DELAY_REPOST
+      && nearExactDelayedTitle(A, B)) {
+      return { dup: true, rule: 'nearExactDelay' };
+    }
 
     /* 存量窄合并：只跑地缘 + 人事，避免全局 dedupe 把池子从 73 误合到 40 */
     if (mode === 'geoOnly') {
@@ -5130,7 +5154,9 @@
       const k = list[i];
       if (!k || !k.title) continue;
       if (SUBSCRIBED_SRC.test(String(k.src || ''))) continue;
-      if (Math.abs((k.ts || 0) - t) > win) continue;
+      const dtK = Math.abs((k.ts || 0) - t);
+      if (dtK > DEDUP_CONFIG.WIN_DELAY_REPOST) continue;
+      if (dtK > win && !nearExactDelayedTitle(k.title, it.title)) continue;
       /* 长度差过大：不再一刀切跳过。只要共享核心主体 / 命中专项判据 /
        * 正文同一件事 / 摘要包含，一律放行进入统一内核。 */
       const kl = String(k.title).length;
@@ -5179,9 +5205,12 @@
           if (SUBSCRIBED_SRC.test(String(it.src || ''))) { kept.push(it); continue; }
           let dup = null, byBody = false;
           for (const k of kept) {
-            /* v770：items 与 kept 均 ts 降序——时间差超 6h 后后续只会更大，直接 break */
-            if (Math.abs((k.ts || 0) - (it.ts || 0)) > WIN) break;
-            const v = dupVerdict(k, it, { win: DEDUP_CONFIG.WIN_ROUND });
+            /* items 与 kept 均 ts 降序——超过最大时间窗（含延迟转载窗）后后续只会更大，直接 break */
+            const dtK = Math.abs((k.ts || 0) - (it.ts || 0));
+            if (dtK > DEDUP_CONFIG.WIN_DELAY_REPOST) break;
+            /* 6h 外只放行「规范化后近乎同标题」的延迟转载，不拉长普通同主题窗 */
+            if (dtK > WIN && !nearExactDelayedTitle(k.title, it.title)) continue;
+            const v = dupVerdict(k, it, dtK > WIN ? { win: WIN } : { win: DEDUP_CONFIG.WIN_ROUND });
             if (!v.dup) continue;
             dup = k;
             byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst');
