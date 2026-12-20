@@ -1209,17 +1209,18 @@
     return `<span class="${cls}">${src}</span>`;
   }
 
-  /* 列表时间窗。
-   * 缓存池保留 72 小时，但看板默认只呈现**近 24 小时** ——
-   * 否则昨天上午的 A 级还会排在新消息中间，看着像刚发生的。
-   * 「全部」这一档例外：它本来就是回溯入口，展示整个池子（72 小时）。 */
+  /* 列表时间窗（v804：S/A → 72h，B/C → 24h）。
+   * 缓存池保留 72 小时；重点（S+A）、S 档、A 档按 72h 展示，
+   * B/C 及其余普通快讯仍按 24h，避免普通稿历史堆积。
+   * 「全部」= 72h 内 S/A + 24h 内 B（混合口径，均不含 C）。 */
   const LIST_WINDOW = 24 * 3600 * 1000;
+  const KEY_WINDOW = 72 * 3600 * 1000;
+  function newsWindowOf(n) {
+    const lv = String((n && n.level) || '').toUpperCase();
+    return (lv === 'S' || lv === 'A') ? KEY_WINDOW : LIST_WINDOW;
+  }
   function inWindow(n) {
-    /* 用户口径（11-06）：「缓存在本地保留 72 小时，页面显示近 24 小时的新闻」。
-     * 所以「全部」档也按 24 小时裁 —— 72 小时池子的作用只有一个：
-     * 打开页面/被下拉重载时，立刻用本地数据铺满首屏，不用等网络。
-     * 更早的历史不该堆进列表（那样「全部」动辄两三百条，正是用户嫌多的原因）。 */
-    return (n.ts || 0) >= Date.now() - LIST_WINDOW;
+    return (n.ts || 0) >= Date.now() - newsWindowOf(n);
   }
 
   // 级别通过与否。「key」= 重点 = S 级 + A 级（默认视图）
@@ -1297,31 +1298,35 @@
 
 
   function renderGradeFilters() {
-    /* 计数口径 = **近 24 小时**。
-     * 用户口径：「A 类的新闻我觉得有点太多了……一天最多十几二十条就非常多了，
-     * 我不知道你这上面是不是怎么设置的，有 143 条」。
-     * 根因是这里统计的是整个缓存池（保留 72 小时），三天累计当然翻三倍。
-     * 分级本身已经按 CRO 规则收紧，这里再把口径对齐到「一天」。 */
-    const since = Date.now() - 24 * 3600 * 1000;
+    /* 计数口径（v804）= 与列表 inWindow 完全同口径：
+     *   S/A（含重点）= 近 72 小时；B/C = 近 24 小时；全部 = 72h S/A + 24h B。
+     * 均过 passRed（与列表的标红闸一致），避免按钮数字与点进去的条数不一致。 */
+    const now = Date.now();
+    const cut24 = now - LIST_WINDOW;
+    const cut72 = now - KEY_WINDOW;
     const c = { S: 0, A: 0, B: 0, C: 0 };
-    /* v104：计数跟列表同口径（都要过标红闸），否则按钮上写着 40 条、
-     * 点进去只有 12 条 —— 用户第一反应是「丢新闻了」。 */
-    S.news.forEach(n => { if (n.ts >= since && c[n.level] != null && passRed(n)) c[n.level]++; });
-    const in24 = S.news.filter(n => n.ts >= since && passRed(n)).length;
-    /* 所有档位统一按「近 24 小时 + 过标红闸」计数，跟列表完全同口径 ——
-     * 按钮上写几条、点进去就得是几条，否则用户第一反应是「丢新闻了」。
-     * 「全部」不再单独按 72 小时池子计数（那是缓存量，不是展示量）。 */
+    S.news.forEach(n => {
+      const lv = String((n && n.level) || '').toUpperCase();
+      if (c[lv] == null || !passRed(n)) return;
+      const cut = (lv === 'S' || lv === 'A') ? cut72 : cut24;
+      if ((n.ts || 0) >= cut) c[lv]++;
+    });
+    const in72 = S.news.filter(n => (n.ts || 0) >= cut72 && passRed(n)).length;
+    /* 所有档位按各自级别窗口 + 过标红闸计数，与列表完全同口径。
+     * 「全部」= S/A(72h) + B(24h)，仍不含 C。 */
     const cnt = { key: c.S + c.A, S: c.S, A: c.A, B: c.B, C: c.C,
-      all: S.news.filter(n => n.ts >= since && n.level !== 'C' && passRed(n)).length };
+      all: S.news.filter(n => passRed(n) && n.level !== 'C' && inWindow(n)).length };
     $$('#gradeFilters button').forEach(b => {
       const g = b.dataset.g;
       b.classList.toggle('on', g === S.grade);
       const tag = b.querySelector('b');
       if (tag) tag.textContent = cnt[g] != null ? cnt[g] : 0;
-      // 「重点」这一档的 tooltip 说清口径，免得跟池子总数对不上
-      if (g === 'key') b.title = `近 24 小时 S+A 级共 ${c.S + c.A} 条（池内 24 小时 ${in24} 条，保留 72 小时）`;
+      // 「重点」/S/A 口径 72h；B/C 24h；全部混合口径，tooltip 写明避免误解。
+      if (g === 'key') b.title = `近 72 小时 S+A 级共 ${c.S + c.A} 条（池内 72 小时 ${in72} 条；B/C 仍按 24 小时）`;
+      if (g === 'S') b.title = `近 72 小时 S 级 ${c.S} 条`;
+      if (g === 'A') b.title = `近 72 小时 A 级 ${c.A} 条`;
       if (g === 'B') b.title = `近 24 小时 B 级 ${c.B} 组（只算平台标红 ${S.redOnly ? '· 已开启' : '· 未开启'}，首屏 60 组）`;
-      if (g === 'all') b.title = `整个缓存池 ${cnt.all} 条（保留 72 小时，含未标红的普通稿，用于回查；一律不含 C）`;
+      if (g === 'all') b.title = `近 72 小时 S/A + 近 24 小时 B 共 ${cnt.all} 条（不含 C，含未标红普通稿）`;
       if (g === 'C') b.title = `近 24 小时 C 级 ${c.C} 条 · 规则判低置信，默认不进信息流`;
     });
   }
@@ -2009,7 +2014,7 @@
     const moreHtml = rest > 0
       ? `<button class="feed-more" data-more="${folded.length}">加载更多 · 还有 ${rest} 条</button>`
       : (paged && folded.length >= PAGE
-        ? `<div class="feed-end">已到 24 小时内该级别的全部 ${folded.length} 条</div>` : '');
+        ? `<div class="feed-end">已到${S.grade === 'all' ? ' 72 小时 S/A + 24 小时 B ' : ((S.grade === 'key' || S.grade === 'S' || S.grade === 'A') ? ' 72 小时 ' : ' 24 小时 ')}内该级别的全部 ${folded.length} 条</div>` : '');
 
     const quoteKeys = [];
     items.slice(0, 12).forEach(n => {
@@ -2254,14 +2259,13 @@
     if (S.flashState === 'live' && st && st.fetched) {
       const det = st.srcDetail || [];
       const okN = det.filter(x => x.ok).length;
-      /* 文案口径（v115）：
+      /* 文案口径（v115；v804 窗与列表一致）：
        *   st.kept   = 这一轮抓取里通过筛选的条数（去重前）
-       *   在库 N    = 近 24 小时、过标红闸、跨源合并之后的实际展示条数
+       *   在库 N    = 近 72 小时 S/A + 近 24 小时 B、过标红闸、跨源合并之后的实际展示条数
        * 两者天然不等（同一件事被财联社/见闻/格隆汇重复报道会合并成一张卡），
        * 所以必须分别写清楚，否则用户会拿 78 和 63 对照，以为丢了 15 条。 */
-      const since24 = Date.now() - 24 * 3600 * 1000;
-      const in24 = S.news.filter(n => (n.ts || 0) >= since24 && n.level !== 'C' && passRed(n)).length;
-      box.innerHTML = `<b>${st.kept}</b> 条本轮通过 · 去重合并后 <b>${in24}</b> 条在库
+      const inWinN = S.news.filter(n => n.level !== 'C' && passRed(n) && inWindow(n)).length;
+      box.innerHTML = `<b>${st.kept}</b> 条本轮通过 · 去重合并后 <b>${inWinN}</b> 条在库
         · S ${st.s || 0} / A ${st.a || 0} / B ${st.b || 0}
         · 丢弃 <b>${(100 - (st.snr || 0)).toFixed(1)}%</b>
         <span class="snr-note">扫描 ${st.fetched} 条 · ${det.length ? okN + '/' + det.length : (st.sources || []).length} 源在线</span>`;
