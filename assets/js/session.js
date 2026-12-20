@@ -441,11 +441,19 @@
     if (!U || !U.keys) return false;
     const grps = Object.keys(U.GROUPS).filter(g => U.GROUPS[g].session === sk);
     if (!grps.length) return false;
+    /* v807：品种自带 sess 若只是「独立时段覆盖」（如 glbfut 里的 A50→a50、
+     * energy 里的 BRENT→brent、fx 里的 DXY→dxy、us 里的 VIX→vix），它们并不
+     * 属于任何 GROUPS 的 session，不能代表父分组时段活跃；只有并集分组
+     * （apac 里的 hk/kr/jp/tw，本身就是别的分组的 session）才继续计入。
+     * 否则周日 CME 休市时 A50 夜盘仍开 → cmdty 被误判 live（rank 4），
+     * 休市的「原油·金属」会排在 7×24「加密货币」前面。 */
+    const groupSess = new Set(Object.keys(U.GROUPS).map(g => U.GROUPS[g].session).filter(Boolean));
     let hit = false;
     U.keys().forEach(k => {
       if (hit) return;
       const a = U.get(k);
       if (!a || grps.indexOf(a.grp) < 0) return;
+      if (a.sess && a.sess !== sk && !groupSess.has(a.sess)) return;
       const s = state(k);
       if (s.open || s.phase === 'pre' || s.phase === 'post') hit = true;
     });
