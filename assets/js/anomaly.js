@@ -954,7 +954,10 @@
             && ageMin > Math.max((best && best.win ? best.win : 30) * 3 + 8, 25) + delayMin;
           /* v820：数据陈旧分两种 —— 盘中(regular)旧数据/跨源不一致标 dataStale，
            * 与正常休市 closed 区分；dataStale 不参与窗口预警命中，UI 显示 --。 */
-          const dataStale = _barMismatch || (stale && _isRegular);
+          /* v820：dataStale 仅用于「bars 新鲜但与报价价差 >0.5%」的跨源矛盾（P0-2 口径）；
+           * 单纯的末根陈旧（如外部源延迟）沿用 closed（不触发预警），
+           * 此时日涨跌取报价 pct 仍可正确展示。 */
+          const dataStale = _barMismatch;
           const _blockHits = dataStale || (stale && _isActive);
           if (_blockHits) best = null;
 
