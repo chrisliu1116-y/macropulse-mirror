@@ -2759,7 +2759,7 @@
       if (/(微软|英伟达|OpenAI|谷歌|Meta|亚马逊|甲骨文|AMD|台积电|博通|特斯拉|英特尔|三星电子|SK海力士|海力士|美光|字节跳动|阿里|腾讯|百度)/.test(head)
         && /(算力|芯片|数据中心|租约|订单|产能|大模型|GPU|AI|存储|HBM)/.test(head)
         && /(终止|取消|暂停|中止|减产|停产|涨价|降价|断供|禁售|限制出口|砍单|撤单|裁员|追加订单|收购)/.test(head)
-        && !/(机构|分析师|研报|评级|目标价|认为|预计|担保尚未落实|放弃.{0,8}收购计划)/.test(head)) {
+        && !/(机构|分析师|研报|评级|目标价|认为|预计|担保尚未落实|放弃.{0,8}收购计划|(?:是否|有无|会否|能否|未考虑|没有考虑|不考虑|无计划|暂无计划|未计划)[^。；]{0,16}(?:收购|并购|入股|控股|投资)|(?:回应|回复|答复|澄清|辟谣|置评)[^。；]{0,16}(?:传闻|传言|谣言|不实|小作文|猜测)|(?:传闻|传言|小作文)[^。；]{0,12}(?:收购|并购|入股))/.test(head)) {
         _mark('0.12-5', 'croPillar');
         return ['A', '公司事项'];
       }
@@ -3579,7 +3579,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 106;
+  const GRADE_VER = 107;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -3835,8 +3835,14 @@
     return (String(s || '').match(/[\u4e00-\u9fa5]/g) || []).length;
   }
 
+  /* v107【桶B·去重结构】快讯电头前缀：源名 + 日期 + 竖线（如「某某汇12月21日｜」）。
+   * 同一件事被聚合源转发时只在一条上加电头日期，另一条没有 → 字面相似度被前缀
+   * 拉垮（实证两条同事件 Dice 掉到 0.29）。电头是发布元数据、不是事件内容，
+   * 统一在归一层剥掉；只认「2-8 字源名 + N月N日 + ｜/丨」这一通用电头形态，
+   * 不碰正文里的日期。 */
+  const WIRE_PREFIX = /^[\u4e00-\u9fa5A-Za-z]{2,8}\d{1,2}月\d{1,2}日\s*[｜|丨]\s*/;
   function normTitle(s) {
-    return String(s || '')
+    return String(s || '').replace(WIRE_PREFIX, '')
       .replace(TITLE_NOISE, '')
       .replace(/[\s\u3000]/g, '')
       .replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
@@ -4093,7 +4099,19 @@
      * claimRatio=0.516 卡在 SIM_CLAIM_LOOSE=0.52 之下差一点点。归一到同一短语后
      * 两条骨架一致。通用宏观指标译法，非单条标题特征。 */
     [/首次失业救济申请|初请失业金人数|初请失业金|失业救济申请|失业金人数/g, '初请'],
+    /* v107【桶B·通用同义】跌至区间低位的「某月某日以来最低水平」里，日期限定语
+     * 只是比较起点（不同源有的写起点、有的只写「最低水平」），统一剥掉
+     * 「为 + 日期/年份/去年… + 以来(来)」，后面的最低水平由下一条规则归一。 */
+    [/为(?:[\d\u0000\u0001]{1,4}年(?:[\d\u0000\u0001]{1,2}月)?|[\d\u0000\u0001]{1,4}月[\d\u0000\u0001]{1,4}日|去年|今年|前年|历史|近年|年内)(?:以来|来)/g, ''],
     [/降至.{0,6}最低水平|降至.{0,6}最低|创.{0,6}新低|降至.{0,6}低位/g, '新低'],
+    /* v107【桶B·通用术语归一】同一指标的不同译写：
+     *   ① 汇率对的「A兑B」与「A/B」：斜杠本就被标点层去掉，把连接词「兑」也归一为空；
+     *   ② 期限后缀「N个月期」与「N个月」：同一期限；
+     *   ③ 期权指标「隐含波动率/隐波」与简写「波动率」：跨源标题常省掉「隐含」。
+     * 三者都是金融行情稿的通用写法差异，不针对任何具体币种/品种。 */
+    [/个月期/g, '个月'],
+    [/隐含波动率|隐波/g, '波动率'],
+    [/兑/g, ''],
     [/引发|导致|造成|致使|触发|酿成/g, '致'],
     [/起火|火灾|着火|失火|燃烧|火情|大火/g, '火'],
     /* 同一主体的不同写法。必须写在通用替换之前，
@@ -4128,11 +4146,11 @@
     [/板块首选|顶级计算半导体供应商|计算半导体板块首选|顶级供应商|首选/g, '首选'],
     [/计算半导体|半导体/g, '半导体'],
   ];
-  const DEDUP_PUNCT = /[，。、；：“”‘’（）()《》…—\-\s]+/g;
+  const DEDUP_PUNCT = /[，。、；：“”‘’（）()《》…—\-\s\/／]+/g;
 
   /** 归一：数字抽走单独比 → 去停用词 → 近义替换 → 去标点 */
   function canonClaim(s) {
-    let t = String(s || '').replace(/\d+(?:\.\d+)?%?/g, '\u0000');
+    let t = String(s || '').replace(WIRE_PREFIX, '').replace(/\d+(?:\.\d+)?%?/g, '\u0000');
     for (const [re, rep] of DEDUP_SYN) t = t.replace(re, rep);
     t = t.replace(DEDUP_STOP, '');
     t = t.replace(DEDUP_PUNCT, '');
@@ -4175,6 +4193,24 @@
     }
     for (const g of DEDUP_GEO) if (s.indexOf(g) >= 0) { (out.geo || (out.geo = new Set())).add(g); }
     for (const o of DEDUP_ORG) if (s.indexOf(o) >= 0) { (out.org || (out.org = new Set())).add(o); }
+    /* v107【结构槽位】期限（N个月[期]）与汇率对（A兑B / A/B）：同一指标换期限
+     * 或换币对就是两个不同标的（期限值/币对必须一致），数值相同也不能并。
+     * 数字槽位抓不到中文数字与币对，这里单独结构化。 */
+    const CN_NUM = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+    const cnToNum = (x) => {
+      if (/^\d+$/.test(x)) return +x;
+      if (x === '十') return 10;
+      if (x.length === 1) return CN_NUM[x] || 0;
+      const i = x.indexOf('十');
+      return i === 0 ? 10 + (CN_NUM[x[1]] || 0) : (CN_NUM[x[0]] || 0) * 10 + (CN_NUM[x[1]] || 0);
+    };
+    const tenRe = /([一二三四五六七八九十两\d]{1,3})\s*个\s*月(?:期)?/g;
+    let tm;
+    while ((tm = tenRe.exec(s))) { (out.tenor || (out.tenor = new Set())).add(cnToNum(tm[1]) + 'M'); }
+    const CUR = '美元|欧元|日元|英镑|人民币|离岸人民币|港元|港币|澳元|纽元|加元|瑞郎|瑞士法郎|韩元|卢比|卢布|里拉|比索|雷亚尔|兰特|克朗|新加坡元|泰铢|林吉特|印尼盾';
+    const fxRe = new RegExp('(' + CUR + ')\\s*(?:兑|\\/|／)\\s*(' + CUR + ')', 'g');
+    let fm;
+    while ((fm = fxRe.exec(s))) { (out.fxpair || (out.fxpair = new Set())).add(fm[1] + '/' + fm[2]); }
     return out;
   }
 
@@ -4198,7 +4234,7 @@
 
   function slotConflict(rawA, rawB) {
     const a = dedupSlots(rawA), b = dedupSlots(rawB);
-    for (const kind of ['date', 'year', 'bp', 'ppt', 'amt', 'px', 'pct', 'level', 'geo', 'org']) {
+    for (const kind of ['date', 'year', 'bp', 'ppt', 'amt', 'px', 'pct', 'level', 'geo', 'org', 'tenor', 'fxpair']) {
       const sa = a[kind], sb = b[kind];
       if (!sa || !sb) continue;
       if (subsetOf(sa, sb) || subsetOf(sb, sa)) continue;
@@ -4207,12 +4243,21 @@
     return '';
   }
 
+  /* v107：期限 / 汇率对是「标的本身的一部分」——与金额单位换算（82 亿美元 =
+   * 1.3 万亿日元，合法同事件）不同，二者不同就是不同指标/不同品种；
+   * 供长公共串兜底分支单独否决（该分支原本要保留同公司金额换算的合并）。 */
+  function tenorOrPairClash(t1, t2) {
+    const a = dedupSlots(t1), b = dedupSlots(t2);
+    const clash = (k) => !!(a[k] && b[k] && !subsetOf(a[k], b[k]) && !subsetOf(b[k], a[k]));
+    return clash('tenor') || clash('fxpair');
+  }
+
   /* 主体/陈述切分：主体各源写法不同（「特朗普」/「美国总统特朗普」），
    * 真正的事件在冒号后面。 */
   const DEDUP_SPEAK = /^(.{2,26}?)(?:表示|称|说|指出|回应|警告|宣布|预计|预测|：|:)/;
 
   function splitClaim(t) {
-    let s = String(t || '').replace(/^财联社\d+月\d+日电[，,]?/, '');
+    let s = String(t || '').replace(/^财联社\d+月\d+日电[，,]?/, '').replace(WIRE_PREFIX, '');
     s = s.replace(/^[【\[][^】\]]{0,14}[】\]]\s*/, '');
     const m = s.match(DEDUP_SPEAK);
     return m ? s.slice(m[0].length) : s;
@@ -4613,6 +4658,21 @@
     return true;
   }
 
+  /* v107：指标方向语义冲突（一方「升至/上涨/增长…」另一方「降至/下跌/下降…」）。
+   * 同一指标同数值但方向相反（「降至 X」vs「升至 X」）是两件事。
+   * 只在单边纯方向（不含相反词）时判冲突；引语/正反并列句因两侧都出现方向词
+   * （或都不是方向词）不会误触发。并入 sameNews 既有主体闸条件，不新增早退分支。 */
+  const _DIR_UP = /升至|涨至|上涨|大涨|暴涨|飙升|攀升|走高|上升|增长|扩大|反弹|收涨|拉升|上扬/;
+  const _DIR_DOWN = /降至|跌至|下跌|大跌|暴跌|重挫|下滑|走低|下降|回落|收跌|跳水|萎缩|收窄/;
+  function dirPolarityConflict(a, b) {
+    const pol = (s) => {
+      const u = _DIR_UP.test(s), d = _DIR_DOWN.test(s);
+      return u && !d ? 1 : (d && !u ? -1 : 0);
+    };
+    const pa = pol(a), pb = pol(b);
+    return !!(pa && pb && pa !== pb);
+  }
+
   function sameNews(t1, t2) {
     /* 主体闸（一个 return 管两类冲突，不新增早退分支 —— 去重棘轮锁上限 11）：
      *   ① 公司动作：主体不同（丰田 vs 本田）绝不合 —— 「丰田将回购…82亿美元」和
@@ -4627,7 +4687,7 @@
       const ga = DEDUP_GEO.filter(g => A0.indexOf(g) >= 0);
       const gb = DEDUP_GEO.filter(g => B0.indexOf(g) >= 0);
       const geoClash = ga.length > 0 && gb.length > 0 && !ga.some(g => gb.indexOf(g) >= 0);
-      if (firmClash || geoClash) return false;
+      if (firmClash || geoClash || dirPolarityConflict(A0, B0)) return false;
     }
     if (sameNorm(normTitle(t1), normTitle(t2))) return true;
     /* 冒号前半截是发言主体、各源写法不同（「欧洲央行管委诺特」/「欧洲央行行长候选人诺特」），
@@ -4649,7 +4709,7 @@
       const shorter = Math.min(nA.length, nB.length);
       if (shorter >= 12) {
         const run = sharedRun(nA, nB);
-        if (run >= 12 && run >= shorter * 0.7) return true;
+        if (run >= 12 && run >= shorter * 0.7 && !tenorOrPairClash(t1, t2)) return true;
       }
     }
 
@@ -4665,7 +4725,7 @@
       /* 含冲突数字（不同年份 / 数值）的两条，即便共用 ≥13 字长前缀，也是两篇
        * 不同报道，不能并。否则 EIA 两份周报（石油产品供应量 vs 原油库存，前缀都是
        * 「美国能源信息署 EIA 数据显示」）会被误并成一条。无数字冲突才放行。 */
-      if (!numConflict(nA, nB) && nA.length >= 14 && nB.length >= 14 && sharedRun(nA, nB) >= 13) return true;
+      if (!numConflict(nA, nB) && !tenorOrPairClash(t1, t2) && nA.length >= 14 && nB.length >= 14 && sharedRun(nA, nB) >= 13) return true;
     }
 
     /* 同一公司的同一动作（金额单位不同）—— 见 sameFirmAction 注释 */
