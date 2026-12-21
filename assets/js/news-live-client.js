@@ -102,7 +102,9 @@
     TOP_CB: '鲍威尔|拉加德|植田和男|贝利|潘功胜|美联储主席|欧洲央行行长|日本央行行长|英国央行行长|中国人民银行行长',
     TOP4_CB: '美联储|FOMC|鲍威尔|欧洲央行|拉加德|日本央行|植田和男|英国央行|贝利|中国人民银行|中国央行|潘功胜',
     US_MEGA: '英伟达|NVIDIA|NVDA|高通|Qualcomm|QCOM|苹果|Apple|AAPL|微软|Microsoft|MSFT|谷歌|Alphabet|GOOGL|亚马逊|Amazon|AMZN|Meta|脸书|特斯拉|Tesla|TSLA|台积电|TSMC|AMD|超威|英特尔|Intel|博通|Broadcom|美光|Micron|阿斯麦|ASML|三星电子|奈飞|Netflix|甲骨文|Oracle|Palantir|超微电脑|戴尔|思科|德州仪器|应用材料|拉姆研究|科磊',
-    A_LEADER: '贵州茅台|宁德时代|比亚迪|中芯国际|寒武纪|东方财富|中国平安|招商银行|工商银行|建设银行|农业银行|中国银行|中国移动|长江电力|五粮液|美的集团|隆基绿能|中信证券|紫金矿业|洛阳钼业|北方稀土|中际旭创|工业富联|海光信息|立讯精密|万科|腾讯|阿里巴巴|美团|小米|京东|网易|快手|百度|汇丰|友邦',
+    A_LEADER: '贵州茅台|宁德时代|比亚迪|中芯国际|寒武纪|东方财富|中国平安|招商银行|工商银行|建设银行|农业银行|中国银行|中国移动|长江电力|五粮液|美的集团|隆基绿能|中信证券|紫金矿业|洛阳钼业|北方稀土|中际旭创|工业富联|海光信息|立讯精密|万科|腾讯|阿里巴巴|美团|小米|京东|网易|百度|汇丰|友邦',
+    /* v103：A_LEADER 里的港股上市龙头（用于 0.25-v2 ④ 分类为「港股」而非「A股」）。 */
+    HK_LEADER: '腾讯|阿里巴巴|美团|小米|京东|网易|汇丰|友邦',
     GLOBAL_LEADER: '斯泰兰蒂斯|Stellantis|STLA|福特|Ford|通用汽车|General Motors|大众汽车|Volkswagen|丰田|Toyota|本田|Honda|日产|Nissan|宝马|BMW|奔驰|Mercedes|现代汽车|波音|Boeing|空客|Airbus|卡特彼勒|Caterpillar|西门子|Siemens|霍尼韦尔|Honeywell|强生|辉瑞|默克|诺华|罗氏|阿斯利康',
     HUANG_SUBJ: '黄仁勋|英伟达|黄乐|Alice\\s*Huang|Jensen\\s*Huang|NVDA',
   });
@@ -119,6 +121,7 @@
     R.TOP4_CB = new RegExp(E.TOP4_CB, '');
     R.US_MEGA = new RegExp(E.US_MEGA, '');
     R.A_LEADER = new RegExp(E.A_LEADER, '');
+    R.HK_LEADER = new RegExp(E.HK_LEADER, '');
     R.GLOBAL_LEADER = new RegExp(E.GLOBAL_LEADER, '');
     R.HUANG_SUBJ = new RegExp(E.HUANG_SUBJ, '');
     /* 衍生 1：全部龙头并集 —— 1.38 留档闸原先手写了 4 个 .test() OR，
@@ -534,6 +537,14 @@
    *      新闻挂到费半 / 韩股 / 欧元兑美元 / A 股 下面
    * 教训：中文新闻正文的「提及」不等于「主题」，泛词必须以标题为准。
    */
+  /* v103：货币「计价单位/金额」语境 —— 不是外汇汇率波动。
+   * 例：68.15欧元/兆瓦时、100欧元/吨、90亿欧元、10万日元、以欧元计价。
+   * 这些语境下裸词「欧元/日元」不得触发 0.25-v2 外汇 A 级，也不得在 ASSET_MAP 挂 EURUSD/USDJPY。 */
+  const FX_UNIT_CTX = /(?:\d+(?:\.\d+)?\s*(?:亿|万亿|万|千)?\s*(?:欧元|日元)(?!\s*(?:兑|换|对)))|(?:(?:欧元|日元)\s*[\/／]\s*(?!(?:美元|日元|人民币|英镑|澳元|加元|瑞郎|港元|USD|JPY|CNY|GBP|AUD|CAD|CHF|HKD))[A-Za-z\u4e00-\u9fa5])|(?:(?:欧元|日元)\s*(?:每|\/)\s*(?:兆瓦|吨|桶|盎司|股|千克|公斤|立方米|升))|(?:(?:以|按)?(?:欧元|日元)\s*(?:计价|结算))/;
+  const FX_UNIT_MASK = new RegExp(FX_UNIT_CTX.source, 'g');
+  function maskCurrencyUnit(s) { return String(s == null ? '' : s).replace(FX_UNIT_MASK, ' '); }
+  const FX_PAIR_RE = /EURUSD|USDJPY|欧元\s*[兑/／]\s*美元|美元\s*[兑/／]\s*日元|欧元\s*[兑/／]\s*日元|日元\s*[兑/／]\s*美元|欧元美元|美元日元/i;
+
   const ASSET_MAP = [
     // —— 能源 ——
     /* 「布油」必须和布伦特同组：它是布伦特的行情简称。
@@ -2220,8 +2231,10 @@
    * 正文顺带提一个名字就乱挂。详见 ASSET_MAP 上方的 scope 说明。
    */
   function tagAssets(title, brief, only) {
-    const head = desig(title || '');
-    const body = desig(brief || '');
+    /* v103：先遮掉货币计价单位/金额语境（68.15欧元/兆瓦时、90亿欧元），
+     * 防止裸词「欧元/日元」被 ASSET_MAP 误挂到 EURUSD/USDJPY。 */
+    const head = maskCurrencyUnit(desig(title || ''));
+    const body = maskCurrencyUnit(desig(brief || ''));
     const out = [], seen = new Set();
     for (const [r, keys, sc] of ASSET_RE) {
       if (only === 'titleOnly') {
@@ -3077,7 +3090,8 @@
       if (/美元指数|DXY/.test(head) && mxPct >= VOL_THRESHOLDS.DXY_A) return ['A', '外汇'];
       if (/离岸人民币|在岸人民币|人民币汇率|USDCNH/.test(head)
         && (mxPct >= VOL_THRESHOLDS.CNH_PCT_A || maxBp >= VOL_THRESHOLDS.CNH_BP_A)) return ['A', '外汇'];
-      if (/日元|欧元(?!区)|USDJPY|EURUSD/.test(head) && mxPct >= VOL_THRESHOLDS.FX_MAJOR_A
+      if ((FX_PAIR_RE.test(head) || (/日元|欧元(?!区)/.test(head) && !FX_UNIT_CTX.test(head)))
+        && mxPct >= VOL_THRESHOLDS.FX_MAJOR_A
         && !/年率|月率|季率|同比|环比|产出|零售|通胀|CPI|PPI|GDP|失业率/.test(head)) return ['A', '外汇'];
       if (/(10年期|十年期|10Y).{0,8}美债|美债.{0,8}(10年期|十年期|10Y)/.test(head)
         && maxBp >= VOL_THRESHOLDS.US10Y_BP_A) return ['A', '美债'];
@@ -3095,7 +3109,8 @@
         }
         if ((A_LEADER.test(head) || (US_MEGA.test(head) && usCtx))
           && (mxPct >= VOL_THRESHOLDS.LEADER_STOCK_A || /涨停|跌停/.test(head))) {
-          return ['A', US_MEGA.test(head) ? '美股' : 'A股'];
+          const hkCat = ENTITY_RE.HK_LEADER.test(head) || /港股|恒指|恒生|港元|港币|H股/.test(head);
+          return ['A', US_MEGA.test(head) ? '美股' : (hkCat ? '港股' : 'A股')];
         }
       }
     }
@@ -3107,9 +3122,14 @@
         return ['B', '重要快讯'];
       }
       if (CORE_INDEX.test(head) && maxPctOf(head) >= THRESHOLDS.PCT_INDEX_B) return ['B', '市场行情'];
-      if (COMMOD_FUT.test(head) && /主力合约|期货|夜盘/.test(head)
-        && maxPricePct(head) >= THRESHOLDS.PCT_OIL_B) return ['B', '重要快讯'];
-      if ((US_MEGA.test(head) || SEMI_MEMORY_GIANTS.test(head) || A_LEADER.test(head))
+      if (COMMOD_FUT.test(head) && /主力合约|期货|夜盘|合约/.test(head)
+        && maxPricePct(head) >= THRESHOLDS.PCT_OIL_B) {
+        /* 既有「主力合约/期货/夜盘」保持原分类「重要快讯」；仅新增的
+         * 单品种「近月…合约」行情（如荷兰近月天然气合约）归「能源」。 */
+        return ['B', /主力合约|期货|夜盘/.test(head) ? '重要快讯' : '能源'];
+      }
+      if ((US_MEGA.test(head) || SEMI_MEMORY_GIANTS.test(head) || A_LEADER.test(head)
+        || /港股|恒指|恒生|港元|港币|H股/.test(head))
         && maxPctOf(head) >= THRESHOLDS.PCT_LEADER_B && NOT_EARNINGS_NUM) {
         return ['B', '行情播报'];
       }
@@ -3494,7 +3514,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 102;
+  const GRADE_VER = 103;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
