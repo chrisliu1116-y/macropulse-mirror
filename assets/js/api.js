@@ -1728,6 +1728,7 @@
   const cnbcCache = new Map();
   const cnbcDailyCache = new Map();
   const usMinCache = new Map();   /* v791：cnbcUsMinutes 30s 缓存 */
+  const cnbc5dCache = new Map();  /* v814：CNBC 5D 端口载荷缓存（6h，night-only 补回常规段用） */
 
   /** CNBC 1D 会跨日：休市时常见「上一交易日几百根完整曲线 + 最新日几根孤立平点」。
    *  v227 的老逻辑只取「日期最大」那一天 —— 2026-11-15 实测返回
@@ -2059,8 +2060,20 @@
     const _nowEtMin = _hhN * 60 + (+_hmN.slice(3, 5));
     /* v813：纯夜盘兜底基准 —— 报价缓存里的最近常规收盘价（休市时即上一场收盘，
      * 如周一凌晨 MU=806.37）；缓存缺失再退 CNBC 载荷自带的 previous_day_closing。 */
+    /* v814：静态常规收盘字段优先 —— q.regClose/q.prevClose/q.prev 均为「昨收」
+     * 语义的静态字段（腾讯链 f[7] 周一夜盘=上周五收盘），不会被 v310 同源校准
+     * 反写；q.price 是动态字段，夜盘场景曾被 v310 反写成夜盘尾点（v813 列表
+     * +0.00% 根因），现只作最后兜底。 */
     let _fbReg = 0;
-    try { const _q0 = cachedQuote(key); if (_q0 && _q0.price > 0) _fbReg = _q0.price; } catch (eFb0) {}
+    try {
+      const _q0 = cachedQuote(key);
+      if (_q0) {
+        if (_q0.regClose > 0) _fbReg = _q0.regClose;
+        else if (_q0.prevClose > 0) _fbReg = _q0.prevClose;
+        else if (_q0.prev > 0) _fbReg = _q0.prev;
+        else if (_q0.price > 0) _fbReg = _q0.price;
+      }
+    } catch (eFb0) {}
     if (!(_fbReg > 0)) {
       try {
         const _pdcRaw = (d && d.previous_day_closing != null) ? d.previous_day_closing
@@ -2069,7 +2082,41 @@
         if (isFinite(_pdc) && _pdc > 0) _fbReg = _pdc;
       } catch (eFb1) {}
     }
-    const sgm = cnbcUsSegments(bars, today, _nowEtMin, _fbReg);
+    let sgm = cnbcUsSegments(bars, today, _nowEtMin, _fbReg);
+    /* v814【5D 补回周一常规分时】night-only 命中（CNBC 1D 载荷周一凌晨只剩周日夜盘场，
+     * 上周五常规段被源端滚出）时，补拉一次 CNBC 5D 端口（5 分钟粒度、实测 200 OK
+     * 1650 根含完整上周五 reg 段，2026-12-21 探测），复用 cnbcUsSegments 喂 5D bars
+     * 得到「周五 reg + 夜盘」结构，把其中 reg 段拼回夜盘段之前；regClose/prevClose
+     * 升级为真实收盘末点（比 fallback 更准）。6h 缓存避免重复拉取 248KB 载荷。
+     * 补拉失败维持 v813 纯夜盘降级不变。 */
+    if (sgm && sgm.nightOnly) {
+      try {
+        const ck5 = '5d:' + symU;
+        const hit5 = cnbc5dCache.get(ck5);
+        let bars5 = (hit5 && Date.now() - hit5.t < 6 * 3600e3) ? hit5.d : null;
+        if (!bars5) {
+          const url5 = CNBC_CHART.replace('1D.json', '5D.json').replace('__SYM__', encodeURIComponent(symU));
+          const d5 = await cnbcJSON(url5);
+          bars5 = ((d5 && d5.barData) || {}).priceBars || [];
+          cnbc5dCache.set(ck5, { t: Date.now(), d: bars5 });
+        }
+        if (bars5.length) {
+          const sgm5 = cnbcUsSegments(bars5, today, _nowEtMin, _fbReg);
+          if (sgm5 && sgm5.regDay && sgm5.regClose > 0) {
+            const regPts = sgm5.pts.filter(function (p) { return p.seg === 'reg'; });
+            if (regPts.length >= 2) {
+              sgm = {
+                pts: regPts.concat(sgm.pts),
+                regDay: sgm5.regDay,
+                regClose: sgm5.regClose,
+                prevClose: (sgm5.prevClose > 0) ? sgm5.prevClose : sgm.prevClose,
+                ext: sgm.ext, nightOnly: false, mode: 'night-restored'
+              };
+            }
+          }
+        }
+      } catch (e5d) { /* 补拉失败维持纯夜盘降级 */ }
+    }
     if (!sgm || sgm.pts.length < 2) throw new Error('cnbc-us no session');
     let preClose = sgm.prevClose;
     if (!(preClose > 0)) {
@@ -3616,12 +3663,20 @@
     return ts;
   }
   const _hlRefCache = new Map();   // key: COIN|anchorTs → { px, at }
+  /* v814：HIP-3 builder-market 合约名（如暗盘 xyz:MU / xyz:TSM）大小写敏感——
+   * HL 主市场 coin 可全大写，但带 'dex:' 前缀的必须保持前缀小写（实测 'XYZ:MU'
+   * 返回 null、'xyz:MU' 返回 K 线）。冒号前缀原样保留，冒号后才放大写。 */
+  function _hlCoinNorm(x) {
+    const s = String(x || '');
+    const i = s.indexOf(':');
+    return i > 0 ? s.slice(0, i + 1) + s.slice(i + 1).toUpperCase() : s.toUpperCase();
+  }
   async function hlRefClose(symFull, symShort, anchorTs) {
     if (!(anchorTs > 0)) return 0;
-    const key = String(symFull || symShort || '').toUpperCase() + '|' + anchorTs;
+    const key = _hlCoinNorm(String(symFull || symShort || '')) + '|' + anchorTs;
     const hit = _hlRefCache.get(key);
     if (hit) return hit.px;
-    const reqs = [symFull, symShort].map(x => String(x || '').toUpperCase())
+    const reqs = [symFull, symShort].map(_hlCoinNorm)
       .filter((x, i, arr) => x && arr.indexOf(x) === i);
     for (const coin of reqs) {
       try {
@@ -3639,9 +3694,13 @@
           arr = await res.json();
         } finally { clearTimeout(timer); }
         if (!Array.isArray(arr) || !arr.length) continue;
-        /* 行格式 [timeMs, open, high, low, close, …]；取锚点时刻的合约自身价：
-         * 优先「收盘时刻 ≤ 锚点」的最后一根 1h K 的 close；锚点落在未收 K 内用其 open。 */
-        const rows = arr.map(r => ({ t: +r[0], o: parseFloat(r[1]), c: parseFloat(r[4]) }))
+        /* 行格式两态（v814 实测）：主市场=数组 [timeMs, open, high, low, close, …]；
+         * HIP-3 builder-market（xyz: 前缀）=对象 {t,T,s,i,o,c,h,l,v,n}。
+         * 取锚点时刻的合约自身价：优先「收盘时刻 ≤ 锚点」的最后一根 1h K 的 close；
+         * 锚点落在未收 K 内用其 open。 */
+        const rows = arr.map(r => Array.isArray(r)
+          ? { t: +r[0], o: parseFloat(r[1]), c: parseFloat(r[4]) }
+          : { t: +(r && r.t), o: parseFloat(r && r.o), c: parseFloat(r && r.c) })
           .filter(r => isFinite(r.t) && r.t > 0 && isFinite(r.o) && r.o > 0)
           .sort((a, b) => a.t - b.t);
         let px = 0;
@@ -3667,7 +3726,10 @@
     const hit = _dexRefCache.get(key);
     if (hit) return hit.px;
     const url = GT_API + '/networks/' + net + '/pools/' + encodeURIComponent(pairAddr)
-      + '/ohlcv/minute?aggregate=15&limit=200&currency=usd&token=base';
+      /* v814：minute15 limit=200 只回溯 50h，周一凌晨回不到上周五收盘锚点（距今
+       * 约 66h）→ px 恒 0 → 链上行恒回退 24h。改 hour K（120 根=120h 窗口，
+       * 锚点必在窗内），收盘判定同步改 60min。 */
+      + '/ohlcv/hour?aggregate=60&limit=120&currency=usd&token=base';
     try {
       const d = await getJSON(url, 120000, 'gt');
       const list = (((d || {}).data || {}).attributes || {}).ohlcv_list || [];
@@ -3675,7 +3737,7 @@
         .filter(r => isFinite(r.t) && r.t > 0 && isFinite(r.o) && r.o > 0)
         .sort((a, b) => a.t - b.t);
       let px = 0;
-      for (const r of rows) { if (r.t + 15 * 60e3 <= anchorTs && isFinite(r.c) && r.c > 0) px = r.c; }
+      for (const r of rows) { if (r.t + 3600e3 <= anchorTs && isFinite(r.c) && r.c > 0) px = r.c; }
       if (!(px > 0)) {
         for (const r of rows) { if (r.t <= anchorTs && isFinite(r.o) && r.o > 0) { px = r.o; break; } }
       }
@@ -6599,8 +6661,18 @@
      * v354：美债/外汇接回东财第一优先后，本段**必须保留**（用户明确要求）——
      * 东财分时经 intradayRaw 返回后照样走到这里，报价缓存 q:key 也是东财价，
      * 两边同源，尾点对齐后不会出现 90° 竖线。 */
+    /* v814【延展分段序列严禁反写】含 seg 分段（v791 reg+pre/post/夜盘拼接）或
+     * nightOnly 纯夜盘的序列，尾点是夜盘/盘前/盘后**实时价**而非常规收盘价——
+     * 用它反写 q.price 会把报价缓存里的腾讯常规收盘覆盖成夜盘尾点，进而污染
+     * cnbcUsMinutes v813 fallbackRegClose（第一优先读 q.price）→ 夜盘涨跌幅
+     * 基准=夜盘现价本身 → 列表黄行恒 +0.00%（v813 12-21 真机三截图实锤，
+     * 无头复现：TSM base 355.06→362、pct 1.95→0）。v789 跨交易日防御闸已有
+     * 「严格排除含 seg 分段」的同款白名单思路，此处对齐同一判定。 */
     try {
-      if (r && !r.failed && r.points && r.points.length) {
+      const _v814HasSeg = (r && r.points && r.points.length)
+        ? r.points.some(function (p) { return p && p.seg; }) : false;
+      const _v814Skip = _v814HasSeg || (r && r.nightOnly === true);
+      if (r && !r.failed && r.points && r.points.length && !_v814Skip) {
         const last = r.points[r.points.length - 1];
         const hit = cache.get('q:' + key);
         if (last && last.close > 0 && hit && hit.d && hit.d.price > 0 && hit.d.price !== last.close) {
