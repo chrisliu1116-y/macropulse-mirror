@@ -12664,7 +12664,21 @@
       /* v820【P1-2】首轮扫描前先预热雷达池报价（QuoteHub.refresh 走 batchQuote
        * 并写 API q: 缓存），消除冷启动 25 秒内 cachedQuote 缺失导致的整屏错位。 */
       warmQuotes: async (keys) => {
-        try { await QuoteHub.refresh((keys || []).filter(k => U.get(k))); } catch (e) {}
+        /* v820：QuoteHub 正忙于首屏刷新时 refresh() 会把 key 入队后立即返回；
+         * 这里等待队列排空 / API q: 缓存填满（上限 6s），保证首轮 scan 拿到报价，
+         * 不再出现「首屏 25 秒内全品种 dayPct unknown」。 */
+        const ks = (keys || []).filter(k => U.get(k));
+        const wait = ms => new Promise(r => setTimeout(r, ms));
+        try { await QuoteHub.refresh(ks); } catch (e) {}
+        const deadline = Date.now() + 6000;
+        while (Date.now() < deadline) {
+          const miss = ks.filter(k => !w.API.cachedQuote(k));
+          if (!miss.length) break;
+          if (!QuoteHub.busy) {
+            try { await QuoteHub.refresh(miss, true); } catch (e2) {}
+          }
+          await wait(250);
+        }
       },
       // 归因只认「事件型」快讯；行情播报（跌超/跳水/跌幅扩大）是结果，不是原因
       newsLookup: (key, min) => newsFor(key, min, ['cause']).length > 0,

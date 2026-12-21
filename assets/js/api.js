@@ -6823,12 +6823,22 @@
     /* v284：emKline 现在「空包即抛错」，这里要接住，否则没有 1 分钟线的品种
      * （美元指数等）会直接失败，连下面用分时序列兜底的机会都没有。 */
     let bars = [];
+    let _fallbackBars = [];
     try { bars = await emKline(a.secid, 1, limit || 40); } catch (e) { bars = []; }
-    if (bars.length >= 5) return bars;
+    /* v820：东财 1m K 线「只给旧场/截断」也要拦（isStaleByAgePts）：不新鲜时不直接
+     * 返回，继续走 emTrend/intraday 实时链；最终全陈旧才作兜底返回（anomaly 标 dataStale）。 */
+    if (bars.length >= 5) {
+      if (!isStaleByAgePts(key, a, bars)) return bars;
+      _fallbackBars = bars;
+    }
     // 部分品种（美元指数等）没有 1 分钟 K 线，用分时序列合成
     try {
       const r = await emTrend(a.secid, 1);
-      if (r.points.length) return r.points.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: 0 }));
+      if (r.points.length) {
+        const mapped = r.points.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: 0 }));
+        if (!isStaleByAgePts(key, a, mapped)) return mapped;
+        if (!_fallbackBars.length) _fallbackBars = mapped;
+      }
     } catch (eEm) { /* 东财断（IP 被限）→ 落多源兜底 */ }
     /* v381【分钟线多源兜底·用户实测矩阵 0 品种】东财被限时 minutes() 对全部
      * 白名单品种（A股/港股/美股）直接 throw → 异动矩阵全空、异动播报失效。
@@ -6838,9 +6848,12 @@
       const d = await intraday(key);
       const pts = (d && d.points) || [];
       if (pts.length >= 5) {
-        return pts.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: p.volume || 0 }));
+        const mapped = pts.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: p.volume || 0 }));
+        if (!isStaleByAgePts(key, a, mapped)) return mapped;
+        if (!_fallbackBars.length) _fallbackBars = mapped;
       }
     } catch (e2) { /* 多源也全挂 → 如实失败 */ }
+    if (_fallbackBars.length >= 5) return _fallbackBars;
     throw new Error('empty');
   }
 
