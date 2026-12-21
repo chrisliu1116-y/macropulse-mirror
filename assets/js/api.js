@@ -1995,7 +1995,15 @@
       if (!regDay) {
         if (!(fallbackRegClose > 0)) return null;
         const nightPts = [];
-        byDay.forEach((g) => { nightPts.push.apply(nightPts, g.nightEve.concat(g.nightMorn)); });
+        /* v815【周一/长假后首个交易日 04:00–09:30 ET 盘前不丢点】1D 窗口无任何 reg 点
+         * 时（周一 00:00–09:30 ET，周五常规段已滚出 24h 窗口、当天 reg 尚未出现）走本
+         * 降级分支。原只收 nightEve+nightMorn（止于 03:59 ET）→ 今晨 04:00 ET 起的 99 个
+         * 盘前实时点被整段丢弃，v814 的 5D 拼接又只补 reg 段 → 末点停在凌晨 03:5x →
+         * cnbcUsExtOf 判 night=true+staleMin≈120 → 列表「夜盘 xxx · N小时前」（12-21 真机
+         * 截图）。并入 g.pre（04:00–09:30 ET 槽）：末点回到盘前实时点（night=false,
+         * staleMin≈0）→ 列表切「盘前 xxx · +X.XX%」。爆炸半径仅周一盘前：夜盘场内
+         * g.pre 为空不受影响；09:30 后当日 reg 点出现 regDay 非空自动走正常分支。 */
+        byDay.forEach((g) => { nightPts.push.apply(nightPts, g.nightEve.concat(g.nightMorn, g.pre)); });
         nightPts.sort((x, y) => x.time - y.time);
         if (nightPts.length < 2) return null;
         return { pts: nightPts, regDay: '', regClose: fallbackRegClose,
