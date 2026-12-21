@@ -1002,7 +1002,12 @@
       const _hasSeg = pts.some(p => p.seg);
       const _hasExtPts = pts.some(p => p.seg === 'pre' || p.seg === 'post');
       const _extAvail = !!(isMin && data && data.ext && _hasExtPts);
-      const _useExt = !!(isMin && this.showExt && _extAvail);
+      /* v813：纯夜盘数据（CNBC 1D 只剩夜盘段、regClose=fallback 常规收盘）时
+       * 延展态是唯一可看视图 —— 即使用户没点「夜盘分时」也按延展态画
+       * （0% 基准=regClose，与列表/图例口径一致）；常规「分时」视图同样画这份
+       * 点集（_shownPts 在 _regPts 为空时本就回退 pts），不会空白。 */
+      const _nightOnly = !!(isMin && data && data.nightOnly);
+      const _useExt = !!(isMin && _extAvail && (this.showExt || _nightOnly));
       const _regPts = _hasSeg ? pts.filter(p => p.seg === 'reg') : pts;
       const _shownPts = (isMin && _hasSeg && !_useExt && _regPts.length > 0) ? _regPts : pts;
 
@@ -1092,6 +1097,8 @@
          * 的 +6.25%），拿 690 当 0 轴，盘前 -1.64% 会被画成 +4.7%，整条盘前线贴到
          * 图顶、右轴 ±7.84% 也和顶部「盘前 -0.87%」对不上（用户 11-10 20:15 截图）。
          * 常规分时（不接延展段）继续用 preClose —— 那是它自己那一场的昨收。 */
+        /* v813：纯夜盘时 preClose 已被 cnbcUsMinutes 抬成 fallbackRegClose，
+         * 两条视图（延展/常规）基准一致，均为最近常规收盘。 */
         const base = (useExt && data.regClose) ? data.regClose : (data.preClose || pts[0].close);
         /* 把「这条序列到底有没有延展段」记在实例上，供 app.js 决定
          * 「盘后分时」开关要不要露出来。纳斯达克偶尔取数失败会回退东财
@@ -1099,6 +1106,7 @@
          * 用户看到的就是「盘后分时没加载出来」。
          * v792：必须 data.ext 且实际有 pre/post 点才算（KXIAY 0 点 → false）。 */
         this.extAvailable = _extAvail;
+        this._nightOnly = _nightOnly;   // v813：供 app.js syncMinBar/effMinExt 判定默认态与文案
         const regPts = _regPts;
         /* v319：不开延展段时只要存在常规点就只画常规段（哪怕刚开盘只有
          * 1~3 根）—— 不再把盘前点混进主图装成常规分时（11-13 22:33 SK海力士）。 */

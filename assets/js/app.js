@@ -5012,18 +5012,23 @@
     /* v535：列表行低流动性提示（短标记，完整说明在详情页） */
     const thinTxt = (vol) => (vol != null && vol > 0 && vol < 100000) ? ' ·薄' : '';
     if (alt.kind === 'dex') {
+      /* v813：拿到收盘锚点价 → 显示「较收盘」（自最近一次美股常规收盘起的累计涨跌）；
+       * 未拿到（新池子/无 OHLCV/限流）→ 平滑回退 24h。 */
+      if (alt.sinceClose != null) return '链上 ' + U.fmt(k, alt.price) + ' 较收盘' + pctTxt(alt.sinceClose);
       return '链上 ' + U.fmt(k, alt.price)
         + (alt.chg24h != null ? ' 24h' + pctTxt(alt.chg24h) : pctTxt(alt.spread));
     }
     if (alt.kind === 'hl') {
       /* v64：跨市场 ADR/GDR 参考价（SKHX / TSM / SMSN…）币种不同、
        * 可能有换算比例，绝不能让人误读成本地价格。 */
+      const _scTxt = (alt.sinceClose != null) ? ' 较收盘' + pctTxt(alt.sinceClose)
+        : (alt.chg24h != null ? ' 24h' + pctTxt(alt.chg24h) : '');
       if (alt.adr) {
         return '暗盘 ' + alt.adr.label + '(' + alt.sym + ') $' + alt.price.toFixed(2)
-          + (alt.chg24h != null ? ' 24h' + pctTxt(alt.chg24h) : '') + thinTxt(alt.vol24h);
+          + _scTxt + thinTxt(alt.vol24h);
       }
       return '暗盘 ' + (sameUnit ? U.fmt(k, alt.price) : alt.price.toFixed(2))
-        + (alt.chg24h != null ? ' 24h' + pctTxt(alt.chg24h) : pctTxt(alt.spread)) + thinTxt(alt.vol24h);
+        + (_scTxt || pctTxt(alt.spread)) + thinTxt(alt.vol24h);
     }
     if (alt.kind === 'pts') {
       return '夜盤PTS ' + U.fmt(k, alt.price)
@@ -6089,17 +6094,21 @@
     if (dark) {
       /* v64：跨市场 ADR/GDR（SKHX / TSM / SMSN…）不是本币挂牌，
        * 价格与本地股价量级不同（TSM 还是 1:5），必须写清标的与币种。 */
+      const darkPct = (dark.sinceClose != null) ? pctOf(dark.sinceClose)
+        : (dark.chg24h != null ? pctOf(dark.chg24h) : '');
+      const darkMeta = (dark.sinceClose != null) ? ' · 较收盘（自最近一次美股常规收盘）'
+        : (dark.chg24h != null ? ' · 24h为自身涨跌' : '');
       if (dark.adr) {
         rows.push(
           `<div class="ext-row"><span class="ext-tag ext-dark">暗盘</span>`
-          + `<span class="ext-val">$${dark.price.toFixed(2)}${dark.chg24h != null ? pctOf(dark.chg24h) : ''}${basisBadge(dark.spread)}${thinBadge(dark.vol24h)}</span>`
+          + `<span class="ext-val">$${dark.price.toFixed(2)}${darkPct}${basisBadge(dark.spread)}${thinBadge(dark.vol24h)}</span>`
           + `<span class="ext-meta">Hyperliquid ${esc(dark.adr.label)}(${esc(dark.sym)}) · ${dark.fxNote ? esc(dark.fxNote) + '（联系汇率7.8近似）' : '美元计价，未换算本币'}${dark.chg24h != null ? ' · 24h为自身涨跌' : ''}</span></div>`
         );
       } else {
         rows.push(
           `<div class="ext-row"><span class="ext-tag ext-dark">暗盘</span>`
-          + `<span class="ext-val">${withUnit(dark.price)}${dark.chg24h != null ? pctOf(dark.chg24h) : ''}${basisBadge(dark.spread)}${thinBadge(dark.vol24h)}</span>`
-          + `<span class="ext-meta">Hyperliquid 暗盘池${dark.chg24h != null ? ' · 24h为自身涨跌' : ''}</span></div>`
+          + `<span class="ext-val">${withUnit(dark.price)}${darkPct}${basisBadge(dark.spread)}${thinBadge(dark.vol24h)}</span>`
+          + `<span class="ext-meta">Hyperliquid 暗盘池${darkMeta}</span></div>`
         );
       }
     }
@@ -6108,7 +6117,7 @@
     if (dex) {
       rows.push(
         `<div class="ext-row"><span class="ext-tag ext-dex">链上</span>`
-        + `<span class="ext-val">$${U.fmt(key, dex.price)}${dex.chg24h != null ? pctOf(dex.chg24h) : ''}${basisBadge(dex.spread)}</span>`
+        + `<span class="ext-val">$${U.fmt(key, dex.price)}${dex.sinceClose != null ? pctOf(dex.sinceClose) : (dex.chg24h != null ? pctOf(dex.chg24h) : '')}${basisBadge(dex.spread)}</span>`
         + `<span class="ext-meta">${esc(dex.pair ? 'DEX ' + dex.pair : '链上 DEX 池子实时成交价')}${dex.fxNote ? ' · ' + esc(dex.fxNote) + '（联系汇率7.8近似）' : ''}${dex.chg24h != null ? ' · 24h为自身涨跌' : ''}</span></div>`
       );
     }
@@ -7075,6 +7084,9 @@
      * 否则按钮即使露出，点击后 syncMinBar 也会立刻把选中态打回「常规分时」。 */
     if (phase === 'closed' && a.grp === 'krstock') return S.minExt === true;
     if (phase === 'pre' || phase === 'post') {
+      /* v813：纯夜盘数据（CNBC 1D 只剩夜盘段）——延展态是唯一可看视图，恒开。
+       * 点「常规分时」也保持同一份点集（无常规段可回看），由 syncMinBar 的 note 说明。 */
+      try { if (chart && chart._nightOnly) return true; } catch (eNO) {}
       if (S.minExt === true || S.minExt === false) return S.minExt;
       /* v394【用户口径纠正】盘前/盘后不再自动接延展段。原 v296 写「没手动选过就
        * 自动接上（和富途一致）」，结果用户没点「盘前分时」按钮，常规分时里却混进了
@@ -7190,7 +7202,11 @@
       if (S.sheetMode === 'min' && show && a && (a.grp === 'usstock' || (a.grp === 'us' && a.kind !== 'index'))) {
         try {
           const _stN = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
-          if (_nightNoTrade) {
+          /* v813：纯夜盘数据 —— 常规段已滚出 CNBC 1D 窗口，点「常规分时」也不空白
+           * （仍是同一份夜盘点集），这里把口径讲清楚。 */
+          if (chart && chart._nightOnly) {
+            text = 'CNBC 当前只下发夜盘分钟线（上一交易日常规段已滚出 1D 窗口），常规分时暂不可看；夜盘线以最近一次常规收盘为 0% 基准';
+          } else if (_nightNoTrade) {
             text = '该品种夜盘交投较清淡（免费源聚合延迟），当前显示最近一笔夜盘成交；夜盘持续至次日 04:00 ET';
           } else if (_stN && _stN.phase === 'closed' && phaseNow === 'post') {
             text = '现在是收盘后清算窗口（20:00–21:00 ET）；夜盘 21:00 ET（北京 10:00）开盘后自动切换夜盘分时';

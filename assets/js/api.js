@@ -1940,7 +1940,7 @@
    *   盘中 570≤nowEtMin<960  → today.reg（尚无则 regDay.reg）
    *   盘后/清算/休市回看      → regDay.reg + regDay.post
    * ext = 实际输出点集是否含 pre/post（OTC ADR 如 KXIAY 无延展数据 → false）。 */
-  function cnbcUsSegments(bars, today, nowEtMin) {
+  function cnbcUsSegments(bars, today, nowEtMin, fallbackRegClose) {
     try {
       const arr = Array.isArray(bars) ? bars : [];
       if (!arr.length) return null;
@@ -1983,7 +1983,23 @@
       }
       let regDay = '';
       byDay.forEach((g, day) => { if (g.reg.length && day > regDay) regDay = day; });
-      if (!regDay) return null;
+      /* v813【周一纯夜盘】CNBC 1D 滚动窗口周一（美东周日晚~周一凌晨）会把上周五
+       * 常规段挤出去（reg 0 根、只剩 200+ 根夜盘点）——旧逻辑在此直接返回 null，
+       * 详情降级 Yahoo 旧常规场、「夜盘分时」按钮消失，与列表夜盘价割裂（12-21 用户截图实测）。
+       * 修复：无 reg 段但夜盘点非空、且调用方给了 fallbackRegClose（报价缓存里的
+       * 最近常规收盘价）时，返回纯夜盘结构：全部夜盘点 seg='pre'，regClose/prevClose
+       * 都=fallbackRegClose，ext=true、nightOnly=true、mode='night-only' ——
+       * 详情夜盘涨跌幅与列表口径一致（以上周五常规收盘为基准）。
+       * 未传 fallback 仍返回 null（绝不编造基准价）。 */
+      if (!regDay) {
+        if (!(fallbackRegClose > 0)) return null;
+        const nightPts = [];
+        byDay.forEach((g) => { nightPts.push.apply(nightPts, g.nightEve.concat(g.nightMorn)); });
+        nightPts.sort((x, y) => x.time - y.time);
+        if (nightPts.length < 2) return null;
+        return { pts: nightPts, regDay: '', regClose: fallbackRegClose,
+          prevClose: fallbackRegClose, ext: true, nightOnly: true, mode: 'night-only' };
+      }
       const g0 = byDay.get(regDay);
       const todayStr = String(today);
       const gt = byDay.get(todayStr);
@@ -2041,7 +2057,19 @@
     const _hmN = fmtOf('en-GB', 'America/New_York', { hour: '2-digit', minute: '2-digit', hour12: false }).format(_nowD);
     const _hhN = (+_hmN.slice(0, 2) === 24) ? 0 : (+_hmN.slice(0, 2));   /* v793：24:xx → 00:xx */
     const _nowEtMin = _hhN * 60 + (+_hmN.slice(3, 5));
-    const sgm = cnbcUsSegments(bars, today, _nowEtMin);
+    /* v813：纯夜盘兜底基准 —— 报价缓存里的最近常规收盘价（休市时即上一场收盘，
+     * 如周一凌晨 MU=806.37）；缓存缺失再退 CNBC 载荷自带的 previous_day_closing。 */
+    let _fbReg = 0;
+    try { const _q0 = cachedQuote(key); if (_q0 && _q0.price > 0) _fbReg = _q0.price; } catch (eFb0) {}
+    if (!(_fbReg > 0)) {
+      try {
+        const _pdcRaw = (d && d.previous_day_closing != null) ? d.previous_day_closing
+          : ((d && d.barData && d.barData.previous_day_closing) || 0);
+        const _pdc = parseFloat(_pdcRaw);
+        if (isFinite(_pdc) && _pdc > 0) _fbReg = _pdc;
+      } catch (eFb1) {}
+    }
+    const sgm = cnbcUsSegments(bars, today, _nowEtMin, _fbReg);
     if (!sgm || sgm.pts.length < 2) throw new Error('cnbc-us no session');
     let preClose = sgm.prevClose;
     if (!(preClose > 0)) {
@@ -2064,7 +2092,8 @@
       } catch (eX2) { /* 回看兜底失败不影响主链 */ }
     }
     const out = { points: sgm.pts, preClose: preClose || sgm.regClose, regClose: sgm.regClose,
-      ext: !!sgm.ext, src: 'cnbc', regSrc: 'cnbc' };
+      ext: !!sgm.ext, src: 'cnbc', regSrc: 'cnbc',
+      nightOnly: !!sgm.nightOnly, mode: sgm.mode || '' };
     if (extPts) out.extPts = extPts;
     /* v793/v794【夜盘能力补记】返回点集里含夜盘点（21:00–23:59 / 00:00–03:59 ET）且 key 非空
      * → markUsNightCap 标记夜盘能力（不进列表、从搜索/快讯直接进详情时按钮也正确）；
@@ -2873,6 +2902,17 @@
     if (!best || !best.priceUsd) throw new Error('no pair');
     /* v535：港元品种（腾讯 wTCENTx）把美元价换算成港元等价，off校验/显示自动对齐主板 */
     const local = altLocalPrice(key, +best.priceUsd, null);
+    /* v813【收盘锚点】DexScreener latest 无 OHLCV → 借 GeckoTerminal 的池子
+     * OHLCV（同一条池、同源口径）取「最近一次美股常规收盘时刻」的池子自身价；
+     * 网络映射缺失 / GT 失败限流 → sinceClose 缺省，展示回退 24h（绝不跨源相减）。 */
+    let sinceClose = null;
+    try {
+      const _ts = lastUsRegCloseTs();
+      const _pairAddr = best.pairAddress || best.pair_address || '';
+      const _rc = await dexRefClose(_pairAddr, best.chainId, _ts);
+      const _pxUsd = +best.priceUsd;
+      if (_rc > 0 && _pxUsd > 0) sinceClose = (_pxUsd - _rc) / _rc * 100;
+    } catch (eSc2) { /* 锚点失败 → 回退 24h */ }
     return {
       price: local.price,
       fxNote: local.fxNote,
@@ -2881,10 +2921,12 @@
       dex: best.dexId,
       chain: best.chainId,
       pair: (best.baseToken.symbol || '') + '/' + (best.quoteToken.symbol || ''),
+      pairAddr: best.pairAddress || best.pair_address || '',
       at: Date.now(),
       /* v528：链上 DEX 池自身24h涨跌（DexScreener priceChange.h24）——
        * 市场判断涨跌的标准口径；与相对现货的基差是两回事。 */
-      chg24h: (best.priceChange && isFinite(+best.priceChange.h24)) ? +best.priceChange.h24 : null
+      chg24h: (best.priceChange && isFinite(+best.priceChange.h24)) ? +best.priceChange.h24 : null,
+      sinceClose: sinceClose
     };
   }
 
@@ -3437,6 +3479,7 @@
         const map = {}, chg = {}, vol = {};
         const uni = (d && d[0] && d[0].universe) || [];
         const ctxs = (d && d[1]) || [];
+        const full = {};
         uni.forEach((u, i) => {
           /* v534【排除退市合约】实测 CATL/TENCENT/INNOLIGHT/IBIDEN 的 isDelisted=true、
            * midPx=null、markPx==prevDayPx==冻结价——旧代码用 markPx 当活价展示，
@@ -3448,6 +3491,7 @@
           const px = parseFloat(c.midPx ?? c.markPx);
           if (!name || !isFinite(px) || px <= 0) return;
           map[name] = px;
+          full[name] = String(u.name || name);   // v813：candleSnapshot 需要 coin 全名
           const prev = parseFloat(c.prevDayPx);
           if (isFinite(prev) && prev > 0) chg[name] = (px - prev) / prev * 100;
           /* v535：24h名义成交量，用于低流动性提示（薄池一笔散户单就能砸波动）。
@@ -3456,7 +3500,7 @@
         });
         if (!Object.keys(map).length) throw new Error('meta empty');
         status.hl = 'ok';
-        hlCache = { at: Date.now(), map, chg, vol, busy: null };
+        hlCache = { at: Date.now(), map, chg, vol, full, busy: null };
         return map;
       } catch (e) {
         // 回退：仍用 allMids 拿价格（无24h涨跌），不让暗盘价整体消失
@@ -3469,7 +3513,7 @@
             if (name && isFinite(v) && v > 0) map[name.toUpperCase()] = v;
           });
           status.hl = Object.keys(map).length ? 'ok' : 'fail';
-          hlCache = { at: Date.now(), map, chg: null, busy: null };
+          hlCache = { at: Date.now(), map, chg: null, vol: null, full: {}, busy: null };
           return map;
         } catch (e2) {
           status.hl = 'fail'; hlCache.busy = null;
@@ -3503,10 +3547,141 @@
     const symKey = String(sym).toUpperCase();
     /* v535：港元品种（阿里 BABA ADR 1:8）先折每股再换算港元等价 */
     const local = altLocalPrice(key, p, adr);
+    /* v813【收盘锚点】Hyperliquid candleSnapshot 取该合约自身在「最近一次已结束的
+     * 美股常规收盘时刻（美东 16:00）」的价格 → sinceClose=（现价-锚点价)/锚点价。
+     * 周末/周一夜盘即相对上周五收盘，消除「24h 前已是休市价」的失真；同源相减
+     * 不受链上基差干扰。拿不到锚点价 → sinceClose 缺省，展示回退 24h。 */
+    let sinceClose = null;
+    try {
+      const _ts = lastUsRegCloseTs();
+      const _full = (hlCache.full && hlCache.full[symKey]) || '';
+      const _rc = await hlRefClose(_full, symKey, _ts);
+      if (_rc > 0 && p > 0) sinceClose = (p - _rc) / _rc * 100;
+    } catch (eSc) { /* 锚点失败 → 回退 24h */ }
     return { price: local.price, sym: sym, at: hlCache.at, adr: adr || null,
              fxNote: local.fxNote, usdPx: local.usdPx,
+             fullSym: (hlCache.full && hlCache.full[symKey]) || '',
+             sinceClose: sinceClose,
              chg24h: (hlCache.chg && isFinite(hlCache.chg[symKey])) ? hlCache.chg[symKey] : null,
              vol24h: (hlCache.vol && isFinite(hlCache.vol[symKey])) ? hlCache.vol[symKey] : null };
+  }
+
+  /* ================= v813【收盘锚点】暗盘/链上双源统一基准 =================
+   * 口径：最近一次「已结束」的美股常规收盘（美东 16:00）时刻。
+   *   · 周末 / 周一 16:00 前的全部时段（含周日夜盘、周一凌晨）→ 上周五 16:00 ET；
+   *   · 交易日 16:00 之后（盘后/夜盘）→ 当日 16:00 ET；
+   *   · 交易日盘中 → 上一交易日 16:00 ET（alt 行本就只在休市时展示，此处仅兜底）。
+   * 双源各自取「自己在该时刻的价格」再相减（严禁跨源/与正股收盘相减）：
+   *   · 暗盘 HL：candleSnapshot 1h K 线；
+   *   · 链上 DEX：DexScreener latest 无 OHLCV → 借 GeckoTerminal 池子 OHLCV；
+   *     网络映射缺失 / GT 失败 → 回退原有 24h 涨跌，绝不显示假数据。
+   * 锚点每 60s 重算；每 (源, 标的, 锚点) 只拉一次 → 同一收盘期内零额外轮询压力。 */
+  let _altAnchor = { ts: 0, at: 0, key: '' };
+  function _etWallToTs(y, mo, dd, hh, mm) {
+    let ts = Date.UTC(y, mo - 1, dd, hh, mm) + 5 * 3600e3;   // 先按 EST(UTC-5)
+    try {
+      const f = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hour12: false });
+      let h = +f.format(new Date(ts)); if (h === 24) h = 0;
+      const diff = hh - h;
+      if (diff) ts += diff * 3600e3;   // DST 修正（夏令时 ET=UTC-4）
+    } catch (e) {}
+    return ts;
+  }
+  function _prevTradingDay(y, mo, dd) {
+    let t = Date.UTC(y, mo - 1, dd);
+    for (;;) {
+      t -= 86400000;
+      const wd = new Date(t).getUTCDay();
+      if (wd >= 1 && wd <= 5) break;
+    }
+    const d = new Date(t);
+    return [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
+  }
+  function lastUsRegCloseTs(now) {
+    const n = now || new Date();
+    if (_altAnchor.at && Date.now() - _altAnchor.at < 60000) return _altAnchor.ts;
+    const f = (opts) => new Intl.DateTimeFormat('en-CA', Object.assign({ timeZone: 'America/New_York' }, opts));
+    const y = +f({ year: 'numeric' }).format(n);
+    const mo = +f({ month: '2-digit' }).format(n);
+    const dd = +f({ day: '2-digit' }).format(n);
+    const hm = f({ hour: '2-digit', minute: '2-digit', hour12: false }).format(n).split(':');
+    const hh = (+hm[0] === 24) ? 0 : +hm[0];
+    const mi = +hm[1];
+    const wd = new Date(Date.UTC(y, mo - 1, dd)).getUTCDay();   // 0=周日 … 6=周六
+    let p;
+    if (wd === 0 || wd === 6 || (hh * 60 + mi) < 960) p = _prevTradingDay(y, mo, dd);
+    else p = [y, mo, dd];
+    const ts = _etWallToTs(p[0], p[1], p[2], 16, 0);
+    _altAnchor = { ts: ts, at: Date.now(), key: p.join('-') };
+    return ts;
+  }
+  const _hlRefCache = new Map();   // key: COIN|anchorTs → { px, at }
+  async function hlRefClose(symFull, symShort, anchorTs) {
+    if (!(anchorTs > 0)) return 0;
+    const key = String(symFull || symShort || '').toUpperCase() + '|' + anchorTs;
+    const hit = _hlRefCache.get(key);
+    if (hit) return hit.px;
+    const reqs = [symFull, symShort].map(x => String(x || '').toUpperCase())
+      .filter((x, i, arr) => x && arr.indexOf(x) === i);
+    for (const coin of reqs) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        let arr;
+        try {
+          const res = await fetch(HL_API, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'candleSnapshot', req: { coin: coin, interval: '1h',
+              startTime: anchorTs - 2 * 3600e3, endTime: anchorTs + 3600e3 } }),
+            signal: ctrl.signal, cache: 'no-store'
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          arr = await res.json();
+        } finally { clearTimeout(timer); }
+        if (!Array.isArray(arr) || !arr.length) continue;
+        /* 行格式 [timeMs, open, high, low, close, …]；取锚点时刻的合约自身价：
+         * 优先「收盘时刻 ≤ 锚点」的最后一根 1h K 的 close；锚点落在未收 K 内用其 open。 */
+        const rows = arr.map(r => ({ t: +r[0], o: parseFloat(r[1]), c: parseFloat(r[4]) }))
+          .filter(r => isFinite(r.t) && r.t > 0 && isFinite(r.o) && r.o > 0)
+          .sort((a, b) => a.t - b.t);
+        let px = 0;
+        for (const r of rows) { if (r.t + 3600e3 <= anchorTs && isFinite(r.c) && r.c > 0) px = r.c; }
+        if (!(px > 0)) {
+          for (const r of rows) { if (r.t <= anchorTs && isFinite(r.o) && r.o > 0) { px = r.o; break; } }
+        }
+        if (px > 0) { _hlRefCache.set(key, { px: px, at: Date.now() }); return px; }
+      } catch (eHl) { /* 下一个候选 coin 名重试 */ }
+    }
+    return 0;
+  }
+  const GT_API = 'https://api.geckoterminal.com/api/v2';
+  const GT_NET = { ethereum: 'eth', eth: 'eth', solana: 'sol', base: 'base', polygon: 'polygon_pos',
+    arbitrum: 'arbitrum', optimism: 'optimism', bsc: 'bsc', avax: 'avax', avalanche: 'avax',
+    sui: 'sui', linea: 'linea', zksync: 'zksync', blast: 'blast', matic: 'polygon_pos' };
+  const _dexRefCache = new Map();  // key: pairAddr|anchorTs → { px, at }
+  async function dexRefClose(pairAddr, chain, anchorTs) {
+    if (!(anchorTs > 0) || !pairAddr || !chain) return 0;
+    const net = GT_NET[String(chain).toLowerCase()];
+    if (!net) return 0;                        // 网络映射缺失 → 调用方回退 24h
+    const key = String(pairAddr).toLowerCase() + '|' + anchorTs;
+    const hit = _dexRefCache.get(key);
+    if (hit) return hit.px;
+    const url = GT_API + '/networks/' + net + '/pools/' + encodeURIComponent(pairAddr)
+      + '/ohlcv/minute?aggregate=15&limit=200&currency=usd&token=base';
+    try {
+      const d = await getJSON(url, 120000, 'gt');
+      const list = (((d || {}).data || {}).attributes || {}).ohlcv_list || [];
+      const rows = list.map(r => ({ t: +r[0] * 1000, o: parseFloat(r[1]), c: parseFloat(r[4]) }))
+        .filter(r => isFinite(r.t) && r.t > 0 && isFinite(r.o) && r.o > 0)
+        .sort((a, b) => a.t - b.t);
+      let px = 0;
+      for (const r of rows) { if (r.t + 15 * 60e3 <= anchorTs && isFinite(r.c) && r.c > 0) px = r.c; }
+      if (!(px > 0)) {
+        for (const r of rows) { if (r.t <= anchorTs && isFinite(r.o) && r.o > 0) { px = r.o; break; } }
+      }
+      if (px > 0) { _dexRefCache.set(key, { px: px, at: Date.now() }); return px; }
+    } catch (eGt) { /* GT 失败/限流 → 调用方回退 24h */ }
+    return 0;
   }
 
   /* ---------------- 韩股：常规 + 盘后（Nextrade 애프터마켓）分钟线 ----------------
@@ -6692,6 +6867,7 @@
 
   w.API = {
     /* v791：纯函数单测钩子（无网络/无副作用） */
+    lastUsRegCloseTs, hlRefClose, dexRefClose,
     _test: { cnbcUsSegments: cnbcUsSegments, pickDayBars: pickDayBars, staleAllowMs: staleAllowMs, cnbcDailySym: cnbcDailySym },
     candles, intraday, minutes, quote, batchQuote, dexQuote, extQuote, extQuotes, hlQuote, hlMids, jpPtsQuote, krNaverMinutes,
     warmVix, cnbcDaily, cnbcIntraday,
