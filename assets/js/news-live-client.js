@@ -101,7 +101,7 @@
     AI_LEADER: 'OpenAI|Anthropic|xAI|Grok|DeepSeek|英伟达|NVIDIA|台积电|ASML|博通|CoreWeave|Perplexity|Mistral|Scale\\s*AI|月之暗面|智谱|MiniMax',
     TOP_CB: '鲍威尔|拉加德|植田和男|贝利|潘功胜|美联储主席|欧洲央行行长|日本央行行长|英国央行行长|中国人民银行行长',
     TOP4_CB: '美联储|FOMC|鲍威尔|欧洲央行|拉加德|日本央行|植田和男|英国央行|贝利|中国人民银行|中国央行|潘功胜',
-    US_MEGA: '英伟达|NVIDIA|NVDA|高通|Qualcomm|QCOM|苹果|Apple|AAPL|微软|Microsoft|MSFT|谷歌|Alphabet|GOOGL|亚马逊|Amazon|AMZN|Meta|脸书|特斯拉|Tesla|TSLA|台积电|TSMC|AMD|超威|英特尔|Intel|博通|Broadcom|美光|Micron|阿斯麦|ASML|三星电子|奈飞|Netflix|甲骨文|Oracle|Palantir|超微电脑|戴尔|思科|德州仪器|应用材料|拉姆研究|科磊|Cloudflare',
+    US_MEGA: '英伟达|NVIDIA|NVDA|高通|Qualcomm|QCOM|苹果|Apple|AAPL|微软|Microsoft|MSFT|谷歌|Alphabet|GOOGL|亚马逊|Amazon|AMZN|Meta|脸书|特斯拉|Tesla|TSLA|台积电|TSMC|AMD|超威|英特尔|Intel|博通|Broadcom|美光|Micron|阿斯麦|ASML|三星电子|奈飞|Netflix|甲骨文|Oracle|Anthropic|Palantir|超微电脑|戴尔|思科|德州仪器|应用材料|拉姆研究|科磊|Cloudflare',
     A_LEADER: '贵州茅台|宁德时代|比亚迪|中芯国际|寒武纪|东方财富|中国平安|招商银行|工商银行|建设银行|农业银行|中国银行|中国移动|长江电力|五粮液|美的集团|隆基绿能|中信证券|紫金矿业|洛阳钼业|北方稀土|中际旭创|工业富联|海光信息|立讯精密|万科|腾讯|阿里巴巴|美团|小米|京东|网易|百度|汇丰|友邦',
     /* v103：A_LEADER 里的港股上市龙头（用于 0.25-v2 ④ 分类为「港股」而非「A股」）。 */
     HK_LEADER: '腾讯|阿里巴巴|美团|小米|京东|网易|汇丰|友邦',
@@ -3165,7 +3165,9 @@
       const stockPriceMove = /涨停|跌停|大涨|大跌|暴涨|暴跌|重挫|飙升|跳水|股价|盘前|盘后|盘中|收涨|收跌|涨超|跌超|涨逾|跌逾|涨幅|跌幅/.test(head);
       if (stockPriceMove && NOT_EARNINGS_NUM && !FIRM_NOT_SELF.test(head)) {
         const megaHits = (head.match(new RegExp(US_MAG7.source, 'g')) || []).length;
-        const usCtx = /美股|盘前|盘后|纳指|纳斯达克|标普|道指|美元|ADR|隔夜|集体大涨|集体大跌|市值|韩股|台股|日股/.test(head);
+        /* v108：美股代码标注（如 名称(XXXX.O) / (XXXX.N) / (XXXX.US)）是通用「美股上市」语境。
+         * 只认「括号内 1-6 位字母代码 + . + 1-2 位交易所后缀」形态，不针对任何具体代码。 */
+        const usCtx = /美股|盘前|盘后|纳指|纳斯达克|标普|道指|美元|ADR|隔夜|集体大涨|集体大跌|市值|韩股|台股|日股|[（(][A-Za-z]{1,6}\.[A-Za-z]{1,2}[)）]/.test(head);
         if (US_MAG7.test(head) && _isMoveSubjectIn(head, US_MAG7) && (usCtx || megaHits >= THRESHOLDS.MEGA_HITS) && mxPct >= VOL_THRESHOLDS.MAG7_A) {
           return ['A', '美股'];
         }
@@ -3579,7 +3581,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 107;
+  const GRADE_VER = 108;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
