@@ -325,7 +325,8 @@
      '发行.{0,6}国债|国债.{0,6}发行', '美债'],
     ['人工智能.{0,12}(投资|资本支出|基建|泡沫|风险|热潮)|AI.{0,8}(投资|资本支出|基建|泡沫|过热)|' +
      '算力.{0,8}(投资|需求|过剩)|超大规模企业', '美股'],
-    ['炼厂开工|汽油需求|柴油需求|天然气.{0,6}(供应|出口)|管道|库存|OPEC月报|IEA月报|EIA报告|API原油|原煤|原油生产', '能源'],
+    /* v105：欧洲天然气/TTF（荷兰 TTF 区域现货）从 A 级排除后统一由本词表落 B/能源留档。 */
+    ['炼厂开工|汽油需求|柴油需求|天然气.{0,6}(供应|出口)|欧洲天然气|荷兰.{0,6}天然气|TTF|管道|库存|OPEC月报|IEA月报|EIA报告|API原油|原煤|原油生产', '能源'],
     ['美股盘前|美股收盘|大型科技股|英伟达(?!：股东减持)|Anthropic|CoreWeave|DeepSeek|大空头|美元指数.{0,8}(站上|升至|新高|突破)|布伦特原油|WTI.{0,8}原油|俄罗斯柴油|顿巴斯|俄罗斯央行|日本央行|欧央行|英国央行|隔夜回购利率|美债多头|伊朗原子能|股票代币化|主权财富基金', '市场行情']
   ];
 
@@ -1520,6 +1521,21 @@
    * 能不能进 A：必须精确命中 6 大支柱之一，且满足硬门槛。
    * 不满足 → false（由调用方降 B）。这是「金额/幅度阈值」的闸，不是语义判断。
    */
+  /* v105【通用·涨跌主体校验 helper】白名单巨头/龙头必须在「涨跌动词所在分句」做主语，
+   * 才认「龙头涨跌 → A」。纠错单（台账 #118）：一家非白名单电力生产商美股盘前涨 5.5%，
+   * 后半句「此前宣布与某白名单巨头支持的公司签协议」——主角是小票，巨头只出现在
+   * 「此前/支持/合作」背景从句里顺带提及，却触发巨头涨跌 A。
+   * 判据（通用语义类，不列表）：主体名后 ≤16 字、同分句（不跨 ，,。；;）内紧跟涨跌动词。
+   * 供 croPillar「AI/科技龙头极端异动」与 0.25-v2 ④「龙头涨跌」两处共用。 */
+  /* 中文涨跌动词 + 英文涨跌动词（英文源标题如 "NVIDIA shares halve from record high"，
+   * 基准 #537 期望 A —— 主体后同分句内 halve/plunge/surge 等同样算涨跌主体）。 */
+  const _MOVE_TAIL_RE = '(?:大涨|大跌|暴涨|暴跌|重挫|飙升|跳水|涨停|跌停|收涨|收跌|上涨|下跌|涨超|跌超|涨逾|跌逾|涨幅|跌幅|闪崩|走高|走低|腰斩|回撤|蒸发|创新高|创新低|\\b(?:halve[sd]?|plunge[sd]?|surge[sd]?|soar(?:s|ed|ing)?|tumble[sd]?|crash(?:es|ed)?|sink(?:s|ing)?|slump(?:s|ed)?|jump(?:s|ed)?|drop(?:s|ped)?|fall(?:s|ing)?|fell|rise[ns]?|rose|rally|spike[sd]?|slid|slide)\\b)';
+  function _isMoveSubjectIn(head, re) {
+    const m = re.exec(head);
+    if (!m) return false;
+    return new RegExp('^[^，,。；;]{0,16}?' + _MOVE_TAIL_RE).test(head.slice(m.index + m[0].length));
+  }
+
   function croPillar(head, cat, text) {
     const t = String(head || '');
     const mx = maxPctOf(t);
@@ -1556,6 +1572,13 @@
          || (/证监会|金融监管总局|监管部门|监管层|监管机构|监管/.test(t) && !/证监局/.test(t)
              && /资本市场|中长期资金|稳市|平准基金|汇金|国家队|入市/.test(t)))
       && /报告|印发|发布|决定|部署|通知|意见|方案|维护|推动|优化|发力|平稳运行|稳市|入市/.test(t)) return true;
+    /* v105：监管部门调整融资融券/保证金比例是资本市场政策工具（与上面「证监会+资本市场」同型），
+     * 独立成支不混进国务院分支：收紧/上调/下调/恢复都算实质监管动作 → A。
+     * 背景：v105 修掉「保证金」误配「证金」后，守门用例「证监会收紧融券业务，上调保证金比例」
+     * 失去原来的误配通路，这里按真实语义补回正规通路（工具词=融资融券/两融/融券/保证金比例/转融通）。 */
+    if (!_usPolicy && /证监会|金融监管总局|监管部门|监管层|监管机构|监管/.test(t) && !/证监局/.test(t)
+      && /融资融券|两融|融券|保证金比例|转融通/.test(t)
+      && /收紧|上调|下调|调整|暂停|恢复|限制|规范|放开|放宽/.test(t)) return true;
     /* 「会议」单独不能算政策落地。用户 11-05 改判 C 的原话：
      *   「虽然有国务院，但消息本身跟财经/投资决策完全无关」——
      *   「国务院加快建设交通强国工作协调机制铁路沿线安全环境治理工作专班
@@ -1643,10 +1666,10 @@
       && !/燃料油|沥青|液化气|PX|PTA|乙二醇|塑料|甲醇/.test(t)) return true;
     if (/(?:SC原油|上期所原油|上海原油).{0,10}(?:涨|跌)(?:超|幅)?[7-9](?:\.\d+)?%/.test(t)) return true;
     if (/OPEC|欧佩克/.test(t) && /紧急|非例行|减产|增产/.test(t)) return true;
-    /* 天然气也是关键能源定价 —— 用户点名：
-     * 「市场押注伊朗冲突有望缓和，欧洲天然气继续下跌」 */
-    if (/欧洲天然气|TTF|美国天然气|Henry Hub|LNG/.test(t)
-      && /涨|跌|走高|走低|上涨|下跌|反弹|回落|飙升/.test(t)) return true;
+    /* v105【桶C 支柱 3 天然气无阈值直通已移除】原「欧洲天然气|TTF|美国天然气|Henry Hub|LNG +
+     * 涨跌词 → A」无任何幅度门槛，欧洲天然气（荷兰 TTF）属区域品种、日内波动大且对核心资产
+     * 传导弱，-5.6% 也顶进 A（台账 #118）。现统一收口到 0.25-v2 的阈值闸：仅 NYMEX/美国天然气
+     * （Henry Hub）达 VOL_THRESHOLDS.NG_A（≥6%）才进 A；欧洲天然气/TTF 一律回落 B/能源。 */
     // v96：无地名极窄地缘白名单——关键海峡仅实际断航/封锁/复航或连带油价剧烈异动进 A/S，单船袭扰一律压 B
     if (/霍尔木兹|曼德海峡|苏伊士|巴拿马|红海/.test(t) && !NEGATIVE_STANCE.test(t) && (/断航|全面中断|禁止通行|全面复航|恢复通航/.test(t) || (/封锁/.test(t) && !/继续关闭|持续关闭|进一步收紧|继续.{0,4}封锁|打破.{0,4}封锁|尽管面临|威胁|扬言|警告|准备|可能/.test(t)) || /油价.{0,6}(暴涨|飙升|大涨|跳涨|暴跌|重挫)/.test(t))) return true;
     // v96：单一基础设施遇袭/起火一律由事件卡与 B 级承接，仅美军主力舰艇/使馆遭袭或连带油价异动进 A
@@ -1738,7 +1761,10 @@
     // ③ 股市 / 房地产救市
     /* 「国家队」必须带资金动作才算（国家队资金 / 入场 / 护盘 / 增持）。
      * 裸认「国家队」会把「葡萄牙国家队」当成汇金 —— 实跑踩过。 */
-    if (/救市|稳市(?!值)|平准|国家队(资金|入场|进场|护盘|增持|出手|买盘)|汇金|证金|回购增持专项|降首付|放松限购|保交楼/.test(t)) return true;
+    /* v105【桶C 证金误配「保证金」】原 /…|汇金|证金|…/ 把「保证金」里的「证金」当成国家队
+     * 证金公司——某 ST 公司「重大诉讼涉案保证金1亿元」靠它误进 A（台账 #118）。加零宽后顾
+     * (?<!保)：保证金/保证金融资不再命中，证金公司/证金持股/证金出手仍照常命中。 */
+    if (/救市|稳市(?!值)|平准|国家队(资金|入场|进场|护盘|增持|出手|买盘)|汇金|(?<!保)证金|回购增持专项|降首付|放松限购|保交楼/.test(t)) return true;
     /* 收储要有量级才算政策：「珠海拟1.81亿元收储华发旗下闲置土地」
      * 是单块地的地方操作，不改变任何资产定价（老口径遗留）。 */
     if (/收储/.test(t) && /百亿|千亿|万亿|全国|多城|大规模|住建部|央行|专项|批量/.test(t)) return true;
@@ -1827,7 +1853,7 @@
     if ((ENTITY_RE.AI_OR_MEGA.test(t) || ENTITY_RE.HUANG_SUBJ.test(t) || US_MAG7.test(t) || SEMI_MEMORY_GIANTS.test(t))
       && (/(?:只租不卖|不再向.{0,12}直接出售芯片|每块GPU.{0,10}先拿|(?:减收|营收.{0,8}减少).{0,8}\d{2,}亿美元|大陪审团传票|内部控制.{0,8}重大缺陷|总检察长.{0,30}调查|重大州级调查|董事会遭.{0,8}起诉|(?:暂停|叫停).{0,14}(?:数据中心|算力合作|潜在交易)|(?:\d{2,3}亿|千亿)美元.{0,10}(?:芯片项目|融资|算力)|回购.{0,10}扩大\d{2,}亿美元|许可致损\d{2,}亿美元|芯片自毁新规)/.test(t))) return true;
     if (/(?:白宫.{0,6}(?:人工智能|AI|超级智能)协议|延长.{0,6}贸易休战|(?:[2-9]\d|\d{3})%关税威胁|签署贸易协议|利用人工智能强化.{0,6}网络安全)/.test(t) || (/征收(?:[2-9]\d|\d{3})%关税/.test(t) && !(MINOR_COUNTRY_RE.test(t.replace(/^.{0,12}[，,｜|]/, '').slice(0, 12)) && !/美国|美方|特朗普|川普|中国|中方|欧盟|日本|韩国/.test(t.replace(/^.{0,12}[，,｜|]/, '').slice(0, 12))))) return true;
-    if ((((US_MAG7.test(t) || /\bNVIDIA\b/i.test(t))
+    if ((((_isMoveSubjectIn(t, US_MAG7) || _isMoveSubjectIn(t, /\bNVIDIA\b/i))
         && !FIRM_NOT_SELF.test(t) && !/商品期货|期货主力|主力合约|早盘收盘|午盘收盘/.test(t)
         && (mx >= VOL_THRESHOLDS.MAG7_A || /腰斩|halve from record high|回撤50%|市值(?:增加|蒸发).{0,6}(?:\d{3,}亿美元|\d+(?:\.\d+)?万亿)|\d+万亿市值化为乌有/.test(t))
         && !/身家腰斩|历史数据却站在多头|终将再创新高|持股信心动摇/.test(t)))
@@ -2916,7 +2942,13 @@
         return ['B', '政治事件'];
       }
       const TRUMP_COMMIT = /将|要|会|已|决定|命令|宣布|立即|马上|现在|准备|计划|我/;
-      if (TRUMP_ACT.test(head) && TRUMP_COMMIT.test(head)) {
+      /* v105【桶C 川普优先通道情绪猜测门控】第三方表态 + 担心/担忧/忧虑 这类情绪猜测语境
+       * 不得进 A：纠错单（台账 #118）是一位外国领导人「表示…在特朗普表达兴趣之际，他担心
+       * 美国会采取军事抓捕行动」——特朗普只是「表达兴趣之际」里的背景，抓捕是别人「担心会」
+       * 的猜测。仅特朗普/白宫本人的实质指令或动作才进 A：①「表态词 + ≤24 字 + 担心/担忧/忧虑」；
+       * ②「担心/担忧/忧虑 + ≤12 字 + 会/将/可能/或」的情绪猜测句式。命中有理有据地降 B。 */
+      const TRUMP_GUESS_WORRY = /(?:表示|称|说|指出|认为|坦言|承认)[^。；]{0,24}?(?:担心|担忧|忧虑|忧心|恐惧)|(?:担心|担忧|忧虑|忧心|恐惧)[^，,。；;]{0,12}?(?:会|将|可能|或)/;
+      if (!TRUMP_GUESS_WORRY.test(head) && TRUMP_ACT.test(head) && TRUMP_COMMIT.test(head)) {
         if (NEGATIVE_STANCE.test(head) || /回应.{0,10}威胁|完全信任/.test(head)) return ['B', '政治事件'];
         return ['A', '政治事件'];
       }
@@ -3069,7 +3101,13 @@
 
       /* ② 贵金属与大宗能源（双向） */
       const om = head.match(OIL_LEVEL);
-      if (om && parseFloat(om[2]) >= VOL_THRESHOLDS.OIL_PRICE_A && OIL_MOVE.test(head) && !OIL_QUOTE.test(head)) {
+      /* v105【桶C 0.25-v2 原油绝对价位排除观点评论语境】「分析师表示…布伦特站上 90 美元/桶…
+       * 预计泰国央行维持宽松」——油价只是分析师论证里的背景论据，不是油市事件本身，
+       * 且整条是机构观点（INST_OR_PRICING_RE 既有词表：分析师/策略师/机构称/投行名…）。
+       * 观点评论不得借「油价 ≥90」绕过投行观点闸进 A；真·油价站上 90 的行情稿
+       * （不含分析师/策略师/机构）仍按 OIL_PRICE_A 进 A。 */
+      if (om && parseFloat(om[2]) >= VOL_THRESHOLDS.OIL_PRICE_A && OIL_MOVE.test(head) && !OIL_QUOTE.test(head)
+        && !INST_OR_PRICING_RE.test(head)) {
         return ['A', '能源'];
       }
       if (/黄金|金价|现货黄金|COMEX黄金|沪金/.test(head) && pxPct >= VOL_THRESHOLDS.GOLD_A && NOT_EARNINGS_NUM
@@ -3087,7 +3125,11 @@
       if (/白银|银价|现货白银|沪银/.test(head) && pxPct >= VOL_THRESHOLDS.SILVER_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
         return ['A', '贵金属'];
       }
-      if (/天然气/.test(head) && pxPct >= VOL_THRESHOLDS.NG_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
+      /* v105【桶C 0.25-v2 天然气分支区域口径】欧洲天然气（荷兰 TTF / 欧气）为区域现货品种，
+       * 波动大但传导弱，不享受「天然气 ≥6% → A」；只有 NYMEX / 美国天然气（Henry Hub）
+       * 等主干口径按 NG_A 进 A。被排除的欧洲天然气由 0.3 段 B_PAT 能源词表接住落 B/能源。 */
+      if (/天然气/.test(head) && !/欧洲天然气|欧气|荷兰.{0,6}天然气|TTF/.test(head)
+        && pxPct >= VOL_THRESHOLDS.NG_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
         return ['A', '能源'];
       }
       if (COMMOD_FUT.test(head) && /主力合约|期货|夜盘|期市|现货/.test(head)
@@ -3108,17 +3150,23 @@
         && maxBp >= VOL_THRESHOLDS.US10Y_BP_A) return ['A', '美债'];
 
       /* ④ 科技七姐妹 / 全球半导体存储巨头 / 行业龙头个股（双向） */
+      /* v105【桶C 0.25-v2 龙头涨跌主体校验】白名单巨头/A股龙头必须在「涨跌动词所在分句」做主语，
+       * 才认「龙头涨跌 → A」。纠错单（台账 #118）：小票电力生产商盘前涨 5.5%，「此前宣布与
+       * 某白名单巨头支持的公司签协议」——巨头只在背景从句里顺带提及 → 旧逻辑 US_MEGA 命中
+       * 即 A/美股。判据复用共用 helper `_isMoveSubjectIn`（主体名后 ≤16 字、同分句紧跟
+       * 涨跌动词才算主体），与 croPillar「AI/科技龙头极端异动」同口径；
+       * 真·巨头自身大涨（英伟达盘前闪崩20% / 特斯拉暴跌…）不受影响。 */
       const stockPriceMove = /涨停|跌停|大涨|大跌|暴涨|暴跌|重挫|飙升|跳水|股价|盘前|盘后|盘中|收涨|收跌|涨超|跌超|涨逾|跌逾|涨幅|跌幅/.test(head);
       if (stockPriceMove && NOT_EARNINGS_NUM && !FIRM_NOT_SELF.test(head)) {
         const megaHits = (head.match(new RegExp(US_MAG7.source, 'g')) || []).length;
         const usCtx = /美股|盘前|盘后|纳指|纳斯达克|标普|道指|美元|ADR|隔夜|集体大涨|集体大跌|市值|韩股|台股|日股/.test(head);
-        if (US_MAG7.test(head) && (usCtx || megaHits >= THRESHOLDS.MEGA_HITS) && mxPct >= VOL_THRESHOLDS.MAG7_A) {
+        if (US_MAG7.test(head) && _isMoveSubjectIn(head, US_MAG7) && (usCtx || megaHits >= THRESHOLDS.MEGA_HITS) && mxPct >= VOL_THRESHOLDS.MAG7_A) {
           return ['A', '美股'];
         }
-        if (SEMI_MEMORY_GIANTS.test(head) && mxPct >= VOL_THRESHOLDS.SEMI_GIANT_A) {
+        if (SEMI_MEMORY_GIANTS.test(head) && _isMoveSubjectIn(head, SEMI_MEMORY_GIANTS) && mxPct >= VOL_THRESHOLDS.SEMI_GIANT_A) {
           return ['A', '半导体'];
         }
-        if ((A_LEADER.test(head) || (US_MEGA.test(head) && usCtx))
+        if (((A_LEADER.test(head) && _isMoveSubjectIn(head, A_LEADER)) || (US_MEGA.test(head) && usCtx && _isMoveSubjectIn(head, US_MEGA)))
           && (mxPct >= VOL_THRESHOLDS.LEADER_STOCK_A || /涨停|跌停/.test(head))) {
           const hkCat = ENTITY_RE.HK_LEADER.test(head) || /港股|恒指|恒生|港元|港币|H股/.test(head);
           return ['A', US_MEGA.test(head) ? '美股' : (hkCat ? '港股' : 'A股')];
@@ -3525,7 +3573,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 104;
+  const GRADE_VER = 105;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）

@@ -7224,7 +7224,10 @@
       const _st = w.Session && w.Session.state ? w.Session.state(S.sheetKey) : null;
       _isNight = !!(_st && _st.night);
     } catch (e) {}
-    const secLabel = (_isNight || _nightNoTrade) ? '夜盘分时' : ((phaseNow === 'pre') ? '盘前分时' : '盘后分时');
+    /* v816【文案对齐】盘前时段（phase==='pre' 且非夜盘 _isNight）实际画的是「夜盘 + 盘前」
+     * 连续延展黄线（图例标「含夜盘/盘前」），按钮文案改为「隔夜/盘前分时」；
+     * 夜盘时段保持「夜盘分时」、盘后时段保持「盘后分时」不变。 */
+    const secLabel = (_isNight || _nightNoTrade) ? '夜盘分时' : ((phaseNow === 'pre') ? '隔夜/盘前分时' : '盘后分时');
     const secBtn = bar.querySelector('button[data-x="1"]');
     if (secBtn) secBtn.textContent = secLabel;
     const on = effMinExt();
