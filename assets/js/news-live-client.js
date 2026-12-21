@@ -3494,7 +3494,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 100;
+  const GRADE_VER = 101;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -4448,6 +4448,79 @@
     return best;
   }
 
+  /* 【同一利率报价/决议的结构化判重】（v101，纠错单 dup-em-202612213959991396）
+   * 每月 LPR 等官方利率发布，各源标题结构不同但骨架固定：
+   *   品种（LPR / 贷款市场报价利率）+ 期限集合（1年期/5年期…，与语序无关）
+   *   + 方向（维持不变 / 下调 / 上调）+ 数值（%、基点，可缺省）+ 期别（12月，可缺省）。
+   * 中文数字/阿拉伯数字/英文 year 写法、中英双语快讯（1-year and 5-year LPRs
+   * unchanged）统一归一到同一结构；期限/方向/数值/期别任一冲突即拒绝。
+   * 不依赖字面相似度、不写单条标题特征；同族利率发布通用。 */
+  function lprQuoteInfo(s) {
+    const raw = String(s || '');
+    if (!/LPR|贷款市场报价利率|贷款基础利率/i.test(raw)) return null;
+    const CN_NUM = { '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
+    const EN_NUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+    const cnNum = (x) => {
+      x = String(x || '');
+      if (/^\d+$/.test(x)) return parseInt(x, 10);
+      if (x === '十') return 10;
+      const i = x.indexOf('十');
+      if (i >= 0) {
+        const tens = i === 0 ? 1 : (CN_NUM[x[i - 1]] || 0);
+        const ones = i === x.length - 1 ? 0 : (CN_NUM[x[i + 1]] || 0);
+        return tens * 10 + ones;
+      }
+      return CN_NUM[x] || 0;
+    };
+    const tenors = new Set();
+    let m;
+    const reT = /(\d{1,2}|[一二三四五六七八九十两]{1,2})\s*年期/g;
+    while ((m = reT.exec(raw))) { const n = cnNum(m[1]); if (n >= 1 && n <= 50) tenors.add(n); }
+    const reTEn = /(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s*[- ]?\s*years?\b/gi;
+    while ((m = reTEn.exec(raw))) {
+      const k = String(m[1]).toLowerCase();
+      const n = EN_NUM[k] || parseInt(k, 10);
+      if (n >= 1 && n <= 50) tenors.add(n);
+    }
+    if (!tenors.size) return null;
+    const hasHold = /(维持.{0,14}不变|保持不变|均维持不变|维持不变|持平|按兵不动|\b(?:unchanged|hold(?:s|ing)?|held|steady|maintain(?:s|ed)?|keep(?:s|ing)?|kept|flat|pause(?:d)?)\b)/i.test(raw);
+    const hasCut = /(下调|调降|降息|降低|下降|\b(?:cut(?:s)?|lower(?:s|ed)?|reduce(?:s|d)?|trim(?:s|med)?|down)\b)/i.test(raw);
+    const hasHike = /(上调|调升|加息|提高|\b(?:raise(?:s|d)?|hike(?:s|d)?|lift(?:s|ed)?|up)\b)/i.test(raw);
+    let dir = '';
+    if (hasHold && !hasCut && !hasHike) dir = 'hold';
+    else if (hasCut && !hasHold && !hasHike) dir = 'cut';
+    else if (hasHike && !hasHold && !hasCut) dir = 'hike';
+    if (!dir) return null;
+    const vals = new Set();
+    for (const re of [/(\d+(?:\.\d+)?)\s*%/g, /(\d+(?:\.\d+)?)\s*(?:个)?\s*(?:基点|bp\b|basis\s+points?)/gi]) {
+      re.lastIndex = 0;
+      while ((m = re.exec(raw))) vals.add(parseFloat(m[1]));
+    }
+    const months = new Set();
+    const reM = /(\d{1,2})\s*月(?!\d)/g;
+    while ((m = reM.exec(raw))) { const n = parseInt(m[1], 10); if (n >= 1 && n <= 12) months.add(n); }
+    const MON = { january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3, april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7, august: 8, aug: 8, september: 9, sep: 9, sept: 9, october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12 };
+    const reMEn = /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/gi;
+    while ((m = reMEn.exec(raw))) months.add(MON[String(m[1]).toLowerCase()]);
+    return { tenors, dir, vals, months };
+  }
+  function sameLprQuote(t1, t2) {
+    const a = lprQuoteInfo(t1), b = lprQuoteInfo(t2);
+    if (!a || !b) return false;
+    if (a.dir !== b.dir) return false;
+    if (a.tenors.size !== b.tenors.size) return false;
+    let tenorOk = true;
+    a.tenors.forEach(x => { if (!b.tenors.has(x)) tenorOk = false; });
+    if (!tenorOk) return false;
+    if (a.months.size && b.months.size && ![...a.months].some(x => b.months.has(x))) return false;
+    if (a.vals.size && b.vals.size && ![...a.vals].some(x => b.vals.has(x))) return false;
+    if (slotConflict(t1, t2)) return false;
+    const ga = DEDUP_GEO.filter(g => String(t1).indexOf(g) >= 0);
+    const gb = DEDUP_GEO.filter(g => String(t2).indexOf(g) >= 0);
+    if (ga.length && gb.length && !ga.some(g => gb.indexOf(g) >= 0)) return false;
+    return true;
+  }
+
   function sameNews(t1, t2) {
     /* 主体闸（一个 return 管两类冲突，不新增早退分支 —— 去重棘轮锁上限 11）：
      *   ① 公司动作：主体不同（丰田 vs 本田）绝不合 —— 「丰田将回购…82亿美元」和
@@ -4547,7 +4620,7 @@
     if (sameProgression(t1, t2)) return true;
     /* 跨源同事件：措辞差得远（0.6~0.78）的那批，靠数字槽位 + 实体槽位
      * + 归一化陈述相似度来判。 */
-    return sameClaim(t1, t2);
+    return sameClaim(t1, t2) || sameLprQuote(t1, t2);
   }
 
   /* ---------------- 正文（导语）参与判重 ----------------
