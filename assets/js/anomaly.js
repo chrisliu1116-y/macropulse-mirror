@@ -235,6 +235,10 @@
       this.thrScale = 1;
       this.cooldown = 10 * 60 * 1000;
       this.busy = false;
+      /* v820【P1-2 冷启动首轮保护】可选回调：首轮扫描前先预热报价缓存（app 注入
+       * QuoteHub.refresh），避免 cachedQuote 未就绪 → 全品种错位。 */
+      this.warmQuotes = typeof opts.warmQuotes === 'function' ? opts.warmQuotes : null;
+      this._quotesWarmed = false;
       this.scans = 0;
       this.hits = 0;
       this.log = [];
@@ -722,6 +726,12 @@
       const results = [];
       const nowEpoch = Date.now() / 1000;
 
+      /* v820：首轮扫描前等待报价缓存就绪（只等一次），不再让全品种 dayFrom=open */
+      if (!this._quotesWarmed && typeof this.warmQuotes === 'function') {
+        this._quotesWarmed = true;
+        try { await this.warmQuotes(targets.map(x => x.k)); } catch (eWarm) { /* 报价失败不拦扫描 */ }
+      }
+
       if (!this.profAt || Date.now() - this.profAt > 60 * 60000) {
         this.loadProfiles();
       }
@@ -734,6 +744,20 @@
 
           const n = bars.length;
           const last = bars[n - 1].close;
+          /* v820：早算末根时刻/年龄/时段新鲜度（供 dayPct 口径与跨源一致性闸使用）。
+           * 时间戳兼容两套口径：东财「北京墙钟当 UTC」(+8h) 与真 UTC，取离当前更近者。 */
+          const _step0 = this.barStep(bars);
+          const _rawLastT = bars[n - 1].time;
+          const _skewLastT = _rawLastT - this.wallskew;
+          const barEpoch = Math.abs(_rawLastT - nowEpoch) <= Math.abs(_skewLastT - nowEpoch) ? _rawLastT : _skewLastT;
+          const ageMin = Math.max(0, (nowEpoch - barEpoch) / 60);
+          const _stPhase = (function () {
+            try { return (w.Session && w.Session.state ? ((w.Session.state(t.k) || {}).phase || '') : ''); } catch (ePh) { return ''; }
+          })();
+          const _isRegular = _stPhase === 'regular' || _stPhase === 'reg';
+          const _isActive = _isRegular || _stPhase === 'pre' || _stPhase === 'post';
+          const _ageLimitMin = Math.max(5, _step0 * 2) + (a.src === 'cboe' ? 18 : 0);
+          const barsFresh = !_isActive || ageMin <= _ageLimitMin;
 
           // ---- 六个尺度各自算一遍 ----
           const hits = [];
@@ -778,32 +802,35 @@
            * 所以加一条「当日」伪命中：日内涨跌幅超过 5 分钟阈值的 3.2 倍（且不低于 1.5%）
            * 就算异动，让它能进预警、能进矩阵、能被归因。
            */
-          let dayPct = 0, dayFrom = 'prev', dayPrev = 0;
+          /* v820【P0-2 报价优先 + 禁止开盘价冒充当日涨跌】
+           * ① 报价自带有效 pct（yield 保留 |pct|<20 守卫）→ 直接采信，dayFrom='quote'；
+           *    同步解决 KOSPI/日经/DXY 缺 prev、VIX/WTI/BTC tick 差。
+           * ② 无 pct、有 prev 且分钟 bars 新鲜 → 由 (last-prev)/prev 推算，dayFrom='prev'；
+           * ③ 两者皆无 → dayPct=null / dayFrom='unknown'，界面显示 --，绝不拿开盘价冒充。
+           * ④ 跨源一致性闸：bars 新鲜且与报价价差 >0.5% → 判 dataStale（见下）。 */
           const q0 = (w.API && w.API.cachedQuote) ? w.API.cachedQuote(t.k) : null;
-          /* v563【收益率品种优先用报价自带的 pct】美债5Y 的 q.prev 曾被污染成 7.192
-           * （真实昨收 4.74），反算得 -34% 假异动；而 TV 实时报价的 pct(+0.57%) 是对的。
-           * 对 kind==='yield' 且 |pct| 温和（<20%）时直接采信 pct，不拿脏 prev 反算。 */
           const isYield = a && a.kind === 'yield';
-          if (isYield && q0 && isFinite(q0.pct) && Math.abs(q0.pct) < 20) {
-            dayPct = q0.pct;
-            dayPrev = q0.prev > 0 ? q0.prev : (q0.price - q0.price * q0.pct / 100);
-          } else if (q0 && q0.prev > 0) {
+          let dayPct = null, dayFrom = 'unknown', dayPrev = 0;
+          const _hasQuotePct = !!(q0 && q0.pct != null && isFinite(q0.pct)
+            && (!isYield || Math.abs(q0.pct) < 20));
+          if (_hasQuotePct) {
+            dayPct = +q0.pct;
+            dayFrom = 'quote';
+            dayPrev = q0.prev > 0 ? q0.prev : (q0.price > 0 ? q0.price / (1 + dayPct / 100) : 0);
+          } else if (q0 && q0.prev > 0 && barsFresh) {
             dayPrev = q0.prev;
             dayPct = (last - dayPrev) / dayPrev * 100;
+            dayFrom = 'prev';
           } else if (a.src === 'cboe' && w.API && w.API.cboeQuote) {
             // VIX 的批量快照不一定在缓存里，直接问 CBOE（25 秒缓存，不会重复打）
             try {
               const cq = await w.API.cboeQuote();
-              dayPrev = cq.prev; dayPct = cq.pct;
-            } catch (e) { /* 走下面的兜底 */ }
+              if (cq && cq.pct != null && isFinite(cq.pct)) { dayPrev = cq.prev; dayPct = +cq.pct; dayFrom = 'quote'; }
+            } catch (e) { /* 保持 unknown */ }
           }
-          if (!dayPrev) {
-            const ss0 = this.sessionStart(bars, this.barStep(bars));
-            const f0 = bars[Math.max(0, ss0)].close;
-            dayPrev = f0;
-            dayPct = f0 > 0 ? (last - f0) / f0 * 100 : 0;
-            dayFrom = 'open';
-          }
+          const dayPctVal = dayPct == null ? 0 : dayPct;
+          const _barMismatch = !!(barsFresh && q0 && q0.price > 0 && last > 0
+            && Math.abs(last / q0.price - 1) > 0.005);
 
           const h5thr = (hits.find(x => x.win === 5) || {}).thr || t.t5 || 1;
           const h30thr = (hits.find(x => x.win === 30) || {}).thr || t.t30 || 1;
@@ -859,7 +886,7 @@
             hv30 ? hv30.thr * 0.35 : 0,
             hv15 ? hv15.thr * 0.35 : 0,
             (hv5 ? hv5.thr : h5thr) * 0.5,
-            Math.abs(dayPct) * 0.12
+            Math.abs(dayPctVal) * 0.12
           );
           const dayFresh = recentMag >= recentNeed || volZ >= FRESH_Z;
 
@@ -867,7 +894,7 @@
            * 当日累计幅度跨过 1.0x / 1.8x / 2.6x / 3.5x 当日阈值时记录档位；
            * 每跨入更高一档且行情仍新鲜，就立即升级报警，豁免常规窗口冷却
            * （主升浪里 10 分钟冷却不该把「1% → 3% → 5%」的升级静音）。 */
-          const dayRatio = dayThr > 0 ? Math.abs(dayPct) / dayThr : 0;
+          const dayRatio = dayThr > 0 ? Math.abs(dayPctVal) / dayThr : 0;
           const stageRec = this.dayStage[t.k];
           if (stageRec && stageRec.d !== dayKey) delete this.dayStage[t.k];
           let stageIdx = 0;
@@ -879,14 +906,14 @@
           const stageUp = stageIdx > prevStage && stageIdx > 0 && dayFresh;
           this.dayStage[t.k] = { d: dayKey, s: Math.max(prevStage, stageIdx) };
 
-          if (Math.abs(dayPct) >= dayThr) {
+          if (Math.abs(dayPctVal) >= dayThr) {
             hits.push({
               win: 0, day: true,
-              chg: dayPct, amp: Math.abs(dayPct),
+              chg: dayPctVal, amp: Math.abs(dayPctVal),
               thr: +dayThr.toFixed(3), src: 'day', n: 0,
               fromT: bars[Math.max(0, this.sessionStart(bars, this.barStep(bars)))].time,
               fromC: dayPrev,
-              ratio: Math.abs(dayPct) / dayThr,
+              ratio: Math.abs(dayPctVal) / dayThr,
               /* fresh=false = 这波异动早就走完了，只剩一个当日累计的数字 */
               fresh: dayFresh,
               recentMag: +recentMag.toFixed(3),
@@ -918,10 +945,6 @@
             for (const h of alive) if (!best || h.ratio > best.ratio) best = h;
           }
 
-          // binance / cboe 给的是真实 UTC epoch；东财是「北京时字面量当作 UTC」，要减掉本机时区
-          const barEpoch = (a.src === 'binance' || a.src === 'cboe')
-            ? bars[n - 1].time : bars[n - 1].time - this.wallskew;
-          const ageMin = Math.max(0, (nowEpoch - barEpoch) / 60);
           /* 陈旧判定要留出「数据源本身延迟」的余量：
            * CBOE 官方口径就是延迟 15 分钟，按 25 分钟卡会把正常交易中的 VIX
            * 判成「休市」—— 用户截图里 VIX 正在暴跌 -17%，面板却写「休市」，
@@ -929,6 +952,11 @@
           const delayMin = (a.src === 'cboe') ? 18 : 0;
           const stale = a.grp !== 'crypto'
             && ageMin > Math.max((best && best.win ? best.win : 30) * 3 + 8, 25) + delayMin;
+          /* v820：数据陈旧分两种 —— 盘中(regular)旧数据/跨源不一致标 dataStale，
+           * 与正常休市 closed 区分；dataStale 不参与窗口预警命中，UI 显示 --。 */
+          const dataStale = _barMismatch || (stale && _isRegular);
+          const _blockHits = dataStale || (stale && _isActive);
+          if (_blockHits) best = null;
 
           /* ---------------- 瞬时脉冲判据（重复提醒状态机 v2 的核心） ----------------
            * 只看 1/2/3/5 分钟短窗。15/30 分钟长窗与当日伪命中（win=0）里
@@ -942,7 +970,7 @@
             if (h.ratio >= 1) shortCross = true;
           }
           /* 短窗没走出方向时（首次靠当日伪命中），退回当日/最长窗方向兜底 */
-          const curDir = pulseDir || Math.sign(dayPct) || Math.sign(best ? best.chg : 0) || 0;
+          const curDir = pulseDir || Math.sign(dayPctVal) || Math.sign(best ? best.chg : 0) || 0;
           /* 横盘否决：最近 5 分钟只是小涨小跌磨洋工 → moving=false，一律静音 */
           const moving = Math.abs(chg5) >= fastThr * SIDEWAYS_RATIO;
           const h1 = hits.find(x => x.win === 1);
@@ -990,7 +1018,7 @@
           }
           /* 阶梯跃迁：跨入更高一档就升级报警（dayFresh 已在上面保证），
            * 不因为 best 被 gated 或短窗未越线而漏掉主升浪。 */
-          if (stageUp && !stale) alarm = true;
+          if (stageUp && !stale && !dataStale) alarm = true;
           /* ---------------- 异动的「维持」 ----------------
            * 用户口径：「上午 +5% 回落到 +1% 这种本身就是高波动的杀盘，
            * 本身就已经够预警了。」
@@ -1099,7 +1127,11 @@
             scale: scaleOf(best ? best.win : 30),
             last: last,
             gap: !hits.length,
-            bp: a.kind === 'yield' ? (best ? best.chg : 0) * last / 100 : null,
+            /* v820【P2-3 bp 换算】日变动百分点 × 100 = basis points（与顶部 +4.7bp 同口径） */
+            bp: a.kind === 'yield'
+              ? (dayPct == null ? null
+                : ((q0 && q0.price > 0 ? q0.price : last) - (dayPrev > 0 ? dayPrev : (q0 && q0.price > 0 ? q0.price : last))) * 100)
+              : null,
             at: Date.now(), ageMin: ageMin,
             dayPct: dayPct, dayFrom: dayFrom, run: run,
             hits: hits,
@@ -1114,13 +1146,13 @@
             /* 日内阶梯：当前档位 0~4 与「本轮是否跨档」，列表/卡片可写「日内 2 档升级」。 */
             dayStage: stageIdx, dayStageUp: !!stageUp,
             holding: !!(alarm && !(best && best.ratio >= 1 && !best.gated)),
-            status: stale ? 'closed' : (!alarm ? 'quiet'
-              : (cause ? 'attributed' : 'unattributed')),
+            status: dataStale ? 'dataStale' : (stale ? 'closed' : (!alarm ? 'quiet'
+              : (cause ? 'attributed' : 'unattributed'))),
             /* v100：把具体归因新闻挂到结果上，列表/卡片才能写出「因为哪件事」。 */
             cause: cause || null,
             /* 有新闻但不能当原因（纯行情播报）—— 让 UI 说「只有播报，没有事件」，
              * 而不是含糊地显示「无消息」，两者含义完全不同。 */
-            echoOnly: !stale && alarm && !cause && this.newsEchoOnly(t.k, 25)
+            echoOnly: !stale && !dataStale && alarm && !cause && this.newsEchoOnly(t.k, 25)
           };
           results.push(r);
 
@@ -1165,7 +1197,7 @@
              * 两者都必须先过需求 ② 的「短窗正在加速」硬门槛。 */
             const sameDir = lastDir === 0 || curDir === lastDir;
             const stepA = isRepeat && sameDir
-              && (Math.abs(dayPct) - Math.abs(lastDayPct)) >= fastThr * STEP_RATIO;
+              && (Math.abs(dayPctVal) - Math.abs(lastDayPct)) >= fastThr * STEP_RATIO;
             const stepB = isRepeat && sameDir && (nowMs - prevAt > REARM_MS)
               && shortRatioMax >= 1;
             const sameStep = (stepA || stepB) && hasNewWave;
@@ -1189,8 +1221,8 @@
                 label = (pulseDir > 0 ? '快速反弹 +' : '高台跳水 -')
                   + Math.abs(chg5).toFixed(2) + '%';
               } else if (isRepeat && (sameStep || stageUp)) {
-                label = (dayPct >= 0 ? '涨幅已扩大至 ' : '跌幅已扩大至 ')
-                  + Math.abs(dayPct).toFixed(2) + '%';
+                label = (dayPctVal >= 0 ? '涨幅已扩大至 ' : '跌幅已扩大至 ')
+                  + Math.abs(dayPctVal).toFixed(2) + '%';
               }
               r.alertLabel = label;
               r.alertKind = vReverse ? 'reverse'
@@ -1200,7 +1232,7 @@
                * 其余沿用「只增不减」的幅度基准。四维度一次落盘。 */
               const recAmp = vReverse ? Math.abs(chg5) : Math.max(lastAmp, curAmp);
               const recDir = vReverse ? pulseDir : (curDir || lastDir || 0);
-              this.markAlerted(t.k, recAmp, recDir, dayPct);
+              this.markAlerted(t.k, recAmp, recDir, dayPctVal);
               if (r.status === 'unattributed') this.hits++;
               this.log.unshift(Object.assign({ kind: r.status }, r));
               this.log = this.log.slice(0, 60);
@@ -1208,12 +1240,30 @@
             }
           }
         } catch (e) {
-          results.push({
-            key: t.k, name: U.fullName(t.k), short: U.name(t.k),
-            chg: 0, amp: 0, thr: +(t.t5 * this.thrScale).toFixed(2), win: 5,
-            scale: 'fast', last: null, at: Date.now(), ageMin: 999,
-            hits: [], status: 'offline'
-          });
+          /* v820【P1-3】分钟线失败（如 NG 主力换月/源缺）时，若报价缓存有有效 pct，
+           * 矩阵仍展示当日涨跌（quoteOnly，不参与阈值/预警），不再整格 --。 */
+          let _qf = null;
+          try { _qf = (w.API && w.API.cachedQuote) ? w.API.cachedQuote(t.k) : null; } catch (eQ) { _qf = null; }
+          const _isY = a && a.kind === 'yield';
+          if (_qf && _qf.price > 0 && _qf.pct != null && isFinite(_qf.pct) && (!_isY || Math.abs(_qf.pct) < 20)) {
+            results.push({
+              key: t.k, name: U.fullName(t.k), short: U.name(t.k),
+              chg: 0, amp: 0, thr: +(t.t5 * this.thrScale).toFixed(2), win: 5,
+              scale: 'fast', last: +_qf.price, gap: true, at: Date.now(), ageMin: 999,
+              dayPct: +_qf.pct, dayFrom: 'quote', run: null, hits: [], thrSrc: 'prior', thrScaleDays: 0,
+              gate: false, volZ: 1, rv: 0, dayStage: 0, dayStageUp: false, holding: false,
+              status: 'quoteOnly', cause: null, echoOnly: false, quoteOnly: true,
+              quoteErr: String((e && e.message) || e)
+            });
+          } else {
+            results.push({
+              key: t.k, name: U.fullName(t.k), short: U.name(t.k),
+              chg: 0, amp: 0, thr: +(t.t5 * this.thrScale).toFixed(2), win: 5,
+              scale: 'fast', last: null, at: Date.now(), ageMin: 999,
+              dayPct: null, dayFrom: 'unknown', run: null,
+              hits: [], status: 'offline'
+            });
+          }
         }
       }));
 

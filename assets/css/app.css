@@ -1827,8 +1827,8 @@ body.chart-fs.draw-open .sh-tabs{left:calc((100% - var(--dp-w))/2)}
 .mx-cell.st-unattributed{animation:mxBreath 1.7s ease-in-out infinite}
 .mx-cell.st-unattributed .mx-s{color:var(--up)}
 .mx-cell.st-attributed .mx-s{color:var(--tx2)}
-.mx-cell.st-closed,.mx-cell.st-offline{opacity:.45}
-.mx-cell.st-closed .mx-tr,.mx-cell.st-offline .mx-tr{display:none}
+.mx-cell.st-closed,.mx-cell.st-offline,.mx-cell.st-dataStale{opacity:.45}
+.mx-cell.st-closed .mx-tr,.mx-cell.st-offline .mx-tr,.mx-cell.st-dataStale .mx-tr{display:none}
 
 /* 图例（现在收进页底折叠块里，不再占首屏） */
 .mx-lg{
@@ -2650,7 +2650,7 @@ body.light .mx-cell.st-attributed{
   border-color:rgba(15,23,42,.16);
   box-shadow:inset 0 0 0 1.5px var(--ring),0 14px 26px -18px rgba(15,23,42,.6);
 }
-body.light .mx-cell.st-closed,body.light .mx-cell.st-offline{opacity:.5;background:#f7f9fc}
+body.light .mx-cell.st-closed,body.light .mx-cell.st-offline,body.light .mx-cell.st-dataStale{opacity:.5;background:#f7f9fc}
 body.light .mx-lg{color:#8b97a9}
 
 /* ---------------- 行情 ---------------- */

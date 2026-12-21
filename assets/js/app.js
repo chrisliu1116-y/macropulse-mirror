@@ -2573,6 +2573,7 @@
     const attr = results.filter(r => r.status === 'attributed');
     const closed = results.filter(r => r.status === 'closed').length;
     const off = results.filter(r => r.status === 'offline').length;
+    const staleN = results.filter(r => r.status === 'dataStale').length;
     // 逼近阈值：还没击穿，但已经用掉 80% 以上的额度 —— 提前给个眼神
     const near = results.filter(r => r.status === 'quiet' && Math.abs(r.chg) / (r.thr || 1) >= 0.8).length;
     // 新闻补获：行情链路漏掉、靠新闻报出来又经 K 线验证的事件
@@ -2597,7 +2598,7 @@
       <div class="rs-i rs-btn" data-rs="attr" role="button" tabindex="0"><b>${attr.length}</b><span>已归因</span></div>
       <div class="rs-i rs-btn ${news ? 'warm' : ''}" data-rs="news" role="button" tabindex="0"><b>${news}</b><span>新闻补获</span></div>
       <div class="rs-i rs-btn ${near ? 'warm' : ''}" data-rs="near" role="button" tabindex="0"><b>${near}</b><span>逼近阈值</span></div>
-      ${(closed || off) ? `<div class="rs-note">${closed ? closed + ' 休市' : ''}${closed && off ? ' · ' : ''}${off ? off + ' 取数失败' : ''}${inst ? ' · 已扫 ' + inst.scans + ' 轮' : ''}</div>` : ''}
+      ${(closed || off || staleN) ? `<div class="rs-note">${closed ? closed + ' 休市' : ''}${closed && (off || staleN) ? ' · ' : ''}${staleN ? staleN + ' 数据陈旧' : ''}${staleN && off ? ' · ' : ''}${off ? off + ' 取数失败' : ''}${inst ? ' · 已扫 ' + inst.scans + ' 轮' : ''}</div>` : ''}
       ${calib}`;
     const rsBar = $('#radarSummary');
     if (rsBar) {
@@ -2846,7 +2847,7 @@
 
   const MX_ST = {
     quiet: '', attributed: '已归因', unattributed: '未归因',
-    closed: '休市', offline: '失败'
+    closed: '休市', dataStale: '数据陈旧', quoteOnly: '分钟线暂缺', offline: '失败'
   };
 
   // 异动矩阵：一格一个品种，**方块大小 = 异动幅度**
@@ -2879,7 +2880,10 @@
   function mxGridHTML(results) {
     const mode = S.mxMode || 'size';
     const cells = results.map(r => {
-      const dead = r.status === 'offline' || r.status === 'closed';
+      /* v820：dataStale/quoteOnly 也按无有效窗口幅度处理（不参与大小排序），
+       * 但 quoteOnly 仍展示报价日涨跌；dataStale 显示 --。 */
+      const dead = r.status === 'offline' || r.status === 'closed'
+        || r.status === 'dataStale' || r.status === 'quoteOnly';
       const thr = r.thr || 1;
       const ratio = dead ? 0 : Math.abs(r.chg) / thr;
       return { r, dead, ratio, z: 1 };
@@ -2904,9 +2908,14 @@
       const isBp = r.bp != null;
       const useRun = hit && r.run && r.run.durMin >= 2 && !isBp;
       const mainChg = useRun ? r.run.cum : r.chg;
-      const dayP = (r.dayPct != null && Math.abs(r.dayPct) >= 0.01) ? r.dayPct : null;
+      /* v820【P0-3】仅在 dayPct 缺失(null) 时回退窗口涨幅；0.00% 就是 0.00%，
+       * 不再因为 |dayPct|<0.01 把 5 分钟窗口涨幅偷偷显示成当日涨跌。 */
+      const dayP = (r.dayPct != null) ? r.dayPct : null;
       const bigVal = isBp ? mainChg : (dayP == null ? mainChg : dayP);
       const up = bigVal >= 0;
+      const hideBig = r.status === 'offline' || r.status === 'dataStale'
+        || (r.status === 'quiet' && r.dayPct == null && r.dayFrom === 'unknown');
+      const noShort = r.status === 'dataStale' || r.status === 'quoteOnly' || r.status === 'offline';
       /* 小字的「N 分钟振幅」：当日尺度命中时 r.win=0，拿它自己会写成「日内振幅」，
        * 那不是用户要的「xx分钟振幅xx」。改从 hits 里取 5 分钟那一档的真实振幅。
        * 振幅要带正负号（用户口径），方向跟对应窗口的 chg 走。 */
@@ -2930,16 +2939,18 @@
       /* 小字三段：① 本轮状态（今日·扩大 / 32分·扩大）② 本窗口振幅 ③ 大块再补阈值消耗
        * 窄格子（z1）放不下两段，只留振幅 —— 命中本身已经有白框和红字，
        * 「今日·扩大」在预警卡片和底部胶囊里都还有，不必在 66px 里硬挤。 */
-      const tail = dead ? MX_ST[r.status] : (hit ? (runTag || (r.status === 'unattributed' ? '未归因' : '已归因')) : '');
+      const tail = dead ? MX_ST[r.status]
+        : (r.status === 'quoteOnly' ? MX_ST.quoteOnly
+          : (hit ? (runTag || (r.status === 'unattributed' ? '未归因' : '已归因')) : ''));
       const parts = [];
       if (tail && z >= 2) parts.push(tail);
-      if (!dead) parts.push(`${winName}振幅${amp}`);
-      if (z >= 2 && !dead && !hit) parts.push('阈值 ' + Math.round(ratio * 100) + '%');
+      if (!dead && !noShort) parts.push(`${winName}振幅${amp}`);
+      if (z >= 2 && !dead && !hit && !noShort) parts.push('阈值 ' + Math.round(ratio * 100) + '%');
       const tailFull = parts.join(' · ');
       return `<button class="mx-cell z${z} h${heatOf(ratio)} ${up ? 'dir-up' : 'dir-down'} st-${r.status}"
           data-k="${esc(r.key)}">
         <span class="mx-n">${esc(r.short)}</span>
-        <b class="${dead ? '' : up ? 'up' : 'down'}">${r.status === 'offline' ? '--'
+        <b class="${(dead || hideBig) ? '' : up ? 'up' : 'down'}">${hideBig ? '--'
           : chgLabel({ chg: bigVal, bp: isBp ? r.bp : null })}</b>
         <span class="mx-tr"><i style="width:${Math.min(100, Math.max(5, ratio * 100)).toFixed(0)}%"></i></span>
         <em class="mx-s">${tailFull}</em>
@@ -12650,6 +12661,11 @@
     } catch (eBoot4) {}
 
     radar = new w.Radar({
+      /* v820【P1-2】首轮扫描前先预热雷达池报价（QuoteHub.refresh 走 batchQuote
+       * 并写 API q: 缓存），消除冷启动 25 秒内 cachedQuote 缺失导致的整屏错位。 */
+      warmQuotes: async (keys) => {
+        try { await QuoteHub.refresh((keys || []).filter(k => U.get(k))); } catch (e) {}
+      },
       // 归因只认「事件型」快讯；行情播报（跌超/跳水/跌幅扩大）是结果，不是原因
       newsLookup: (key, min) => newsFor(key, min, ['cause']).length > 0,
       /* v100：把「具体是哪条事件新闻」交给 Radar，卡片/列表才能写出归因。
@@ -12661,7 +12677,7 @@
       newsEchoOnly: (key, min) => newsEchoOnly(key, min),
       onUpdate: (results, inst) => {
         S.activeAlerts = {};
-        results.forEach(r => { if (r.status !== 'quiet') S.activeAlerts[r.key] = r; });
+        results.forEach(r => { if (r.status === 'unattributed' || r.status === 'attributed') S.activeAlerts[r.key] = r; });
         /* v497: 回填sessionStorage里30分钟内的AI归因结果(刷新页面不丢失) */
         try { aiRestore(); } catch (e) {}
         if (S.tab === 'radar') renderRadar(results, inst);

@@ -176,16 +176,22 @@
      * HTTP200、同源 /__proxy 反而 9001ms 超时。壳内与浏览器一致：直连优先，
      * 失败再走 proxyText/proxyFetch 代理链。 */
     const timer = setTimeout(() => ctrl.abort(), tag === 'tx' ? 5000 : 9000);  /* v384: 3.5s→5s 弱网容错 */
+    /* v820：_t1 提到 try 外（catch 里引用它时不再抛 ReferenceError: _t1 is not defined） */
+    const _t1 = Date.now();
     try {
-      let _t1 = Date.now();
       const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store',
         headers: { 'User-Agent': (w.navigator && w.navigator.userAgent) || 'Mozilla/5.0' } });
       if (!res.ok) { w.__mpDiagFetch.push({ url, ch: 'direct', ms: Date.now() - _t1, ok: false, code: res.status }); throw new Error('HTTP ' + res.status); }
       const d = await res.json();
       cache.set(url, { t: now, d });
       if (cache.size > 400) { // 批量报价的 URL 带时间戳，避免缓存无限膨胀
+        /* v820：淘汰 URL 缓存时跳过 q: 报价缓存（否则 cachedQuote 被误删 → 矩阵退化成较开盘） */
         let i = 0;
-        for (const k of cache.keys()) { cache.delete(k); if (++i > 120) break; }
+        for (const k of Array.from(cache.keys())) {
+          if (typeof k === 'string' && k.indexOf('q:') === 0) continue;
+          cache.delete(k);
+          if (++i > 120) break;
+        }
       }
       if (tag) status[tag] = 'ok';
       status.lastOk = now;
@@ -410,6 +416,33 @@
   function staleAllowMs(todayDayStr) {
     const dow = new Date(String(todayDayStr) + 'T00:00:00Z').getUTCDay();   // 0=周日 … 1=周一
     return (dow === 1) ? 3 * 86400000 : 86400000;
+  }
+  /* v820【盘中末根年龄闸】isStaleSessionPts 只比「日期」，拦不住「今天但截断」的序列
+   * （实测 SPX 周一盘中 emTrend/分钟只到 09:48，日期=今天却被当新鲜）。
+   * 规则：常规交易时段(regular/reg) 若末根时刻距当前 > max(5min, 步长×2) 判陈旧。
+   * 时间戳兼容两套口径：东财「北京墙钟当 UTC」(+8h) 与 CNBC/Yahoo 真 UTC，
+   * 取离当前更近的候选，避免把真 UTC 再减 8h 误判。 */
+  function _nearestEpochSec(t, nowSec) {
+    const a = t, b = t - 8 * 3600;
+    return Math.abs(a - nowSec) <= Math.abs(b - nowSec) ? a : b;
+  }
+  function isStaleByAgePts(key, a, pts) {
+    try {
+      const st = (w.Session && w.Session.state) ? w.Session.state(key) : null;
+      const ph = st && st.phase;
+      if (ph !== 'regular' && ph !== 'reg') return false;
+      if (!pts || pts.length < 2) return false;
+      const nowSec = Date.now() / 1000;
+      const lastE = _nearestEpochSec(pts[pts.length - 1].time, nowSec);
+      const diffs = [];
+      for (let i = pts.length - 1; i > Math.max(1, pts.length - 16); i--) {
+        const d = Math.round(pts[i].time - pts[i - 1].time);
+        if (d >= 30 && d <= 3600) diffs.push(d);
+      }
+      diffs.sort((x, y) => x - y);
+      const step = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 60;
+      return (nowSec - lastE) > Math.max(300, step * 2);
+    } catch (e) { return false; }
   }
   function tDay(s) {
     const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
@@ -2796,6 +2829,18 @@
         }));
       }
     } catch (eQF2) { /* 回填失败不影响主链 */ }
+    /* v820【P1-1 报价 prev 兜底】TV scanner 等渠道只给 price + pct（prev:null）：
+     * 按 prev = price / (1 + pct/100) 反推补齐；Frankfurter 等显式 prev:0
+     * （日频无昨收、宁缺勿假）不在此列（prev == null 才补）。 */
+    try {
+      Object.keys(out).forEach(k => {
+        const q = out[k];
+        if (!q || q.prev != null) return;
+        if (!(q.price > 0) || q.pct == null || !isFinite(q.pct)) return;
+        const d = 1 + Number(q.pct) / 100;
+        if (d > 0) q.prev = q.price / d;
+      });
+    } catch (ePrev) { /* 不影响主链 */ }
     Object.keys(out).forEach(k => { cache.set('q:' + k, { t: Date.now(), d: out[k] }); });
     return out;
   }
@@ -6079,7 +6124,7 @@
           /* v597：东财在开盘窗口期会返回上一交易日整场（用户 11-25 23:31
            * 截图：开盘2小时标普仍显示昨天7201而实时7009）。stale 就不 return，
            * 继续走下面 CNBC —— 实测 CNBC .SPX/.DJI/.IXIC 都有今天的实时分钟线。 */
-          if (rem.points.length && !isStaleSessionPts(key, a, rem.points)) {
+          if (rem.points.length && !isStaleSessionPts(key, a, rem.points) && !isStaleByAgePts(key, a, rem.points)) {
             return { points: rem.points, preClose: rem.preClose, synthetic: false, src: 'em' };
           }
         } catch (eEm) { /* 东财挂 → 走 CNBC 兜底 */ }
@@ -6727,11 +6772,39 @@
       if (!r.points.length) throw new Error('empty');
       return r.points;
     }
-    /* 外盘商品：异动雷达算窗口涨跌幅也要用实时序列，不能拿东财延 10 分钟的 */
+    /* v820【P0-1 数据源统一】美股指数（SPX/NDX/SOX/DJI）复用详情同链 intraday()：
+     * v597 日期 stale 校验 + CNBC 兜底都在 intradayRaw；再加末根年龄闸拦「今天但截断」
+     * （SPX 09:48 18 根）。不通过则直接回退 cnbcIdxIntraday，与详情/报价同源。 */
+    if (a.grp === 'us' && a.kind === 'index') {
+      let _pts = [];
+      try {
+        const d = await intraday(key);
+        if (d && !d.failed && d.points && d.points.length >= 4) _pts = d.points;
+      } catch (e) { _pts = []; }
+      if (_pts.length >= 4 && !isStaleByAgePts(key, a, _pts)) {
+        return _pts.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: p.volume || 0 }));
+      }
+      if (CNBC_IDX[key]) {
+        try {
+          const c = await cnbcIdxIntraday(CNBC_IDX[key]);
+          if (c && c.points && c.points.length >= 4) {
+            return c.points.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: p.volume || 0 }));
+          }
+        } catch (eC) { /* CNBC 也不通 → 下方兜底 */ }
+      }
+      if (_pts.length >= 4) {
+        return _pts.map(p => ({ time: p.time, open: p.open, high: p.high, low: p.low, close: p.close, volume: p.volume || 0 }));
+      }
+      throw new Error('empty');
+    }
+    /* 外盘商品：异动雷达算窗口涨跌幅也要用实时序列，不能拿东财延 10 分钟的。
+     * v820：NG 主力符号换月/失效时 sinaFut 可能空，不能直接 throw（否则整格 offline），
+     * 空则继续走下方东财→intraday 兜底。 */
     if (a.rt === 'tx') {
-      const r = await sinaFut(sinaSymOf(key), a.pxScale || 1);
-      if (!r.points.length) throw new Error('empty');
-      return r.points;
+      try {
+        const r = await sinaFut(sinaSymOf(key), a.pxScale || 1);
+        if (r && r.points && r.points.length) return r.points;
+      } catch (eTx) { /* 落下方兜底链 */ }
     }
     if (a.src === 'cboe') {
       // 只给当日盘中分钟。收盘后条数停在 390，跨日会归零 ——
@@ -6948,7 +7021,7 @@
   w.API = {
     /* v791：纯函数单测钩子（无网络/无副作用） */
     lastUsRegCloseTs, hlRefClose, dexRefClose,
-    _test: { cnbcUsSegments: cnbcUsSegments, pickDayBars: pickDayBars, staleAllowMs: staleAllowMs, cnbcDailySym: cnbcDailySym },
+    _test: { cnbcUsSegments: cnbcUsSegments, pickDayBars: pickDayBars, staleAllowMs: staleAllowMs, cnbcDailySym: cnbcDailySym, isStaleByAgePts: isStaleByAgePts },
     candles, intraday, minutes, quote, batchQuote, dexQuote, extQuote, extQuotes, hlQuote, hlMids, jpPtsQuote, krNaverMinutes,
     warmVix, cnbcDaily, cnbcIntraday,
     status, tradingViewURL, tMin, tDay, emQuiet: EM_QUIET, bgBegin, bgEnd, isBg,
