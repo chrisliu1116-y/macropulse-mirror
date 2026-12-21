@@ -3494,7 +3494,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 101;
+  const GRADE_VER = 102;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -4458,6 +4458,10 @@
   function lprQuoteInfo(s) {
     const raw = String(s || '');
     if (!/LPR|贷款市场报价利率|贷款基础利率/i.test(raw)) return null;
+    /* 只看含 LPR 的那个分句判方向/数值/期别：标题后半句常跟「融资成本降低…
+     * 经济学家表示」等评论，不能被其中的「降低/降息」污染 LPR 本身的动作方向。 */
+    const clauses = raw.split(/[；;。，,]/).map(x => x.trim()).filter(Boolean);
+    const focus = clauses.find(c => /LPR|贷款市场报价利率|贷款基础利率/i.test(c)) || raw;
     const CN_NUM = { '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
     const EN_NUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
     const cnNum = (x) => {
@@ -4482,10 +4486,9 @@
       const n = EN_NUM[k] || parseInt(k, 10);
       if (n >= 1 && n <= 50) tenors.add(n);
     }
-    if (!tenors.size) return null;
-    const hasHold = /(维持.{0,14}不变|保持不变|均维持不变|维持不变|持平|按兵不动|\b(?:unchanged|hold(?:s|ing)?|held|steady|maintain(?:s|ed)?|keep(?:s|ing)?|kept|flat|pause(?:d)?)\b)/i.test(raw);
-    const hasCut = /(下调|调降|降息|降低|下降|\b(?:cut(?:s)?|lower(?:s|ed)?|reduce(?:s|d)?|trim(?:s|med)?|down)\b)/i.test(raw);
-    const hasHike = /(上调|调升|加息|提高|\b(?:raise(?:s|d)?|hike(?:s|d)?|lift(?:s|ed)?|up)\b)/i.test(raw);
+    const hasHold = /(维持.{0,14}不变|保持不变|均维持不变|维持不变|持平|按兵不动|\b(?:unchanged|hold(?:s|ing)?|held|steady|maintain(?:s|ed)?|keep(?:s|ing)?|kept|flat|pause(?:d)?)\b)/i.test(focus);
+    const hasCut = /(下调|调降|降息|降低|下降|\b(?:cut(?:s)?|lower(?:s|ed)?|reduce(?:s|d)?|trim(?:s|med)?|down)\b)/i.test(focus);
+    const hasHike = /(上调|调升|加息|提高|\b(?:raise(?:s|d)?|hike(?:s|d)?|lift(?:s|ed)?|up)\b)/i.test(focus);
     let dir = '';
     if (hasHold && !hasCut && !hasHike) dir = 'hold';
     else if (hasCut && !hasHold && !hasHike) dir = 'cut';
@@ -4494,24 +4497,28 @@
     const vals = new Set();
     for (const re of [/(\d+(?:\.\d+)?)\s*%/g, /(\d+(?:\.\d+)?)\s*(?:个)?\s*(?:基点|bp\b|basis\s+points?)/gi]) {
       re.lastIndex = 0;
-      while ((m = re.exec(raw))) vals.add(parseFloat(m[1]));
+      while ((m = re.exec(focus))) vals.add(parseFloat(m[1]));
     }
     const months = new Set();
     const reM = /(\d{1,2})\s*月(?!\d)/g;
-    while ((m = reM.exec(raw))) { const n = parseInt(m[1], 10); if (n >= 1 && n <= 12) months.add(n); }
+    while ((m = reM.exec(focus))) { const n = parseInt(m[1], 10); if (n >= 1 && n <= 12) months.add(n); }
     const MON = { january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3, april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7, august: 8, aug: 8, september: 9, sep: 9, sept: 9, october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12 };
     const reMEn = /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/gi;
-    while ((m = reMEn.exec(raw))) months.add(MON[String(m[1]).toLowerCase()]);
+    while ((m = reMEn.exec(focus))) months.add(MON[String(m[1]).toLowerCase()]);
     return { tenors, dir, vals, months };
   }
   function sameLprQuote(t1, t2) {
     const a = lprQuoteInfo(t1), b = lprQuoteInfo(t2);
     if (!a || !b) return false;
     if (a.dir !== b.dir) return false;
-    if (a.tenors.size !== b.tenors.size) return false;
-    let tenorOk = true;
-    a.tenors.forEach(x => { if (!b.tenors.has(x)) tenorOk = false; });
-    if (!tenorOk) return false;
+    /* 期限集合：两边都写了必须完全一致；一方是概括稿（「LPR保持不变」未写期限）
+     * 时视为通配，可由另一方的明确期限补全。 */
+    if (a.tenors.size && b.tenors.size) {
+      if (a.tenors.size !== b.tenors.size) return false;
+      let tenorOk = true;
+      a.tenors.forEach(x => { if (!b.tenors.has(x)) tenorOk = false; });
+      if (!tenorOk) return false;
+    }
     if (a.months.size && b.months.size && ![...a.months].some(x => b.months.has(x))) return false;
     if (a.vals.size && b.vals.size && ![...a.vals].some(x => b.vals.has(x))) return false;
     if (slotConflict(t1, t2)) return false;
