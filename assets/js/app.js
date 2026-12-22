@@ -9544,6 +9544,15 @@
       const ts = +el.getAttribute('data-age-ts') || 0;
       if (ts > 0) el.textContent = ageText(ts);
     });
+    /* v825：72h 宏观日历倒计时实时走字；过期自动隐藏整行 */
+    $$('[data-mcd-ts]').forEach(el => {
+      const ts = +el.getAttribute('data-mcd-ts') || 0;
+      const txt = macroCdText(ts, Date.now());
+      const row = el.closest ? el.closest('.ev-m') : null;
+      if (!txt) { if (row) row.style.display = 'none'; return; }
+      const v = el.querySelector('[data-mcd-v]');
+      if (v) v.textContent = txt;
+    });
   }
 
   function eventNews(ev) {
@@ -9925,11 +9934,104 @@
     return `<div class="ev-sec"><div class="ev-sec-h">两院席位态势</div>${seatBar('众议院（当前）', s.house.dem, s.house.rep)}${seatBar('参议院（当前）', s.senate.dem, s.senate.rep)}</div>`;
   }
 
+  /* v825【未来72h重磅宏观日历 · 渲染层动态合并】
+   * 周度重型大模型会整份重写 events_daily.json 的 metrics_plan.items，把倒计时写进
+   * 该文件必被冲掉；因此数据独立落盘 data/macro_calendar.json（GHA 由 macro_calendar.py
+   * 维护，独立于 events_daily.json），前端渲染 fed 卡「关键指标」时动态插入倒计时行。
+   * events_daily.json 零改动；拉取失败/为空静默跳过、不占空白。 */
+  const MACRO_CAL_TTL = 10 * 60e3;
+  const MACRO_CAL_URLS = [
+    'https://cdn.jsdelivr.net/gh/chrisliu1116-y/macropulse-news@main/data/macro_calendar.json',
+    'https://raw.githubusercontent.com/chrisliu1116-y/macropulse-news/main/data/macro_calendar.json',
+    'data/macro_calendar.json'
+  ];
+  const _macroCal = { events: [], gen: '', loadedAt: 0, triedAt: 0, loading: false };
+
+  /* 倒计时文案：>=24h → X天Y小时；1h~24h → X小时；<1h → X分钟；过期返回 '' */
+  function macroCdText(ts, now) {
+    const left = (+ts) - (now || Date.now());
+    if (!(left > 0)) return '';
+    if (left >= 86400000) {
+      const d = Math.floor(left / 86400000);
+      const h = Math.floor((left % 86400000) / 3600000);
+      return d + '天' + h + '小时';
+    }
+    if (left >= 3600000) return Math.floor(left / 3600000) + '小时';
+    return Math.max(1, Math.floor(left / 60000)) + '分钟';
+  }
+
+  /* 生成倒计时行 HTML（最多 2 条未过期，按时间升序）；无有效数据返回 '' */
+  function macroCalRowsHTML(now) {
+    const _now = now || Date.now();
+    const rows = (_macroCal.events || [])
+      .filter(e => e && +e.ts_ms > _now && e.title_zh)
+      .sort((a, b) => (+a.ts_ms) - (+b.ts_ms))
+      .slice(0, 2);
+    if (!rows.length) return '';
+    return rows.map(e => {
+      const cd = macroCdText(+e.ts_ms, _now);
+      const sub = (e.forecast && e.previous)
+        ? (String(e.bjt_label || '') + ' · 预期 ' + e.forecast + ' / 前值 ' + e.previous)
+        : (String(e.bjt_label || '') + ' · 重磅日历');
+      return `<div class="ev-m ev-m-mcd" data-mcd-ts="${+e.ts_ms}">
+        <div class="ev-mh"><span>${esc(e.title_zh)}</span><b style="color:#ffd43b" data-mcd-v>${esc(cd)}</b></div>
+        <div class="ev-mn">${esc(sub)}</div>
+      </div>`;
+    }).join('');
+  }
+
+  /* 把倒计时行并入「关键指标」列表：默认紧跟「距下次FOMC决策」下方；
+   * 大模型若改名/删掉该条目（找不到同名项），自动插到列表顶部。仅 fed 卡启用。 */
+  function mergeMacroCdRows(evId, list) {
+    const arr = Array.isArray(list) ? list.slice() : [];
+    if (String(evId) !== 'fed') return arr;
+    const rows = macroCalRowsHTML();
+    if (!rows) return arr;
+    const i = arr.findIndex(x => x && x.name === '距下次FOMC决策');
+    arr.splice(i >= 0 ? i + 1 : 0, 0, { name: '__macro_cd__', html: rows });
+    return arr;
+  }
+
+  function ensureMacroCalendar() {
+    if (_macroCal.loading) return;
+    const now = Date.now();
+    if (_macroCal.loadedAt && now - _macroCal.loadedAt < MACRO_CAL_TTL) return;
+    if (_macroCal.triedAt && now - _macroCal.triedAt < 60e3) return;
+    _macroCal.loading = true;
+    _macroCal.triedAt = now;
+    const tag = now;
+    Promise.allSettled(MACRO_CAL_URLS.map(u => fetch(u + '?t=' + tag, { cache: 'no-store' })
+      .then(r => r.ok ? r.json() : Promise.reject())
+      .then(d => { if (!d || !Array.isArray(d.events)) throw new Error('no events'); return d; })))
+      .then(results => {
+        _macroCal.loading = false;
+        let best = null;
+        results.forEach(r => {
+          if (r.status !== 'fulfilled') return;
+          if (!best || String(r.value.generated_at || '') > String(best.generated_at || '')) best = r.value;
+        });
+        if (!best) return;                       /* 全挂：静默跳过，不占空白 */
+        _macroCal.events = best.events;
+        _macroCal.gen = String(best.generated_at || '');
+        _macroCal.loadedAt = Date.now();
+        try { if (S.tab === 'event' && S.eventOpen === 'fed') renderEvent(); } catch (eM) {}
+      })
+      .catch(() => { _macroCal.loading = false; });
+  }
+
   function eventDetailHTML(ev) {
     const news = eventNews(ev);
     const view = eventAutoHeadline(ev, eventAutoView(ev, news));
-    const metrics = (view.metrics || []).map(eventAutoMetric)
-      .filter(m => !m._expired).map(eventMetricBar).join('');
+    /* v825：fed 卡「关键指标」渲染层动态合并 72h 宏观日历倒计时（独立 JSON，不写入 events_daily） */
+    const _mRows = (view.metrics || []).map(eventAutoMetric)
+      .filter(m => !m._expired).map(m => ({ name: String(m.name || ''), html: eventMetricBar(m) }));
+    if (ev.id === 'fed') {
+      ensureMacroCalendar();
+      const _mMerged = mergeMacroCdRows('fed', _mRows);
+      _mRows.length = 0;
+      _mRows.push.apply(_mRows, _mMerged);
+    }
+    const metrics = _mRows.map(x => x.html).join('');
     const battleground = (ev.battleground || []).map(x => `<span class="ev-chip">${esc(x)}</span>`).join('');
     // 时间线节点区分「已报道的既成事实」与「预期/关键节点」，避免把预测读成已发生
     const timeline = (ev.timeline || []).map(x => {
@@ -12874,7 +12976,9 @@
     window.__quoteHub = QuoteHub;
     window.__event = { eventQuoteKeys, eventMetricBar, eventCardHTML, eventDetailHTML,
       renderEvent, eventNews, relTime, ageText, evNarrativeHTML, eventAutoHeadline,
-      refreshEvRelTimes, lastCheck: () => _evLastCheck };
+      refreshEvRelTimes, lastCheck: () => _evLastCheck,
+      /* v825：72h 宏观日历倒计时（渲染层动态合并）验证句柄 */
+      macroCdText, macroCalRowsHTML, mergeMacroCdRows, ensureMacroCalendar, _macroCal };
     /* v349：相对时间自己走（「刚刚 → 1 分钟前 → 2 分钟前」），
      * 只改文字不重建 DOM，卡片在两次重绘之间也能看出是活的。 */
     setInterval(refreshEvRelTimes, 30000);
