@@ -239,6 +239,9 @@
        * QuoteHub.refresh），避免 cachedQuote 未就绪 → 全品种错位。 */
       this.warmQuotes = typeof opts.warmQuotes === 'function' ? opts.warmQuotes : null;
       this._quotesWarmed = false;
+      /* v824【矩阵自驱动】可选回调：每轮扫描前对「缓存缺失/超 30s」的报价批量补刷
+       * （app 注入 QuoteHub.refresh，busy 队列防抖），消除独留矩阵页时 dayPct 冻结。 */
+      this.refreshQuotes = typeof opts.refreshQuotes === 'function' ? opts.refreshQuotes : null;
       this.scans = 0;
       this.hits = 0;
       this.log = [];
@@ -730,6 +733,28 @@
       if (!this._quotesWarmed && typeof this.warmQuotes === 'function') {
         this._quotesWarmed = true;
         try { await this.warmQuotes(targets.map(x => x.k)); } catch (eWarm) { /* 报价失败不拦扫描 */ }
+      }
+
+      /* v824【矩阵自驱动补刷】cachedQuote 无年龄校验、写入靠行情侧触发——独留矩阵页时
+       * dayPct 大字会冻结在最后一次 batchQuote 的值。前台可见时，把「缓存缺失或超 30s」
+       * 的品种合并成一次 QuoteHub.refresh（其 25s TTL + busy 队列天然防抖/去重）；
+       * 4s 竞速超时/失败平滑降级继续用现有缓存，绝不阻塞分钟线扫描与报警主链路。 */
+      if (this.refreshQuotes && w.document && w.document.visibilityState === 'visible') {
+        const _stale = [];
+        for (const x of targets) {
+          try {
+            const c = (w.API && w.API.cachedQuote) ? w.API.cachedQuote(x.k) : null;
+            if (!c || !(c.at > 0) || Date.now() - c.at > 30000) _stale.push(x.k);
+          } catch (eQ) { _stale.push(x.k); }
+        }
+        if (_stale.length) {
+          try {
+            await Promise.race([
+              this.refreshQuotes(_stale),
+              new Promise(r => setTimeout(r, 4000))
+            ]);
+          } catch (eRQ) { /* 补刷失败 → 沿用现有缓存 */ }
+        }
       }
 
       if (!this.profAt || Date.now() - this.profAt > 60 * 60000) {

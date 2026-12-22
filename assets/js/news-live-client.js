@@ -1531,9 +1531,31 @@
    * 基准 #537 期望 A —— 主体后同分句内 halve/plunge/surge 等同样算涨跌主体）。 */
   const _MOVE_TAIL_RE = '(?:大涨|大跌|暴涨|暴跌|重挫|飙升|跳水|涨停|跌停|收涨|收跌|上涨|下跌|涨超|跌超|涨逾|跌逾|涨幅|跌幅|闪崩|走高|走低|腰斩|回撤|蒸发|创新高|创新低|\\b(?:halve[sd]?|plunge[sd]?|surge[sd]?|soar(?:s|ed|ing)?|tumble[sd]?|crash(?:es|ed)?|sink(?:s|ing)?|slump(?:s|ed)?|jump(?:s|ed)?|drop(?:s|ped)?|fall(?:s|ing)?|fell|rise[ns]?|rose|rally|spike[sd]?|slid|slide)\\b)';
   function _isMoveSubjectIn(head, re) {
-    const m = re.exec(head);
-    if (!m) return false;
-    return new RegExp('^[^，,。；;]{0,16}?' + _MOVE_TAIL_RE).test(head.slice(m.index + m[0].length));
+    /* v109【桶C·台账 #122】①克隆去 g：调用方常用 re.test() 预判（g 会推进 lastIndex），
+     * 直接 exec 会从残留位置漏 match（「阿斯麦控股跌7.9%」误杀实锤）；
+     * ②遍历全部 match：「三星电子、SK海力士…分别跌12%和15%」多主体并列，
+     * 任一主体的右侧窗口命中涨跌动词即认主体（单 match 设计覆盖不了）；
+     * ③窗口 16→24：多主体并列时主体与动词间常隔交易所/时段状语（「在韩国Nextrade盘前
+     * 交易中分别跌」≈19字），事件从句边界词（④）负责拦背景从句，距离窗可以放宽；
+     * ④事件从句边界：主体名与涨跌动词之间出现事件性动词（开源/落地/出台/印发/签署/
+     * 签约/中标/获批/授权/联手/试点/合作）说明主体在做「事件」而非「涨跌」——涨跌动词
+     * 属于后面另一个主语（纠错单：「…某巨头开放技术生态后另一小票大涨近26%」，英伟达
+     * 后 11 字就是「大涨」，距离窗跨过主体边界误判巨头为涨跌主体）。
+     * 通用语义类，不针对任何具体事件/公司：巨头作事件背景方 + 小票/别的主语大涨。 */
+    /* 强制 g 标志：源正则可能无 g（CRO_SEMI6 等用 new RegExp(E.X,'') 构造），
+     * 无 g 的 exec 永不推进 lastIndex → while 死循环（首轮实测卡死 10 分钟）。 */
+    const re2 = new RegExp(re.source, 'g' + String(re.flags || '').replace('g', ''));
+    let m;
+    while ((m = re2.exec(head)) !== null) {
+      if (!(m[0] && m[0].length)) { re2.lastIndex++; if (re2.lastIndex > head.length) break; continue; }
+      const sub = head.slice(m.index + m[0].length);
+      const win = sub.slice(0, 24);
+      if (/(?:开源|落地|出台|印发|签署|签约|中标|获批|授权|联手|试点|合作|会晤|会谈|访问|出席|调研|考察)/.test(win)) continue;
+      /* 裸「涨/跌」单字必须补进动词窗（「阿斯麦控股跌7.9%」「三星…分别跌12%」都是单字动词，
+       * _MOVE_TAIL_RE 只有复合词）——逗号分句排除集保证不跨句误吸。 */
+      if (new RegExp('^[^，,。；;]{0,24}?(?:' + _MOVE_TAIL_RE + '|跌|涨)').test(sub)) return true;
+    }
+    return false;
   }
 
   function croPillar(head, cat, text) {
@@ -1649,9 +1671,13 @@
       && /意见|方案|通知|规划|补贴|扶持|试点|试点城市|专项|落地|出台|印发/.test(t)) return true;
     if (/(低空经济|固态电池|商业航天|人形机器人).{0,12}(专项|补贴|试点|扶持|政策).{0,8}(落地|出台|印发|发布)/.test(t)) return true;
 
-    /* ---- 支柱 2：全球关键链条龙头 / 亚太核心指数 ---- */
-    if (CRO_CORE_INDEX.test(t) && mx >= THRESHOLDS.PCT_INDEX_A) return true;
-    if (CRO_SEMI6.test(t) && mx >= THRESHOLDS.PCT_SEMI_A) return true;
+    /* ---- 支柱 2：全球关键链条龙头 / 亚太核心指数 ----
+     * v109【桶C·台账 #122】主体校验：涨跌幅 mx 属于「涨跌动词所在分句的主语」，
+     * 不属于标题里任意位置出现的巨头/指数名（纠错单：小票大涨 26% + 「叠加英伟达
+     * 某巨头开源」背景提及 → 旧逻辑 mx=26% 直通 A/海外科技）。指数同理（「纳指涨1%，
+     * 某小票大涨20%」里 20% 不属于纳指）。巨头自身真实涨跌（英伟达盘前大涨5%）不受影响。 */
+    if (CRO_CORE_INDEX.test(t) && _isMoveSubjectIn(t, CRO_CORE_INDEX) && mx >= THRESHOLDS.PCT_INDEX_A) return true;
+    if (CRO_SEMI6.test(t) && _isMoveSubjectIn(t, CRO_SEMI6) && mx >= THRESHOLDS.PCT_SEMI_A) return true;
     if (CRO_SEMI6.test(t) && /火灾|停产|停工|缺陷|推迟出货|断供|爆炸/.test(t)) return true;
 
     /* ---- 支柱 3：战略大宗、汇率攻防、供给源头 ---- */
@@ -3581,7 +3607,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 108;
+  const GRADE_VER = 109;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）

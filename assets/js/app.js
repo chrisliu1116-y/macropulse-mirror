@@ -12675,6 +12675,11 @@
     radar = new w.Radar({
       /* v820【P1-2】首轮扫描前先预热雷达池报价（QuoteHub.refresh 走 batchQuote
        * 并写 API q: 缓存），消除冷启动 25 秒内 cachedQuote 缺失导致的整屏错位。 */
+      /* v824【矩阵自驱动】每轮扫描前对过期报价批量补刷（QuoteHub 25s TTL + busy 队列
+       * 天然防抖去重，与行情页/快讯页触发共享同一队列不重复请求）。 */
+      refreshQuotes: async (keys) => {
+        try { await QuoteHub.refresh((keys || []).filter(k => U.get(k))); } catch (e) {}
+      },
       warmQuotes: async (keys) => {
         /* v820：QuoteHub 正忙于首屏刷新时 refresh() 会把 key 入队后立即返回；
          * 这里等待队列排空 / API q: 缓存填满（上限 6s），保证首轮 scan 拿到报价，
