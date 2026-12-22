@@ -422,9 +422,21 @@
    * 规则：常规交易时段(regular/reg) 若末根时刻距当前 > max(5min, 步长×2) 判陈旧。
    * 时间戳兼容两套口径：东财「北京墙钟当 UTC」(+8h) 与 CNBC/Yahoo 真 UTC，
    * 取离当前更近的候选，避免把真 UTC 再减 8h 误判。 */
-  function _nearestEpochSec(t, nowSec) {
+  /* v823【P0-A 口径修正】「取离当前更近」是错的：墙钟口径 raw(=真UTC+8h) 对真实年龄
+   * 4h–8h 的末根落在「未来」，|raw-now| 更小却被选中 → 年龄为负截 0 → 休市品种整夜
+   * 「刚成交」（周一 16:00 ET 收盘 20:00 ET 起 ageMin 恒 0，费半误报警实锤）。
+   * 正确规则 = 取「不晚于当前」的候选（最多放 120 秒时钟漂移容差）：
+   * ① 两者都 ≤ now+120 → 取较大者（更接近当前的真实过去时刻）；
+   * ② 仅 skew ≤ now+120 → 取 skew（raw 在未来，必为墙钟口径）；
+   * ③ 仅 raw ≤ now+120（真 UTC 超前源）→ 取 raw；
+   * ④ 都超前（时钟回拨）→ 取较小者兜底。 */
+  function _pastEpochSec(t, nowSec) {
     const a = t, b = t - 8 * 3600;
-    return Math.abs(a - nowSec) <= Math.abs(b - nowSec) ? a : b;
+    const pa = a <= nowSec + 120, pb = b <= nowSec + 120;
+    if (pa && pb) return Math.max(a, b);
+    if (pb) return b;
+    if (pa) return a;
+    return Math.min(a, b);
   }
   function isStaleByAgePts(key, a, pts) {
     try {
@@ -433,7 +445,7 @@
       if (ph !== 'regular' && ph !== 'reg') return false;
       if (!pts || pts.length < 2) return false;
       const nowSec = Date.now() / 1000;
-      const lastE = _nearestEpochSec(pts[pts.length - 1].time, nowSec);
+      const lastE = _pastEpochSec(pts[pts.length - 1].time, nowSec);
       const diffs = [];
       for (let i = pts.length - 1; i > Math.max(1, pts.length - 16); i--) {
         const d = Math.round(pts[i].time - pts[i - 1].time);

@@ -749,11 +749,22 @@
           const _step0 = this.barStep(bars);
           const _rawLastT = bars[n - 1].time;
           const _skewLastT = _rawLastT - this.wallskew;
-          const barEpoch = Math.abs(_rawLastT - nowEpoch) <= Math.abs(_skewLastT - nowEpoch) ? _rawLastT : _skewLastT;
-          const ageMin = Math.max(0, (nowEpoch - barEpoch) / 60);
-          const _stPhase = (function () {
-            try { return (w.Session && w.Session.state ? ((w.Session.state(t.k) || {}).phase || '') : ''); } catch (ePh) { return ''; }
+          /* v823【P0-A】与 api.js _pastEpochSec 同口径：取「不晚于当前(+120s 容差)」的候选，
+           * 修复「取更近」导致真实年龄 4h–8h 的末根 ageMin 归 0（休市品种整夜假新鲜）。 */
+          const _pastEpoch = (function () {
+            const a = _rawLastT, b = _skewLastT;
+            const pa = a <= nowEpoch + 120, pb = b <= nowEpoch + 120;
+            if (pa && pb) return Math.max(a, b);
+            if (pb) return b;
+            if (pa) return a;
+            return Math.min(a, b);
           })();
+          const ageMin = Math.max(0, (nowEpoch - _pastEpoch) / 60);
+          const _stNow = (function () {
+            try { return (w.Session && w.Session.state ? (w.Session.state(t.k) || {}) : {}); } catch (ePh) { return {}; }
+          })();
+          const _stPhase = _stNow.phase || '';
+          const _stOpen = !!_stNow.open;
           const _isRegular = _stPhase === 'regular' || _stPhase === 'reg';
           const _isActive = _isRegular || _stPhase === 'pre' || _stPhase === 'post';
           const _ageLimitMin = Math.max(5, _step0 * 2) + (a.src === 'cboe' ? 18 : 0);
@@ -958,7 +969,16 @@
            * 单纯的末根陈旧（如外部源延迟）沿用 closed（不触发预警），
            * 此时日涨跌取报价 pct 仍可正确展示。 */
           const dataStale = _barMismatch;
-          const _blockHits = dataStale || (stale && _isActive);
+          /* v823【P0-B Session 交易闸】「是否报警」的第一裁判还给 Session：
+           * 指数/美债（kind=index/yield）无真实夜盘成交（指数点是期货驱动、23/5 夜盘
+           * 只对个股白名单开放）——仅 judge.open=true（真正交易中）才允许窗口命中与报警，
+           * pre/post/closed 一律不报警（dayFrom=quote 的日涨跌展示保留）；
+           * 其余品种（含 23/5 夜盘个股）open 或 pre/post 放行，维持现状。 */
+          const _isNoNightIdx = a.kind === 'index' || a.kind === 'yield';
+          const _tradable = _isNoNightIdx
+            ? _stOpen
+            : (_stOpen || _stPhase === 'pre' || _stPhase === 'post');
+          const _blockHits = dataStale || (stale && _isActive) || !_tradable;
           if (_blockHits) best = null;
 
           /* ---------------- 瞬时脉冲判据（重复提醒状态机 v2 的核心） ----------------
@@ -1021,7 +1041,7 @@
           }
           /* 阶梯跃迁：跨入更高一档就升级报警（dayFresh 已在上面保证），
            * 不因为 best 被 gated 或短窗未越线而漏掉主升浪。 */
-          if (stageUp && !stale && !dataStale) alarm = true;
+          if (stageUp && _tradable && !stale && !dataStale) alarm = true;
           /* ---------------- 异动的「维持」 ----------------
            * 用户口径：「上午 +5% 回落到 +1% 这种本身就是高波动的杀盘，
            * 本身就已经够预警了。」
@@ -1030,7 +1050,7 @@
            * 但盘面明明还在剧烈波动。所以只要**波动率仍然高于常态**（volZ ≥ HOLD_Z），
            * 就把异动状态维持住 —— 异动是状态，不是「累计涨了多少」这个结果。
            * 退出条件同样干净：volZ 掉回 1 附近（真的平静了）就自动退出。 */
-          if (!alarm && this.alarmOn[t.k] && volZ >= HOLD_Z) {
+          if (_tradable && !alarm && this.alarmOn[t.k] && volZ >= HOLD_Z) {
             alarm = true; holding = true;
           }
           this.alarmOn[t.k] = alarm;
@@ -1149,13 +1169,13 @@
             /* 日内阶梯：当前档位 0~4 与「本轮是否跨档」，列表/卡片可写「日内 2 档升级」。 */
             dayStage: stageIdx, dayStageUp: !!stageUp,
             holding: !!(alarm && !(best && best.ratio >= 1 && !best.gated)),
-            status: dataStale ? 'dataStale' : (stale ? 'closed' : (!alarm ? 'quiet'
+            status: dataStale ? 'dataStale' : ((!_tradable || stale) ? 'closed' : (!alarm ? 'quiet'
               : (cause ? 'attributed' : 'unattributed'))),
             /* v100：把具体归因新闻挂到结果上，列表/卡片才能写出「因为哪件事」。 */
             cause: cause || null,
             /* 有新闻但不能当原因（纯行情播报）—— 让 UI 说「只有播报，没有事件」，
              * 而不是含糊地显示「无消息」，两者含义完全不同。 */
-            echoOnly: !stale && !dataStale && alarm && !cause && this.newsEchoOnly(t.k, 25)
+            echoOnly: _tradable && !stale && !dataStale && alarm && !cause && this.newsEchoOnly(t.k, 25)
           };
           results.push(r);
 

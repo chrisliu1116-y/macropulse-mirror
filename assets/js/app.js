@@ -2575,7 +2575,8 @@
     const off = results.filter(r => r.status === 'offline').length;
     const staleN = results.filter(r => r.status === 'dataStale').length;
     // 逼近阈值：还没击穿，但已经用掉 80% 以上的额度 —— 提前给个眼神
-    const near = results.filter(r => r.status === 'quiet' && Math.abs(r.chg) / (r.thr || 1) >= 0.8).length;
+    /* v823：near 仅统计 quiet（P0-B 后 closed 品种不再 quiet，天然排除；此处显式双保险） */
+    const near = results.filter(r => r.status === 'quiet' && r.status !== 'closed' && Math.abs(r.chg) / (r.thr || 1) >= 0.8).length;
     // 新闻补获：行情链路漏掉、靠新闻报出来又经 K 线验证的事件
     const news = (inst && inst.newsLog ? inst.newsLog : []).filter(x => Date.now() - x.at < 4 * 3600e3).length;
     // 动态波动率库覆盖情况
@@ -12660,6 +12661,17 @@
       _bootStat.total = Math.round(_now2 - _now0);
     } catch (eBoot4) {}
 
+    /* v823【P1 通知兜底】指数/美债（kind=index/yield）无真实夜盘成交：
+     * 休市（Session.open=false，含 pre/post）一律拦截异动通知/activeAlerts，
+     * 与 anomaly 侧 _tradable 闸构成双保险（防其它数据源怪癖绕过）。 */
+    const _radarBlockedIdx = (k) => {
+      try {
+        const a0 = U.get(k);
+        if (!a0 || (a0.kind !== 'index' && a0.kind !== 'yield')) return false;
+        const s0 = w.Session.state(k);
+        return !s0 || !s0.open;
+      } catch (e) { return false; }
+    };
     radar = new w.Radar({
       /* v820【P1-2】首轮扫描前先预热雷达池报价（QuoteHub.refresh 走 batchQuote
        * 并写 API q: 缓存），消除冷启动 25 秒内 cachedQuote 缺失导致的整屏错位。 */
@@ -12691,13 +12703,15 @@
       newsEchoOnly: (key, min) => newsEchoOnly(key, min),
       onUpdate: (results, inst) => {
         S.activeAlerts = {};
-        results.forEach(r => { if (r.status === 'unattributed' || r.status === 'attributed') S.activeAlerts[r.key] = r; });
+        results.forEach(r => { if ((r.status === 'unattributed' || r.status === 'attributed') && !_radarBlockedIdx(r.key)) S.activeAlerts[r.key] = r; });
         /* v497: 回填sessionStorage里30分钟内的AI归因结果(刷新页面不丢失) */
         try { aiRestore(); } catch (e) {}
         if (S.tab === 'radar') renderRadar(results, inst);
         else syncAlerts(inst);
       },
       onAlert: (r) => {
+        /* v823【P1 通知兜底】休市指数/美债一律拦截（r.key 为 mock 等未知键不拦） */
+        if (r && r.key && _radarBlockedIdx(r.key)) return;
         /* v197：网页内深红 .toast 浮窗已下线（用户口径「黑色弹窗」）。
          * 异动只保留顶部粉色 alarm 横幅 + 系统通知栏那条通知，
          * 不再同一件事弹两个网页浮窗。新闻驱动异动同样不弹全屏黑天鹅。 */
