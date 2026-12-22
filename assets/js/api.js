@@ -1982,7 +1982,7 @@
    *   夜盘（周日21:00–周四23:59 / 周一至周五00:00–03:59，非周五晚/周六全天）：
    *     nowEtMin >= 1260 → regDay.reg + today.nightEve
    *     nowEtMin <  240  → regDay.reg + prevDay(today).nightEve + today.nightMorn
-   *   盘前 240≤nowEtMin<570  → regDay.reg + today.pre（仅 04:00–09:30）
+   *   盘前 240≤nowEtMin<570  → regDay.reg + prevDay.nightEve + today.nightMorn + today.pre（v826：并入隔夜）
    *   盘中 570≤nowEtMin<960  → today.reg（尚无则 regDay.reg）
    *   盘后/清算/休市回看      → regDay.reg + regDay.post
    * ext = 实际输出点集是否含 pre/post（OTC ADR 如 KXIAY 无延展数据 → false）。 */
@@ -2077,7 +2077,13 @@
         pts = g0.reg.concat(g0.post);
         mode = 'post';
       } else if (nowEtMin >= 240 && nowEtMin < 570) {
-        pts = g0.reg.concat(gt ? gt.pre : []);
+        /* v826【盘前并入隔夜】04:00 ET 从夜盘窗口切到盘前时，原实现只拼 reg + today.pre
+         * → 隔夜段（prevDay.nightEve 21:00–23:59 + today.nightMorn 00:00–03:59 ET）
+         * 被整段丢弃：黄线从北京 17:00（04:00 ET）才起画，与按钮文案「隔夜/盘前分时」
+         * 不符（12-22 ASML 实测丢 193 个隔夜点）。把隔夜两段拼在 gt.pre 之前，
+         * 与 night-morn 分支（00:00–04:00 ET）在 04:00 边界前后连续。 */
+        const gpPre = byDay.get(prevDate(todayStr));
+        pts = g0.reg.concat(gpPre ? gpPre.nightEve : [], gt ? gt.nightMorn : [], gt ? gt.pre : []);
         mode = 'pre';
       } else if (nowEtMin >= 570 && nowEtMin < 960) {
         if (gt && gt.reg.length) { pts = gt.reg; mode = 'regular'; }
