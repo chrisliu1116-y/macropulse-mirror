@@ -450,10 +450,11 @@
     store.set('mm_mig_v120', 1);
   })();
 
-  /* v830：仅标红默认态随级别走（不再用设置页全局开关、不再读 mm_redonly）——
+  /* v830 / v831：仅标红默认态随级别走（不再用设置页全局开关、不再读 mm_redonly）——
    *   B 档默认开（只看平台标红的 B，把日常 800+ 条压到 200+ 可读量级）；
    *   重点 / S / A / 全部 默认关（展示全量，不砍规则捞出的重点）。
-   * 当前级别下可点快讯页「仅标红」临时切换；切到其他级别时按目标级别默认态重置。 */
+   * v831：各级别**独立记录**自己的仅标红状态（S.redOnlyByGrade，会话内记忆），
+   *   顶部级别角标按各自状态计数、互不串扰；当前视图用 S.redOnly（= 当前级别对应值）。 */
   const gradeDefaultRedOnly = (g) => g === 'B';
   const _initGrade = (function () {
     const g = store.get('mm_grade', 'key');
@@ -476,8 +477,13 @@
     /* 只跑「平台标红」（v104 → v830 升级为快讯页「仅标红」快捷开关 + 按级别默认态）。
      * 实现放在**渲染闸**而不是抓取闸：非标红稿仍然入池（归因、折叠、
      * 同事件合并都要用到它），只是不进列表 —— 切换仅标红是纯前端展示层过滤，毫秒级生效。
-     * v830：默认值/切级重置见 gradeDefaultRedOnly（B 开，其余关）；当前级别下可手动临时切。 */
+     * v830：默认值见 gradeDefaultRedOnly（B 开，其余关）；当前级别下可手动切。
+     * v831：各级别再独立记忆（redOnlyByGrade），切档互不串扰。 */
     redOnly: gradeDefaultRedOnly(_initGrade),
+    redOnlyByGrade: {
+      key: gradeDefaultRedOnly('key'), S: gradeDefaultRedOnly('S'), A: gradeDefaultRedOnly('A'),
+      B: gradeDefaultRedOnly('B'), all: gradeDefaultRedOnly('all'), C: false,
+    },
     topic: 'all',
     /** 按来源筛选：在「源状态」那排点某个源名就只看它的消息，再点一次取消。
      *  用户口径：「口罩哥和川普的源，希望能像分类标签一样点开看到这两个源下
@@ -1243,6 +1249,20 @@
     return n.level === S.grade;
   }
 
+  /* v831：按「指定 »仅标红状态»」判断单条是否放行（与 v104 口径一致：标红放行 + S 例外） */
+  function passRedAt(n, on) {
+    if (!on) return true;
+    if (n.important) return true;
+    return n.level === 'S';
+  }
+  /* v831：取某级别的仅标红状态（独立计数用）——当前级别读实时值；其他级别读各自记忆值，
+   * 缺省回落默认态（B 开 / 其余关）。 */
+  function redOnlyOfGrade(g) {
+    if (g === S.grade) return !!S.redOnly;
+    if (S.redOnlyByGrade && typeof S.redOnlyByGrade[g] === 'boolean') return S.redOnlyByGrade[g];
+    return g === 'B';
+  }
+
   /* 「标红闸」（v104）。
    *
    * 口径：平台自己标过红的才算候选 ——
@@ -1276,14 +1296,8 @@
   }
 
   function passRed(n) {
-    if (!S.redOnly) return true;          // 用户在设置里关掉「只标红」才放行全量
-    if (n.important) return true;         // 平台标红（财联社加红/见闻 score/金十 important/东财 titleColor/格隆汇 data-red）
-    /* 只有 S 例外：S 是「全球宏观 + 剧烈地缘」这种漏掉代价极大的，
-     * 规则判得比平台红标更严，平台没标红也得上。
-     * 其余一律不进 —— 这里原来还有一条「红标 <8 就放行全量」的兜底，
-     * 一旦某个时段标红真的少（比如凌晨），它就会把三四百条普通稿全灌回列表，
-     * 用户看到的直接结果就是「只标红根本没生效、数量还是 300+」。 */
-    return n.level === 'S';
+    /* v831：当前视图的「仅标红」展示闸（纯前端过滤；规则 S 永不因平台漏标而被砍） */
+    return passRedAt(n, S.redOnly);
   }
 
   // 来源 / 类别筛选（级别与时间窗在外面单独判）
@@ -1311,36 +1325,47 @@
 
 
   function renderGradeFilters() {
-    /* 计数口径（v804）= 与列表 inWindow 完全同口径：
+    /* 计数口径（v804/v831）：
      *   S/A（含重点）= 近 72 小时；B/C = 近 24 小时；全部 = 72h S/A + 24h B。
-     * 均过 passRed（与列表的标红闸一致），避免按钮数字与点进去的条数不一致。 */
+     * v831【各级别独立计数】每个胶囊按「该级别自身的仅标红状态」计算（B 默认开 → 只数标红 B；
+     *   重点/S/A/全部默认关 → 数全量），互不串扰：停在哪一档都不影响其它档的角标。
+     *   （v830 曾统一按当前档 S.redOnly 重算 → 看重点时 B 变全量 814、看 B 时重点/A 缩水。） */
     const now = Date.now();
     const cut24 = now - LIST_WINDOW;
     const cut72 = now - KEY_WINDOW;
-    const c = { S: 0, A: 0, B: 0, C: 0 };
+    const cnt = { key: 0, S: 0, A: 0, B: 0, C: 0, all: 0 };
+    const rKey = redOnlyOfGrade('key'), rS = redOnlyOfGrade('S'), rA = redOnlyOfGrade('A');
+    const rB = redOnlyOfGrade('B'), rC = redOnlyOfGrade('C'), rAll = redOnlyOfGrade('all');
     S.news.forEach(n => {
-      const lv = String((n && n.level) || '').toUpperCase();
-      if (c[lv] == null || !passRed(n)) return;
-      const cut = (lv === 'S' || lv === 'A') ? cut72 : cut24;
-      if ((n.ts || 0) >= cut) c[lv]++;
+      if (!n) return;
+      const lv = String(n.level || '').toUpperCase();
+      const ts = n.ts || 0;
+      if (lv === 'S') {
+        if (ts >= cut72 && passRedAt(n, rS)) cnt.S++;
+        if (ts >= cut72 && passRedAt(n, rKey)) cnt.key++;
+      } else if (lv === 'A') {
+        if (ts >= cut72 && passRedAt(n, rA)) cnt.A++;
+        if (ts >= cut72 && passRedAt(n, rKey)) cnt.key++;
+      } else if (lv === 'B') {
+        if (ts >= cut24 && passRedAt(n, rB)) cnt.B++;
+      } else if (lv === 'C') {
+        if (ts >= cut24 && passRedAt(n, rC)) cnt.C++;
+      }
+      if (lv !== 'C' && ts >= ((lv === 'S' || lv === 'A') ? cut72 : cut24) && passRedAt(n, rAll)) cnt.all++;
     });
-    const in72 = S.news.filter(n => (n.ts || 0) >= cut72 && passRed(n)).length;
-    /* 所有档位按各自级别窗口 + 过标红闸计数，与列表完全同口径。
-     * 「全部」= S/A(72h) + B(24h)，仍不含 C。 */
-    const cnt = { key: c.S + c.A, S: c.S, A: c.A, B: c.B, C: c.C,
-      all: S.news.filter(n => passRed(n) && n.level !== 'C' && inWindow(n)).length };
+    const in72 = S.news.filter(n => (n && (n.ts || 0) >= cut72) && passRedAt(n, rKey)).length;
     $$('#gradeFilters button').forEach(b => {
       const g = b.dataset.g;
       b.classList.toggle('on', g === S.grade);
       const tag = b.querySelector('b');
       if (tag) tag.textContent = cnt[g] != null ? cnt[g] : 0;
-      // 「重点」/S/A 口径 72h；B/C 24h；全部混合口径，tooltip 写明避免误解。
-      if (g === 'key') b.title = `近 72 小时 S+A 级共 ${c.S + c.A} 条（池内 72 小时 ${in72} 条；B/C 仍按 24 小时）`;
-      if (g === 'S') b.title = `近 72 小时 S 级 ${c.S} 条`;
-      if (g === 'A') b.title = `近 72 小时 A 级 ${c.A} 条`;
-      if (g === 'B') b.title = `近 24 小时 B 级 ${c.B} 组（只算平台标红 ${S.redOnly ? '· 已开启' : '· 未开启'}，首屏 60 组）`;
-      if (g === 'all') b.title = `近 72 小时 S/A + 近 24 小时 B 共 ${cnt.all} 条（不含 C，含未标红普通稿）`;
-      if (g === 'C') b.title = `近 24 小时 C 级 ${c.C} 条 · 规则判低置信，默认不进信息流`;
+      // 「重点」/S/A 口径 72h；B/C 24h；全部混合口径，tooltip 写明避免误解（含各自仅标红状态）。
+      if (g === 'key') b.title = `近 72 小时 S+A 级共 ${cnt.key} 条（仅标红 ${rKey ? '开' : '关'}；池内 72 小时 ${in72} 条；B/C 仍按 24 小时）`;
+      if (g === 'S') b.title = `近 72 小时 S 级 ${cnt.S} 条（仅标红 ${rS ? '开' : '关'}）`;
+      if (g === 'A') b.title = `近 72 小时 A 级 ${cnt.A} 条（仅标红 ${rA ? '开' : '关'}）`;
+      if (g === 'B') b.title = `近 24 小时 B 级 ${cnt.B} 组（只算平台标红 ${rB ? '· 已开启' : '· 未开启'}，首屏 60 组）`;
+      if (g === 'all') b.title = `近 72 小时 S/A + 近 24 小时 B 共 ${cnt.all} 条（不含 C，仅标红 ${rAll ? '开' : '关'}）`;
+      if (g === 'C') b.title = `近 24 小时 C 级 ${cnt.C} 条 · 规则判低置信，默认不进信息流`;
     });
   }
 
@@ -2271,7 +2296,7 @@
    * 点击即时重绘：列表 + 级别计数 + 类别计数同步联动。 */
   function redOnlyBtnHTML() {
     const on = !!S.redOnly;
-    return `<button type="button" id="btnRedOnly" class="snr-red${on ? ' on' : ''}" aria-pressed="${on ? 'true' : 'false'}" title="${on ? '仅看平台标红稿（点击看全量）' : '当前看全量（点击仅看平台标红稿）'}">仅标红</button>`;
+    return `<button type="button" id="btnRedOnly" class="snr-red${on ? ' on' : ''}" role="switch" aria-checked="${on ? 'true' : 'false'}" title="${on ? '仅看平台标红稿（点击看全量）' : '当前看全量（点击仅看平台标红稿）'}"><span class="snr-red-t">仅标红</span><span class="snr-sw" aria-hidden="true"></span></button>`;
   }
   function bindRedOnlyBtn(box) {
     const b = box && box.querySelector('#btnRedOnly');
@@ -2279,6 +2304,8 @@
   }
   function toggleRedOnly() {
     S.redOnly = !S.redOnly;
+    /* v831：把切换结果写回「当前级别」自己的状态（各级别独立记忆、互不串扰） */
+    if (S.redOnlyByGrade) S.redOnlyByGrade[S.grade] = S.redOnly;
     S.limit = 60;
     renderSNR();
     renderGradeFilters();
@@ -10611,9 +10638,10 @@
       if (!b) return;
       S.grade = b.dataset.g;
       S.limit = 60;              // 换档回到首屏 60 组
-      /* v830：切档默认态 —— B 档默认仅标红（压量到可读量级），重点/S/A/全部默认关闭
-       * （展示全量，避免规则捞出的重点被平台标红漏掉）；档内手动切换的临时态在此重置。 */
-      S.redOnly = gradeDefaultRedOnly(S.grade);
+      /* v831：切档读取「该级别自己记忆的仅标红状态」（默认 B 开、其余关）；
+       * 档内手动切换写回 redOnlyByGrade，切走再回来仍保持，各级别角标互不串扰。 */
+      S.redOnly = (S.redOnlyByGrade && typeof S.redOnlyByGrade[S.grade] === 'boolean')
+        ? S.redOnlyByGrade[S.grade] : gradeDefaultRedOnly(S.grade);
       store.set('mm_grade', S.grade);
       renderSNR();               // 在库数随仅标红口径变化 + 按钮双态同步
       renderFeed(false);         // 换档是用户主动换视角 → 回顶部

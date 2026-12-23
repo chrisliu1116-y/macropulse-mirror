@@ -518,19 +518,23 @@ body.light .eff-idx-menu button.on{background:#e8efff;color:#1f5cc0}
 .snr-l2{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:nowrap;min-width:0;margin-top:1px}
 .snr-note{color:var(--tx3);border-left:1px solid var(--line2);padding-left:6px}
 .snr-l2 .snr-note{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-left:0;padding-left:0}
-/* v830：快讯页「仅标红」迷你胶囊（高 22px / 左右内边距 8px / 字号 11px / 全圆角），左侧统计右按钮两端对齐 */
+/* v831：快讯页「仅标红」= 灰色小字 + 迷你蓝色滑动开关（设置页 .sw 同款风格、略小一圈：34×19，不撑高行距） */
 .snr-red{
-  flex:0 0 auto;height:22px;padding:0 8px;border-radius:999px;font-size:11px;line-height:1;
-  display:inline-flex;align-items:center;gap:4px;white-space:nowrap;cursor:pointer;
-  background:transparent;border:1px solid var(--line2);color:var(--tx2);
-  transition:background .15s,border-color .15s,color .15s;-webkit-tap-highlight-color:transparent;
+  flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;height:20px;padding:0;margin:0;
+  background:none;border:0;cursor:pointer;white-space:nowrap;-webkit-tap-highlight-color:transparent;
 }
-.snr-red.on{
-  color:#ff9caa;border-color:rgba(255,45,85,.55);background:rgba(255,45,85,.14);
-  box-shadow:0 0 12px -8px rgba(255,45,85,.9);
+.snr-red-t{font-size:11px;line-height:1;color:var(--tx2)}
+.snr-sw{
+  position:relative;display:inline-block;flex:0 0 auto;width:34px;height:19px;border-radius:999px;
+  background:rgba(255,255,255,.16);transition:background .18s;
 }
-.snr-red.on::before{content:'';width:5px;height:5px;border-radius:50%;background:currentColor;flex:0 0 auto;box-shadow:0 0 6px rgba(255,45,85,.9)}
-.snr-red:active{transform:scale(.96)}
+.snr-sw::after{
+  content:'';position:absolute;left:2px;top:2px;width:15px;height:15px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:left .18s;
+}
+.snr-red.on .snr-sw{background:rgba(79,157,255,.85)}
+.snr-red.on .snr-sw::after{left:17px}
+.snr-red:active{opacity:.86}
 /* v541：刷新中的状态字轻微呼吸，强化「正在刷新」的进行中感；刷新结束该节点整体消失 */
 .snr-note.refreshing{color:var(--accent);animation:snrPulse 1.1s ease-in-out infinite}
 @keyframes snrPulse{0%,100%{opacity:.45}50%{opacity:1}}
@@ -2512,8 +2516,9 @@ body.light .filters.topics button.on b{background:rgba(43,111,214,.12);color:#12
 body.light .snr{color:#8b97a9}
 body.light .snr b{color:#3a485e}
 body.light .snr-note{border-left-color:rgba(15,23,42,.12)}
-body.light .snr-red{color:#5c6a7e;border-color:rgba(16,24,40,.18)}
-body.light .snr-red.on{color:#b3263d;border-color:rgba(217,43,63,.45);background:rgba(217,43,63,.10);box-shadow:none}
+body.light .snr-red-t{color:#5c6a7e}
+body.light .snr-sw{background:rgba(16,24,40,.22)}
+body.light .snr-red.on .snr-sw{background:rgba(43,111,214,.85)}
 
 /* ---------------- 平面③：快讯卡片 ---------------- */
 body.light .feed{padding:12px 13px 2px;gap:11px}
