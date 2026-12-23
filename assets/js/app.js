@@ -13385,9 +13385,10 @@
     } catch (e) {}
   }
 
-  /* v754【P0j】探针捕获 >=5000ms 阻塞后，把左下角角标染成醒目红点，提示用户点击查看。
-   * 只改角标 DOM（存在时），不触发任何重测/请求。
-   * v755 P0m：同步写独立快照 __mpBlockEvent，与 st 并行，防面板快照类 bug 丢证据。 */
+  /* v833：删除左下角诊断角标/面板（#mpShellDiag）。旧实现是 12px 圆点 + 点击展开长诊断面板，
+   * 展开后无法可靠收起、且只记录不定位根因（用户反馈「没有什么用」）。
+   * 阻塞探针 startBlockMonitor 仍保留，只在内存里记录 __mpBlocks / __mpBlockEvent 供源码级排查，
+   * 不再创建任何 DOM 元素、不再渲染任何可见角标或面板。 */
   function flagBlockBadge() {
     try {
       w.__mpBlocked = true;
@@ -13400,181 +13401,14 @@
           };
         }
       } catch (eEv) {}
-      const el = $('#mpShellDiag');
-      if (!el) return;
-      if (el.dataset.open === '1') return;   // 已展开，不打断用户查看
-      paintBadgeDot(el);
     } catch (e) {}
   }
-
-  /* v754：画折叠角标（红=已抓到卡顿 / 灰=常态），复用渲染与 flagBlockBadge 两处 */
-  function paintBadgeDot(el) {
-    try {
-      const blocked = !!w.__mpBlocked;
-      const bg = blocked ? '#e53935' : 'rgba(10,14,21,.9)';
-      const bd = blocked ? '#ff8a80' : '#9fb0c3';
-      el.innerHTML = '<div style="background:' + bg + ';width:12px;height:12px;border-radius:50%;'
-        + 'border:1px solid ' + bd + ';opacity:.95;' + (blocked ? 'box-shadow:0 0 6px #e53935;' : '') + '"></div>';
-    } catch (e) {}
-  }
-
-  /* v743 壳内诊断条：手机肉眼可见的状态，用于一锤定音排查（v751 起含长帧统计）。
-   * v751【固化】角标由 setInterval 兜底重挂——页面 reload/DOM 重建后 2s 内自愈，
-   * 不再出现「启动十几秒后角标消失、点不到」。 */
-  function renderShellDiag() {
-    try {
-      if (!w.__mpDiag || !w.__mpDiag.uaShell) return;
-      let el = $('#mpShellDiag');
-      if (el) return;    // 已存在（折叠或展开态都保留），不重复创建/不打断用户查看
-      el = d.createElement('div');
-      el.id = 'mpShellDiag';
-      el.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:999999;font:11px/1.5 monospace;pointer-events:auto;';
-      d.body.appendChild(el);
-      /* v751：壳版本格式化——appVer 桥返回 JSON {"name":"2.1.0","code":121} → 2.1.0(121) */
-      const shellVer = (() => {
-        try {
-          const v = (w.NativePulse && w.NativePulse.appVer) ? w.NativePulse.appVer() : null;
-          if (!v) return 'web';
-          if (typeof v === 'string' && v.trim().charAt(0) === '{') {
-            const o = JSON.parse(v);
-            return (o.name || '?') + '(' + (o.code != null ? o.code : '?') + ')';
-          }
-          return String(v);
-        } catch (e) { return 'web'; }
-      })();
-      /* v755 P0l：boot/blocks 行不再创建时一次性求值（那会导致面板永远显示启动 2.5s 旧快照），
-       * 改为 renderPanel 内每次展开实时读 w.__mpDiag.boot / w.__mpBlocks / w.__mpBlockEvent。 */
-      const renderPanel = async () => {
-        /* 实时求值 boot 行 */
-        const bootLive = w.__mpDiag.boot || null;
-        const bootLine = bootLive && bootLive.total != null
-          ? ('boot: hydrate=' + (bootLive.hydrate | 0) + 'ms render=' + (bootLive.render | 0)
-              + 'ms total=' + (bootLive.total | 0) + 'ms')
-          : 'boot: 未打点';
-        /* 实时求值 blocks 行 */
-        const b = w.__mpBlocks;
-        const longLine = (!b || b.n == null)
-          ? 'blocks: 未监控'
-          : ('blocks: ' + b.n + '次 max=' + (b.max | 0) + 'ms @' + b.at + 's'
-              + (b.task ? ' (' + b.task + ')' : ''));
-        /* 实时求值「最近阻塞」行（P0m 独立快照，双保险） */
-        const ev = w.__mpBlockEvent;
-        const evLine = ev && ev.ms != null
-          ? ('最近阻塞: @' + ev.at + 's ' + ev.ms + 'ms'
-              + (ev.task ? ' (' + ev.task + ')' : ''))
-          : '最近阻塞: 无';
-        /* v756 P3：renderFeed 单次同步耗时峰值（真机曾 16392ms） */
-        const feedMaxLine = 'feedMax: ' + ((w.__mpFeedMaxMs | 0) || 0) + 'ms';
-        /* v761/v762：耗时行——snap/feed/ext/lsMax/lt/bridge */
-        const _ls = w.__mpLsMax;
-        const costLine = '耗时: snap=' + ((w.__mpSnapMaxMs | 0) || 0) + 'ms feed='
-          + ((w.__mpFeedMaxMs | 0) || 0) + 'ms ext=' + ((w.__mpExtMaxMs | 0) || 0) + 'ms lsMax='
-          + (_ls ? (_ls.key + ':' + _ls.ms + 'ms/' + _ls.kb + 'KB') : '无')
-          + ' lt=' + ((w.__mpLongTaskMaxMs | 0) || 0) + 'ms' + (w.__mpLongTaskCtx ? '(' + w.__mpLongTaskCtx + ')' : '')
-          + ' bridge=' + ((w.__mpBridgeName || '无') + ':' + ((w.__mpBridgeMs | 0) || 0) + 'ms');
-        /* v763：真实同步耗时榜（严格只测同步段、绝不跨 await，>=200ms 才记） */
-        const _st = w.__mpSyncTop || [];
-        const syncTopLine = 'syncTop: ' + (_st.length
-          ? _st.map(x => x.name + ':' + x.ms + 'ms@' + x.at + 's').join(' | ')
-          : '无');
-        /* v765：卡前请求——阻塞瞬间最近 3 条已完成 fetch，锁定是哪个接口回调引发 */
-        const _bf = w.__mpBlockFetches || [];
-        const blockFetchesLine = '卡前请求: ' + (_bf.length
-          ? _bf.map(x => x.hostPath + '@' + x.at + 's').join(' | ')
-          : '无');
-        /* v757 P0p：缩略图全链路计数（真机全黑定位用）
-         * v758 P0s：追加预览开关态 + fillMkSparks 入口四计数 */
-        const _ss = w.__mpSparkStat || {};
-        const sparkLine = 'spark: 载入' + (_ss.load | 0) + ' 补拉' + (_ss.fetch | 0)
-          + ' 画' + (_ss.paint | 0) + ' 拒stale=' + (_ss.skipStale | 0)
-          + ' 缺槽=' + (_ss.noSlot | 0) + ' 失败=' + (_ss.fail | 0)
-          + ' 预览=' + (mktSparkOn ? '开' : '关')
-          + ' 调=' + (_ss.called | 0) + ' 忙跳=' + (_ss.skipBusy | 0)
-          + ' 关跳=' + (_ss.sparkOff | 0) + ' 无槽=' + (_ss.noPh | 0)
-          + ' 败因(网/源/闸)=' + (_ss.failNet | 0) + '/' + (_ss.failSrc | 0) + '/' + (_ss.failGate | 0);
-        let ver = w.__mpDiag.ver;
-        try {
-          const t = await (await fetch('sw.js', { cache: 'no-store' })).text();
-          const m = /macro-pulse-(v\d+)/.exec(t || '');
-          if (m) { ver = m[1]; w.__mpDiag.ver = ver; }
-        } catch (e) {}
-        let line = '…';
-        try {
-          const t0 = Date.now();
-          const r = await w.API.intraday('AX');
-          const f = (w.__mpDiagFetch && w.__mpDiagFetch.lastA) ? w.__mpDiagFetch.lastA() : null;
-          line = (r && r.src ? ('src=' + r.src) : 'fail') + ' ' + (Date.now() - t0) + 'ms'
-               + (f ? ('  通道=' + f.ch + ' ' + f.ms + 'ms ' + (f.ok ? ('HTTP' + f.code) : (f.err || f.code))) : '');
-        } catch (e) { line = 'ERR ' + String((e && e.message) || e); }
-        /* v759：三方体检——点开面板时轻量测一次（3.5s 超时兜底），区分 APP/网络/源 */
-        let healthLine = '体检: 测中…';
-        try {
-          const _app = (w.__mpBlocks && (w.__mpBlocks.max | 0) > 0) ? ('阻塞' + (w.__mpBlocks.max | 0) + 'ms') : '正常';
-          const _probe = async () => {
-            let proxy = '…', tencent = '…', github = '…';
-            try {
-              const _u = encodeURIComponent('https://qt.gtimg.cn/q=sh000001');
-              const r = await fetch('/__proxy?u=' + _u, { cache: 'no-store' });
-              proxy = r.ok ? '通' : '断';
-              tencent = r.ok ? '通' : '断';
-            } catch (e) { proxy = '断'; tencent = '断'; }
-            try {
-              const r = await fetch('https://raw.githubusercontent.com/chrisliu1116-y/insum-cloud/main/breadth/data/breadth.json?t=' + Date.now(), { cache: 'no-store' });
-              github = r.ok ? '通' : '断';
-            } catch (e) { github = '断'; }
-            return '体检: APP=' + _app + ' 代理=' + proxy + ' 腾讯=' + tencent + ' GitHub=' + github;
-          };
-          const _tmo = new Promise((_, rej) => setTimeout(() => rej(new Error('t')), 3500));
-          healthLine = await Promise.race([_probe(), _tmo])
-            .catch(() => ('体检: APP=' + _app + ' 代理=超时 腾讯=超时 GitHub=超时'));
-        } catch (eH) { healthLine = '体检: 测失败'; }
-        el.innerHTML = '<div style="background:rgba(10,14,21,.94);color:#9fb0c3;padding:8px 10px;'
-          + 'border-radius:8px;white-space:pre-wrap;word-break:break-all;max-width:94vw;'
-          + 'border:1px solid rgba(159,176,195,.25);">'
-          + '版本=' + (ver || '?')
-          + '<br>壳=' + shellVer
-          + '<br>启动cacheAX=' + w.__mpDiag.cacheAX + '字节'
-          + '<br>' + bootLine
-          + '<br>' + longLine
-          + '<br>' + evLine
-          + '<br>' + feedMaxLine
-          + '<br>' + costLine
-          + '<br>' + syncTopLine
-          + '<br>' + blockFetchesLine
-          + '<br>' + sparkLine
-          + '<br>' + healthLine
-          + '<br>A股:' + line
-          + '<br>(点角标收起 · 点面板重测)</div>';
-      };
-      /* v759：角标触发改用 pointerdown（兼容 click）——主线程风暴时 click 合成事件
-       * 可能因移动延迟而「点不动」，pointerdown 更早触发。 */
-      const _toggleDiag = () => {
-        if (el.dataset.open === '1') {
-          /* v754：收起不再 innerHTML=''（那会让角标彻底隐形），改画回折叠角标（红/灰按状态） */
-          el.dataset.open = '0';
-          paintBadgeDot(el);
-        } else {
-          el.dataset.open = '1';
-          try { renderPanel(); } catch (ePanel) {}
-        }
-      };
-      el.onclick = _toggleDiag;
-      try { el.addEventListener('pointerdown', (e) => { if (el.dataset.open !== '1') { e.preventDefault(); _toggleDiag(); } }); } catch (ePd) {}
-      /* 默认折叠为左下角极小角标（红=已抓到卡顿 / 灰=常态） */
-      paintBadgeDot(el);
-      el.dataset.open = '0';
-    } catch (e) {}
-  }
-
   const _start = () => {
     _wrapNativePulse();   // v761：桥接耗时监控（须在 boot 前包装，覆盖 boot 内的桥调用）
     boot(); initEffectBar();
-    /* v754【P0i 阻塞探针 + P0h 角标固化】探针全程常驻（无窗口）；角标立即挂，
-     * 2s interval 只做「缺失补挂」——renderShellDiag 内部 `if (el) return` 保证
-     * 存在时完全不碰 DOM，展开/收起态只由用户点击驱动。 */
+    /* v833：阻塞探针保留（只在内存记录 __mpBlocks / __mpBlockEvent，供源码级排查）；
+     * 左下角诊断角标与诊断面板（#mpShellDiag / renderShellDiag）已整体删除，不再挂任何可见角标。 */
     try { startBlockMonitor(); } catch (e) {}
-    try { renderShellDiag(); } catch (e) {}
-    setInterval(() => { try { renderShellDiag(); } catch (e) {} }, 2000);
     /* v358：启动 1.2s 后后台预热 VIX 的 CNBC 报价 + 1D 分钟线（仅 2 个请求，
      * 与东财无关、不影响行情风控）；点进 VIX 详情时直接命中缓存，不再等冷启动。 */
     setTimeout(() => { try { w.API && w.API.warmVix && w.API.warmVix(); } catch (e) {} }, 1200);
