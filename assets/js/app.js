@@ -439,17 +439,25 @@
 
   /* v120 回退档位默认到「重点(S+A)」：v119 误把默认/老用户档位强翻成「全部」，
    * 用户一直用的是「重点」，这里纠回。仅修正 v119 引入的 'all' 与未初始化(null)；
-   * 用户自己手动选过的档位（含刻意的 'all'）一律保留。红闸(redOnly)仍翻成关闭。
+   * 用户自己手动选过的档位（含刻意的 'all'）一律保留。
    *
-   * ⚠️ 这段迁移**只跑一次**（靠 mm_mig_v120 标记）：它原本会在每次启动时把
-   * mm_redonly 强制翻回 false，等于用户一打开「只标红」、刷新就被关掉（11-06 反馈）。
-   * 改成一次性后，用户手动开的标红/档位刷新后都能持久保留。 */
+   * ⚠️ 这段迁移**只跑一次**（靠 mm_mig_v120 标记）。v830 起红闸默认态由级别推导
+   * （见 gradeDefaultRedOnly），不再读写旧的全局 mm_redonly / 设置页开关。 */
   (function () {
     if (store.get('mm_mig_v120', 0) >= 1) return;   // 已迁移过 → 跳过，别再动用户的手动设置
-    if (store.get('mm_redonly', null) === true) store.set('mm_redonly', false);
     const _g = store.get('mm_grade', null);
     if (_g === null || _g === 'all') store.set('mm_grade', 'key');
     store.set('mm_mig_v120', 1);
+  })();
+
+  /* v830：仅标红默认态随级别走（不再用设置页全局开关、不再读 mm_redonly）——
+   *   B 档默认开（只看平台标红的 B，把日常 800+ 条压到 200+ 可读量级）；
+   *   重点 / S / A / 全部 默认关（展示全量，不砍规则捞出的重点）。
+   * 当前级别下可点快讯页「仅标红」临时切换；切到其他级别时按目标级别默认态重置。 */
+  const gradeDefaultRedOnly = (g) => g === 'B';
+  const _initGrade = (function () {
+    const g = store.get('mm_grade', 'key');
+    return g === 'C' ? 'key' : g;
   })();
 
   const S = {
@@ -462,21 +470,14 @@
     /* v120：默认档位回退到用户一直用的「重点(S+A)」—— 抓全量入池不变，
      * 只是首屏默认只看 S+A；想看普通稿切到「全部」档即可。
      * C 级仍一律不入流（噪声，用户早已否掉）。 */
-    grade: (function () {
-      const g = store.get('mm_grade', 'key');
-      return g === 'C' ? 'key' : g;
-    })(),
+    grade: _initGrade,
     /** B / 全部档的分页游标（见 renderFeed 的 PAGE） */
     limit: 60,
-    /* 只跑「平台标红」（v104）。
-     * 用户口径（11-06 11:40）：「各大网站都有个标红的类别，里面的东西基本
-     *   相当于我们的 AB 级……如果标红都跑得通，以后就只从标红里跑数据，
-     *   不跑普通数据了，这样能大大减少页面上的新闻数量。」
-     *
+    /* 只跑「平台标红」（v104 → v830 升级为快讯页「仅标红」快捷开关 + 按级别默认态）。
      * 实现放在**渲染闸**而不是抓取闸：非标红稿仍然入池（归因、折叠、
-     * 同事件合并都要用到它），只是不进列表。这样「全部」档还能回查被过滤掉
-     * 什么，规则改坏了一眼能发现 —— 抓取端直接丢掉就再也捞不回来了。 */
-    redOnly: store.get('mm_redonly', false),  // v119 回退 v101：默认关闭「只显示平台标红」，全部快讯都进流
+     * 同事件合并都要用到它），只是不进列表 —— 切换仅标红是纯前端展示层过滤，毫秒级生效。
+     * v830：默认值/切级重置见 gradeDefaultRedOnly（B 开，其余关）；当前级别下可手动临时切。 */
+    redOnly: gradeDefaultRedOnly(_initGrade),
     topic: 'all',
     /** 按来源筛选：在「源状态」那排点某个源名就只看它的消息，再点一次取消。
      *  用户口径：「口罩哥和川普的源，希望能像分类标签一样点开看到这两个源下
@@ -2265,6 +2266,27 @@
     guardPin();
   }
 
+  /* v830：快讯页「仅标红」快捷按钮（纯展示层过滤，池子始终保留全量 S/A/B）。
+   * 开关状态在 S.redOnly（非持久化），默认态随级别走（B 开 / 其余关），
+   * 点击即时重绘：列表 + 级别计数 + 类别计数同步联动。 */
+  function redOnlyBtnHTML() {
+    const on = !!S.redOnly;
+    return `<button type="button" id="btnRedOnly" class="snr-red${on ? ' on' : ''}" aria-pressed="${on ? 'true' : 'false'}" title="${on ? '仅看平台标红稿（点击看全量）' : '当前看全量（点击仅看平台标红稿）'}">仅标红</button>`;
+  }
+  function bindRedOnlyBtn(box) {
+    const b = box && box.querySelector('#btnRedOnly');
+    if (b) b.onclick = toggleRedOnly;
+  }
+  function toggleRedOnly() {
+    S.redOnly = !S.redOnly;
+    S.limit = 60;
+    renderSNR();
+    renderGradeFilters();
+    renderTopicFilters();
+    renderFeed(false);
+    try { window.scrollTo(0, 0); } catch (err) {}
+  }
+
   function renderSNR() {
     const st = S.liveStats;
     const box = $('#snr');
@@ -2277,10 +2299,14 @@
        * 两者天然不等（同一件事被财联社/见闻/格隆汇重复报道会合并成一张卡），
        * 所以必须分别写清楚，否则用户会拿 78 和 63 对照，以为丢了 15 条。 */
       const inWinN = S.news.filter(n => n.level !== 'C' && passRed(n) && inWindow(n)).length;
-      box.innerHTML = `<b>${st.kept}</b> 条本轮通过 · 去重合并后 <b>${inWinN}</b> 条在库
-        · S ${st.s || 0} / A ${st.a || 0} / B ${st.b || 0}
-        · 丢弃 <b>${(100 - (st.snr || 0)).toFixed(1)}%</b>
-        <span class="snr-note">扫描 ${st.fetched} 条 · ${det.length ? okN + '/' + det.length : (st.sources || []).length} 源在线</span>`;
+      /* v830：第一行统计、第二行「扫描 N 条 · X/Y 源在线」左右两端对齐 + 右侧「仅标红」按钮
+       * （不新增独立行、不挤压上方级别/类别筛选栏）。 */
+      box.innerHTML = `<div class="snr-l1"><b>${st.kept}</b> 条本轮通过 · 去重合并后 <b>${inWinN}</b> 条在库`
+        + ` · S ${st.s || 0} / A ${st.a || 0} / B ${st.b || 0}`
+        + ` · 丢弃 <b>${(100 - (st.snr || 0)).toFixed(1)}%</b></div>`
+        + `<div class="snr-l2"><span class="snr-note">扫描 ${st.fetched} 条 · ${det.length ? okN + '/' + det.length : (st.sources || []).length} 源在线</span>`
+        + `${redOnlyBtnHTML()}</div>`;
+      bindRedOnlyBtn(box);
       return;
     }
     const live = S.news.filter(n => n.live === true).length;
@@ -2294,9 +2320,11 @@
     const note = S.refreshing ? '刷新中…'
       : S.flashState === 'connecting' ? '正在接入新闻源…'
       : S.flashState === 'live' ? '' : '快讯源当前未接入，保留上次抓到的内容';
-    box.innerHTML = live
-      ? `<b>${live}</b> 条在库${other ? ` · <b>${other}</b> 条示例/演示` : ''}${note ? ` <span class="snr-note${S.refreshing ? ' refreshing' : ''}">${note}</span>` : ''}`
-      : `<b>0</b> 条 · <span class="snr-note${S.refreshing ? ' refreshing' : ''}">${note || '未接入真实快讯源 · 本终端不提供任何伪造新闻兜底'}</span>`;
+    const left = live
+      ? `<span class="snr-l1-txt"><b>${live}</b> 条在库${other ? ` · <b>${other}</b> 条示例/演示` : ''}${note ? ` <span class="snr-note${S.refreshing ? ' refreshing' : ''}">${note}</span>` : ''}</span>`
+      : `<span class="snr-note${S.refreshing ? ' refreshing' : ''}"><b>0</b> 条 · ${note || '未接入真实快讯源 · 本终端不提供任何伪造新闻兜底'}</span>`;
+    box.innerHTML = `<div class="snr-l2">${left}${redOnlyBtnHTML()}</div>`;
+    bindRedOnlyBtn(box);
   }
 
   /* ---------------- 逐源状态 ----------------
@@ -5939,11 +5967,6 @@
           <button class="mini-btn" id="btnMockAnomaly">模拟</button></div>
         <div class="set-row"><div><b>后台防杀</b></div>
           <button class="mini-btn" id="btnBattery">去设置</button></div>
-      </div>
-
-      <div class="set-card">
-        <div class="set-row"><div><b>只跑平台标红</b></div>
-          <button class="sw ${S.redOnly ? 'on' : ''}" data-sw="red"><i></i></button></div>
       </div>
 
       <div class="set-card">
@@ -10588,7 +10611,11 @@
       if (!b) return;
       S.grade = b.dataset.g;
       S.limit = 60;              // 换档回到首屏 60 组
+      /* v830：切档默认态 —— B 档默认仅标红（压量到可读量级），重点/S/A/全部默认关闭
+       * （展示全量，避免规则捞出的重点被平台标红漏掉）；档内手动切换的临时态在此重置。 */
+      S.redOnly = gradeDefaultRedOnly(S.grade);
       store.set('mm_grade', S.grade);
+      renderSNR();               // 在库数随仅标红口径变化 + 按钮双态同步
       renderFeed(false);         // 换档是用户主动换视角 → 回顶部
       try { window.scrollTo(0, 0); } catch (err) {}
     };
@@ -11248,11 +11275,11 @@
       }
       const sw = e.target.closest('.sw');
       if (!sw) return;
-      const map = { sound: 'sound', toast: 'toastOn', modal: 'modalOn', vib: 'vibrate', red: 'redOnly', notify: 'notify', notifchart: 'notifChart' };
+      const map = { sound: 'sound', toast: 'toastOn', modal: 'modalOn', vib: 'vibrate', notify: 'notify', notifchart: 'notifChart' };
       const key = map[sw.dataset.sw];
       if (!key) return;
       S[key] = !S[key];
-      const SK = { vib: 'mm_vib', red: 'mm_redonly', notify: 'mm_notify', notifchart: 'mm_notif_chart' };
+      const SK = { vib: 'mm_vib', notify: 'mm_notify', notifchart: 'mm_notif_chart' };
       store.set(SK[sw.dataset.sw] || ('mm_' + sw.dataset.sw), S[key]);
       sw.classList.toggle('on', S[key]);
       /* v194：声音/震动开关变化时同步原生（渠道/铃声/震动的即时开关） */
@@ -11261,13 +11288,6 @@
           const np = w.NativePulse;
           if (np && typeof np.setNotifyPrefs === 'function') np.setNotifyPrefs(S.sound, S.vibrate);
         } catch (e) {}
-      }
-      /* 标红开关会改变列表口径，切完立刻重绘（否则要点一下刷新才生效） */
-      if (sw.dataset.sw === 'red') {
-        S.limit = 60;
-        renderFeed();
-        renderGradeFilters();
-        renderTopicFilters();
       }
     });
 
@@ -12899,6 +12919,10 @@
      * 用来确认「只跑标红」这一刀到底切掉了什么，不必翻 localStorage。 */
     window.__red = {
       passRed: passRed,
+      /* v830：仅标红快捷开关自检句柄（默认态 / 重绘 / 模拟点击） */
+      gradeDefaults: gradeDefaultRedOnly,
+      toggle: toggleRedOnly,
+      render: renderSNR,
       stat: () => {
         const since = Date.now() - 24 * 3600 * 1000;
         const all = S.news.filter(n => n.ts >= since);
