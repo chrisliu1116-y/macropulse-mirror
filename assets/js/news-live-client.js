@@ -1109,6 +1109,21 @@
 
   // 表态 vs 行动 —— 地缘类只有「真的动手了」才算 S
   const RHETORIC = /强硬表态|表态|警告|威胁|谴责|批评|呼吁|敦促|扬言|称将|否认|回应|声称|指责/;
+  /* v111【桶C·台账 #124】地缘「开战」词的非军事修辞守门（S_RE 地缘分支既有 B 回退条件共用）：
+   * ① 引号包裹的比喻性开战词（“全面开战”/「宣战」等，社论/口号/商业竞争修辞）；
+   * ② 国内劳资/商业/舆论非军事语境（工会/罢工/价格战/商战/舆论战）；
+   * ③ 纯口号表态动词（誓言/发誓）。
+   * 真·主权国家宣战（正式宣战/进入战争状态…，无引号、无民事语境）不受影响。 */
+  const S_GEO_QUOTED_WAR = /[“"「『][^”"」』]{0,6}(?:全面开战|全面战争|开战|宣战)[”"」』]/;
+  const S_GEO_CIVIL_CTX = /工会|罢工|价格战|商战|舆论战/;
+  const S_GEO_SLOGAN = /誓言|发誓/;
+  /* 未加引号的正式主权战争信号：民事语境/口号词只是同题顺带提及时，不得据②③降档 */
+  const S_GEO_FORMAL_WAR = /正式宣战|宣布开战|正式开战|进入战争状态|全国总动员|全面战争/;
+  function _geoWarRhetoric(head) {
+    if (S_GEO_QUOTED_WAR.test(head)) return true;
+    if (!(S_GEO_CIVIL_CTX.test(head) || S_GEO_SLOGAN.test(head))) return false;
+    return !S_GEO_FORMAL_WAR.test(head);
+  }
   const HARD_ACT = /空袭|导弹袭击|击落|爆炸|入侵|地面进攻|越境|扣押|击毙|总动员|正式开战|宣布开战|袭击|打击/;
   /* 真实施暴动词（不含「袭击/打击」这类既可作威胁也可作事实的词）——
    * 用来区分「已经动手」和「再动手就会有后果」的嘴炮。 */
@@ -3471,7 +3486,7 @@
         if (SPEECH_LIKE.test(head) || HOPE_SPEECH.test(head)) return ['B', c];
         return asA(c, head, text);
       }
-      if (c === '地缘' && RHETORIC.test(head) && !/\d/.test(head)) return ['B', c];
+      if (c === '地缘' && ((RHETORIC.test(head) && !/\d/.test(head)) || _geoWarRhetoric(head))) return ['B', c];
       if (c === '地缘' && ROUTINE_REPORT.test(head) && !/首次|史无前例|最大规模|史上/.test(head)) return ['B', c];
       if (c === '地缘' && LOCAL_SKIRMISH.test(head) && !STRATEGIC_SCALE.test(head)) return ['B', c];
       if (c === '地缘' && ROUTINE_CLAIM.test(head) && !STRATEGIC_SCALE.test(head)) return ['B', c];
@@ -3630,7 +3645,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 110;
+  const GRADE_VER = 111;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
