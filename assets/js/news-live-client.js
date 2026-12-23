@@ -76,6 +76,7 @@
     AMT_HOLDER_B: 1,        // 金额 → B 留档（亿元）
     AMT_HOLDER_A: 100,      // 交易额 → A（亿元）
     AMT_DEAL_A: 100,        // 并购对价 → A 链（亿元）
+    AMT_USD_ORDER_A: 100,   // 核心科技/AI 龙头 芯片/算力 超大额采购/订单 → A（亿美元）
     // ⑤ 社融与预期偏差（亿元）
     AMT_SOCIAL_DEV: 5000,
     // ⑥ 原油绝对价位（美元）
@@ -101,7 +102,7 @@
     AI_LEADER: 'OpenAI|Anthropic|xAI|Grok|DeepSeek|英伟达|NVIDIA|台积电|ASML|博通|CoreWeave|Perplexity|Mistral|Scale\\s*AI|月之暗面|智谱|MiniMax',
     TOP_CB: '鲍威尔|拉加德|植田和男|贝利|潘功胜|美联储主席|欧洲央行行长|日本央行行长|英国央行行长|中国人民银行行长',
     TOP4_CB: '美联储|FOMC|鲍威尔|欧洲央行|拉加德|日本央行|植田和男|英国央行|贝利|中国人民银行|中国央行|潘功胜',
-    US_MEGA: '英伟达|NVIDIA|NVDA|高通|Qualcomm|QCOM|苹果|Apple|AAPL|微软|Microsoft|MSFT|谷歌|Alphabet|GOOGL|亚马逊|Amazon|AMZN|Meta|脸书|特斯拉|Tesla|TSLA|台积电|TSMC|AMD|超威|英特尔|Intel|博通|Broadcom|美光|Micron|阿斯麦|ASML|三星电子|奈飞|Netflix|甲骨文|Oracle|Anthropic|Palantir|超微电脑|戴尔|思科|德州仪器|应用材料|拉姆研究|科磊|Cloudflare',
+    US_MEGA: '英伟达|NVIDIA|NVDA|高通|Qualcomm|QCOM|苹果|Apple|AAPL|微软|Microsoft|MSFT|谷歌|Alphabet|GOOGL|亚马逊|Amazon|AMZN|Meta|脸书|特斯拉|Tesla|TSLA|SpaceX|台积电|TSMC|AMD|超威|英特尔|Intel|博通|Broadcom|美光|Micron|阿斯麦|ASML|三星电子|奈飞|Netflix|甲骨文|Oracle|Anthropic|Palantir|超微电脑|戴尔|思科|德州仪器|应用材料|拉姆研究|科磊|Cloudflare',
     A_LEADER: '贵州茅台|宁德时代|比亚迪|中芯国际|寒武纪|东方财富|中国平安|招商银行|工商银行|建设银行|农业银行|中国银行|中国移动|长江电力|五粮液|美的集团|隆基绿能|中信证券|紫金矿业|洛阳钼业|北方稀土|中际旭创|工业富联|海光信息|立讯精密|万科|腾讯|阿里巴巴|美团|小米|京东|网易|百度|汇丰|友邦',
     /* v103：A_LEADER 里的港股上市龙头（用于 0.25-v2 ④ 分类为「港股」而非「A股」）。 */
     HK_LEADER: '腾讯|阿里巴巴|美团|小米|京东|网易|汇丰|友邦',
@@ -516,6 +517,10 @@
       if (MACRO_SUBJECT.test(subj)) return false;                   // 美联储 / 财政部 / 证监会
       if (isGeoSubj(subj) || isGeoName(subj) || isGeoRole(subj)) return false;   // 国家 / 城市 / 议会 / 总统府
       if (WALL_STR.test(subj)) return false;                        // 高盛 / 中金：机构观点
+      /* v113【桶C·台账 #126】媒体/电头类前缀（「报道：」「美媒：」「外媒：」「据悉：」…）不是公司主体：
+       * 旧逻辑把任意 ≤12 字的冒号前缀都当「具体公司」→ 「报道：某公司…」被当公司新闻压 C。 */
+      const NEWS_ATTRIB = /^(?:报道|快讯|速递|消息|资讯|综合|媒体|外媒|美媒|英媒|日媒|韩媒|俄媒|德媒|法媒|官媒|记者|获悉|据悉|据报|知情人士|传闻|网传|爆料|独家|最新|重磅|突发|公告)/;
+      if (NEWS_ATTRIB.test(subj) || /报道$/.test(subj)) return false;
       if (subj.length <= 12) return true;                           // 剩下的短主体＝具体公司
     }
 
@@ -1926,6 +1931,35 @@
     if (/公募基金费率|费率改革/.test(t)) return true;
     if (/保险资金/.test(t) && /权益|投资比例/.test(t)) return true;
 
+    /* ---- v113【桶A/B-C·台账 #126】核心白名单科技/AI 龙头 · 超大额芯片/算力采购/订单 → A ----
+     * 背景：白名单科技巨头向芯片/算力龙头「百亿美元级采购/锁定订单」，原被 B_RE[8]
+     * 「芯片龙头→市场行情」或 1.38「龙头公司动作→B」截胡（原 B/C）。
+     * 通用边界（非个案词）：
+     *   ① 核心白名单双巨头（芯片/半导体龙头 SEMI_MEMORY_GIANTS + 另一白名单科技/AI 龙头（US_MEGA/AI_LEADER/…））
+     *      + 采购/供货/订单语义 + 量级（≥ AMT_USD_ORDER_A 亿美元 或 巨额/超大额/大单/供货协议等）
+     *      → A（报道/美媒/据悉等转述同为商业情报，具备即时定价冲击，不按普通传闻降 B）；
+     *   ② 单个白名单龙头 + 芯片/算力/GPU 语义 + 采购/订单语义 + 明确 ≥ AMT_USD_ORDER_A 亿美元 → A。
+     * 防泛滥：非白名单普通公司无金额「巨额订单」、小额采购（<100 亿美元）不命中，仍走原 B/C 通道。 */
+    {
+      const _supplierHit = SEMI_MEMORY_GIANTS.test(t);
+      let _otherLeadHit = false;
+      if (_supplierHit) {
+        const _rest = t.replace(new RegExp(SEMI_MEMORY_GIANTS.source, 'g'), ' ');
+        const _buyerRe = new RegExp('(?:' + [ENTITIES.US_MEGA, ENTITIES.AI_LEADER, ENTITIES.A_LEADER,
+          ENTITIES.GLOBAL_LEADER, ENTITIES.CRO_SEMI6].join('|') + ')');
+        _otherLeadHit = _buyerRe.test(_rest);
+      }
+      const _hasLeader = ENTITY_RE.US_MEGA.test(t) || ENTITY_RE.AI_LEADER.test(t)
+        || ENTITY_RE.ALL_LEADERS.test(t) || SEMI_MEMORY_GIANTS.test(t);
+      const _ordCtx = /(?:采购|订购|订单|供货|供应|锁定.{0,10}订单|长约|长单)/.test(t);
+      const _aiChain = /芯片|半导体|算力|GPU|AI|数据中心|HBM|处理器|晶圆|存储/.test(t);
+      const _bigWords = /巨额|超大额|大单|供货协议|供应协议|长期供货|长期供应/.test(t);
+      const _usdYi = _usdOrderAmount(t);
+      if (_supplierHit && _otherLeadHit && _ordCtx
+        && (_usdYi >= THRESHOLDS.AMT_USD_ORDER_A || _bigWords)) return true;
+      if (_hasLeader && _ordCtx && _aiChain && _usdYi >= THRESHOLDS.AMT_USD_ORDER_A) return true;
+    }
+
     return false;
   }
 
@@ -1958,6 +1992,26 @@
       if (u === '万亿') v *= 10000;
       else if (u === '万') v /= 10000;
       else if (!u) v /= 1e8;
+      if (v > mx) mx = v;
+    }
+    return mx;
+  }
+
+  /** v113：标题里的美元金额（单位：亿美元）——用于「核心科技/AI 龙头超大额采购/订单」门槛。
+   *  认「N亿美元」「千亿美元」「万亿美元」等通用金额写法，不认个案数字。 */
+  function _usdOrderAmount(head) {
+    const s0 = String(head || '');
+    let mx = 0, m;
+    const re = /(\d+(?:\.\d+)?)\s*(万亿|千亿|百亿|亿)\s*美元|(万亿|千亿|百亿)\s*美元/g;
+    while ((m = re.exec(s0))) {
+      let v;
+      if (m[1] != null) {
+        v = parseFloat(m[1]);
+        const u = m[2];
+        if (u === '万亿') v *= 10000; else if (u === '千亿') v *= 1000; else if (u === '百亿') v *= 100;
+      } else {
+        v = m[3] === '万亿' ? 10000 : m[3] === '千亿' ? 1000 : 100;
+      }
       if (v > mx) mx = v;
     }
     return mx;
@@ -3649,7 +3703,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 112;
+  const GRADE_VER = 113;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
