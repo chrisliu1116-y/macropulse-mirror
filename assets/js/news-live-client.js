@@ -1276,7 +1276,10 @@
    * 小国数据闸漏过 → 一路进 A。补上通胀口径后走 ① 小国常规数据 → C。 */
   const CRO_MACRO_DATA = /GDP|国内生产总值|CPI|核心CPI|消费者物价|PPI|核心PPI|生产者物价|通胀|通胀率|核心通胀|零售销售|零售额|工业产出|工业生产|贸易帐|进出口|外贸|失业率|PMI|采购经理|消费者信心|房价|经常帐|货币供应|M2|社会融资|GDP增长|利率决议|维持利率|基准利率|加息|降息|政策利率/;
   /* ② 零售终端与民生价格：下游消费快讯，不是大宗定价基准 */
-  const CRO_RETAIL_CHAIN = /金饰|饰品|首饰|克价|水贝|周大福|老凤祥|周生生|六福|成品油|加油站|生猪|仔猪|蔬菜|粮油|鸡蛋|飞天|散瓶|批价|终端价|门店价|专柜价/;
+  /* v118【桶C·台账 #131】补旅游/出行消费票务语义（机票/酒店/门票预订与折扣价），
+   * 属终端消费快讯不是宏观定价基准；既有排除词（财报/业绩/净利/营收/并购/重组等）
+   * 仍保护航空/文旅龙头财报与并购不被误清。 */
+  const CRO_RETAIL_CHAIN = /金饰|饰品|首饰|克价|水贝|周大福|老凤祥|周生生|六福|成品油|加油站|生猪|仔猪|蔬菜|粮油|鸡蛋|飞天|散瓶|批价|终端价|门店价|专柜价|机票预订|机票价格|折扣机票|\d(?:\.\d+)?折机票|酒店预订量|酒店价格|景区门票|门票预订/;
   /* ③ 边缘非支柱板块：影视院线、旅游餐饮、养殖环保、预制菜等 */
   const CRO_EDGE_SECTOR = /影视|院线|电影|票房|短剧|微短剧|旅游|景区|酒店|餐饮|生态环保|水产|养殖|纺织|服装|预制菜|游戏版号|版号下发|综艺|演唱会|漫剧/;
   /* 体育 / 娱乐 —— 对组合零定价权。
@@ -1430,7 +1433,7 @@
     const V94_IS_FLUFF_WRAP = /(?:ETF.{0,8}(?:盘中涨|领涨|永赢|华富)|熊猫债年内发行|每日市场观察|今夜看点|关注.{0,6}看点|利率决议关注点|历史数据却站在多头|终将再创新高|持股信心动摇|捏着鼻子|暂不就.{0,12}(?:置评|发表评论))/;
     if (!V94_A_SHIELD.test(t) || V94_IS_FLUFF_WRAP.test(t)) {
       // C3 非财经民生/自然灾害/非核心地区安全事故/民调/宣传口水
-      if (/(?:\d+(?:\.\d+)?级地震|地质调查局|呼吸综合征|两岁生日|珍贵合影|小孙女|雕像|矿泉水|炸药(?:制造)?厂.{0,12}爆炸|(?:塞尔维亚|贝尔格莱德|波黑|阿尔巴尼亚|保加利亚|斯洛伐克).{0,24}(?:爆炸|国防工业工厂)|(?:爆炸|国防工业工厂).{0,24}(?:塞尔维亚|贝尔格莱德)|体育和文化活动.{0,8}限制|欺骗性招募|藏身.{0,8}酒店|土崩瓦解|垮台.{0,14}前奏|民调显示|民调[：:]|支持率(?:跌至|接近最低)|负面看法)/.test(t)) {
+      if (/(?:\d+(?:\.\d+)?级地震|日薪|时薪(?:过万|上千|超?千元|超?万元)|月薪(?:过万|上万|破万|超?万|超?[万千百]元)|年薪(?:百万|超?百万)|地质调查局|呼吸综合征|两岁生日|珍贵合影|小孙女|雕像|矿泉水|炸药(?:制造)?厂.{0,12}爆炸|(?:塞尔维亚|贝尔格莱德|波黑|阿尔巴尼亚|保加利亚|斯洛伐克).{0,24}(?:爆炸|国防工业工厂)|(?:爆炸|国防工业工厂).{0,24}(?:塞尔维亚|贝尔格莱德)|体育和文化活动.{0,8}限制|欺骗性招募|藏身.{0,8}酒店|土崩瓦解|垮台.{0,14}前奏|民调显示|民调[：:]|支持率(?:跌至|接近最低)|负面看法)/.test(t)) {
         _mark('croVeto#14-c3', 'croVeto');
         return VCAT['无实质内容'];
       }
@@ -2565,9 +2568,11 @@
        * 大投行署名观点走 TOP_TIER_BANKS 分支直接判 B/投行观点，不经此路，不受影响。 */
       '观点分析'
     ]),
-    REDEEMABLE: Object.freeze([
-      '行情播报', '公司事项', '公司动作', '日程预告', '杂讯'
-    ])
+    /* v118【台账 #131】平台标红半解耦：彻底取消「已判 C 再被标红捞回 B」。
+     * 原 REDEEMABLE（行情播报/公司事项/公司动作/日程预告/杂讯）可被 gradeCore ④ 抬 B，
+     * 导致规则明确判 C 的普通个股公告/社会民生稿靠平台标红重新进流。现清空本表，
+     * 抬级通道已从 gradeCore 移除；_gradeCatAudit() 仍可正常通过（redeemable=0）。 */
+    REDEEMABLE: Object.freeze([])
   });
   const VETO_CATS = new RegExp('^(?:' + C_CAT_REGISTRY.VETO.join('|') + ')$');
   const REDEEMABLE_CATS = new RegExp('^(?:' + C_CAT_REGISTRY.REDEEMABLE.join('|') + ')$');
@@ -2643,12 +2648,8 @@
     if (r[0] === 'C' && subscribed && (!VETO_CATS.test(r[1] || '') || r[1] === '观点分析')) r = ['B', r[1]];
     /* ③ 川普讲话一律归政治事件 */
     if (subscribed && /川普/.test(s)) r = [r[0], '政治事件'];
-    /* ④ v103 平台标红兜底（仅允许白名单可捞回 C 分类抬 B） */
-    if (important && r[0] === 'C' && REDEEMABLE_CATS.test(r[1] || '')
-      && !VETO_CATS.test(r[1] || '')
-      && !COLUMN_ROUNDUP.test(t)) {
-      return ['B', r[1] === '行情播报' ? '重要快讯' : (r[1] || '重要快讯')];
-    }
+    /* ④ v118【台账 #131】已删除平台标红捞回：凡被规则明确判 C 的新闻，无论平台是否标红，
+     * 一律保持 C（不再有 important && C && REDEEMABLE_CATS → B 的抬级出口）。 */
     return r;
   }
 
@@ -3617,15 +3618,9 @@
       if (r.test(scope)) { _mark('B_RE[' + _bi + ']', 'B_RE'); return ['B', cat]; }
     }
 
-    // 6) 数据源标红兜底
+    // 6) 数据源标红兜底（v118【台账 #131】：未知题材统一封顶 B/重要快讯，移除原 MACRO_SIG/BIG_SCALE 升 A 通道）
     if (important) {
       if (COLUMN_ROUNDUP.test(head)) return ['B', '栏目汇总'];
-      if (isOpinion || trumpDaily || speech || instCall || instForecast || expertForecast || routineData || FUND_FLOW.test(head) || FIRM_EARNINGS.test(head) || QUESTION_HEAD.test(head)) return ['B', '重要快讯'];
-      if (FIRM_PRODUCT.test(head) || MARKET_DATA.test(head) || HOPE_SPEECH.test(head)) return ['B', '重要快讯'];
-      if (RETAIL_PRICE.test(head) || SECTOR_MOVE.test(head) || INDEX_CLOSE.test(head) || RATE_QUOTE.test(head)) return ['B', '重要快讯'];
-      const hasLanding = tagAssets(head, brief).length || geoAssets(head).length || tagCN(head, brief, stocks, '').length;
-      if (!hasLanding) return ['B', '重要快讯'];
-      if (MACRO_SIG.test(head) || BIG_SCALE.test(head)) return asA('重要快讯', head, text);
       return ['B', '重要快讯'];
     }
 
@@ -3719,7 +3714,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 117;
+  const GRADE_VER = 118;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
