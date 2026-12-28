@@ -204,7 +204,16 @@
         mem.push(o);
         added++;
       }
-      if (added || upgraded) {
+      /* v128【同冲突动态脱敏闸】入池/合并层统一过一遍：A·地缘军事打击类按 conflictKey
+       * 统计 24h 滚动窗口，前 2 条保持 A，第 3 条起且无重大升级信号 → 动态降 B（地缘）。
+       * 放在池层而非 gradeCore 纯函数内，保证分级单测与黄金基准确定性不受影响。 */
+      var desensN = 0;
+      try {
+        if (w.LiveNews && typeof w.LiveNews.applyConflictDesens === 'function') {
+          desensN = w.LiveNews.applyConflictDesens(mem) || 0;
+        }
+      } catch (eD) {}
+      if (added || upgraded || desensN) {
         sortDesc(mem);
         prune(KEEP_H);                   // 抓回来的旧闻（部分源会给几天前的条目）同样只留 72 小时
         trimCap();

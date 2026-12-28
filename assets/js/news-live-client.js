@@ -264,7 +264,7 @@
     ['(空袭|袭击|遭袭|遇袭|被袭|打击|击落|入侵|导弹|无人机|爆炸|交火|冲突升级|炮击|空战).{0,24}' +
      '(中东|红海|以色列|伊朗|乌克兰|俄|台海|朝鲜|南海|也门|沙特|胡塞|叙利亚|黎巴嫩|加沙|伊拉克|波斯湾)|' +
      '(中东|红海|以色列|伊朗|也门|沙特|胡塞|叙利亚|加沙|黎巴嫩|俄|乌克兰).{0,24}(空袭|袭击|遭袭|遇袭|被袭|打击|击落|炮击|爆炸|交火|冲突)|' +
-     '(发动|实施|展开)(?![^，。；]{0,8}(网络|黑客|钓鱼|勒索|DDoS|舆论|信息)).{0,8}(攻击|打击|军事行动)|' +
+     '(发动|实施|展开)(?![^，。；]{0,8}(网络|黑客|钓鱼|勒索|DDoS|舆论|信息)).{0,8}(攻击|打击|军事行动|空袭|轰炸)|' +
      '恐怖袭击|恐袭|自杀式.{0,4}(爆炸|袭击)|政变|戒严|全国紧急状态|撤侨|使馆.{0,4}关闭|' +
      '油轮.{0,8}(遇袭|遭袭|被袭|扣押|被劫|爆炸|起火|失火|触雷|击沉)|' +
      '(袭击|扣押|击沉|拦截|触雷|起火).{0,8}油轮|' +
@@ -1196,6 +1196,21 @@
   const STRATEGIC_SCALE = /大规模|全面|战略|首都|海峡|油田|炼厂|炼油厂|炼化|油库|输油|港口|核电站|油轮|跨过|越境/;
   /* 例行战报口径：「俄称继续打击…」「乌称再次击退…」 */
   const ROUTINE_CLAIM = /(称|表示|宣布).{0,10}(继续|持续|再次|多次|又一次).{0,10}(打击|袭击|击退|进攻|空袭)/;
+  /* v128【桶C·大国实质军事打击】通用语义类（不硬编码任何具体国家/行动代号）：
+   * ① 主体＝国家级军队/国防指挥机构（军方/军队/美军/国防部/司令部/北约/联军/自卫队等）；
+   * ② 已落地动作：发动/实施/展开/发起 + 精准打击/军事打击/空袭/轰炸/军事行动/导弹打击，
+   *    或主语直接空袭/轰炸/精准打击 + 设施目标；
+   * ③ 排除条件假设/口头威胁/未落地计划（如果/将招致/威胁/警告/计划/准备/考虑等）；
+   * ④ 排除常态化脱敏战区（俄乌、胡塞/也门/加沙/黎巴嫩代理人、美伊常态摩擦）与日常战报词（继续/持续/再次/例行）。
+   * 用途：川普通道不再截胡 → 放行地缘主链；aCap / croPillar 地缘支柱放行判 A（地缘）。 */
+  const BIG_STRIKE_MOVE = /(?:美军|美国军方|美国军队|五角大楼|国防部|司令部|军方|军队|北约|联军|自卫队|解放军)[^，。；]{0,20}(?:发动|实施|展开|发起|进行|执行)[^，。；]{0,8}(?:精准打击|军事打击|空袭|轰炸|军事行动|导弹打击|空袭行动|打击行动)|(?:美军|美国军方|美国军队|五角大楼|国防部|司令部|军方|军队|北约|联军|自卫队|解放军)[^，。；]{0,10}(?:空袭|轰炸|精准打击|军事打击|军事行动)[^，。；]{0,14}(?:军事设施|基地|目标|境内|本土|领土|雷达站|机场|港口|指挥部|设施|武装|阵地)/;
+  const BIG_STRIKE_HYP = /如果|若|倘若|假如|一旦|除非|将会|将招致|将面临|将遭受|威胁|警告|扬言|可能|或将|计划|准备|拟|考虑|暂缓|不会|尚未|未能|未实施|是否|能否/;
+  const BIG_STRIKE_ROUTINE = /继续|持续|再次|多次|例行|又一次|每日|日常/;
+  const BIG_STRIKE_WARZONE = /胡塞|也门|加沙|黎巴嫩|真主党|哈马斯|叙利亚|伊拉克|伊朗|霍尔木兹|波斯湾|俄乌|乌克兰|俄罗斯|俄军|乌军|普京|基辅|莫斯科|顿巴斯|克里米亚/;
+  function _isBigMilStrike(h) {
+    const t = String(h || '');
+    return BIG_STRIKE_MOVE.test(t) && !BIG_STRIKE_HYP.test(t) && !BIG_STRIKE_ROUTINE.test(t) && !BIG_STRIKE_WARZONE.test(t);
+  }
   /* 机构资金流 / 配置动作：「加仓医药减仓科技硬件」是调仓报告，不是事件 */
   const FUND_FLOW = /机构.{0,10}(加仓|减仓|调仓|挖掘|看好|看空|布局|配置|仓位)|(公募|私募|基金|券商|北向|南向).{0,10}(加仓|减仓|调仓|仓位|净买入|净卖出)/;
   /* 个股业绩 / 回购 / 增持 / 分红：个股新闻，不是宏观黑天鹅 */
@@ -1915,6 +1930,10 @@
         || /油价.{0,6}(暴涨|飙升|大涨|跳涨)/.test(t))
       && !SPECULATION.test(t) && !/尚不清楚|评估仍在进行/.test(t)) return true;
 
+    /* v128【桶C·台账 #141】支柱 3 地缘：非常态化战区的大国实质军事打击（已落地）→ 放行 A（地缘）。
+     * 全面开战/宣战/封锁/核/政权更迭仍先由 S_PAT 判 S；常态战区/威胁/日常战报不进此分支。 */
+    if (cat === '地缘' && _isBigMilStrike(t)) return true;
+
     /* ---- 支柱 3 扩展：关键航道仅实质断航/封锁/复航或连带油价异动进 A/S，单船袭扰一律压 B ---- */
     if (/(红海|霍尔木兹|苏伊士|曼德海峡|巴拿马|波斯湾)/.test(t)
       && /(商船|油轮|货轮|船只|航运|船运)/.test(t)
@@ -2149,7 +2168,10 @@
       && !STRATEGIC_SCALE.test(head)
       /* v65：主权国家间真实施暴保 A（战略级白名单外的战术动作封顶 A）；
        * 但核设施袭击仍按既有反回归口径 B。 */
-      && !(STATE_WAR.test(head) && HARD_REAL.test(head) && !/核设施/.test(head))) {
+      && !(STATE_WAR.test(head) && HARD_REAL.test(head) && !/核设施/.test(head))
+      /* v128【桶C·台账 #141】非常态化战区的大国已落地实质军事打击（精准打击/空袭/轰炸/军事行动）
+       * 不再被常规战况闸压 B；俄乌/胡塞也门/美伊常态摩擦与日常战报词已在 _isBigMilStrike 排除。 */
+      && !_isBigMilStrike(head)) {
       return true;
     }
     // ② 政治程序与预期：还没落地的表决/程序
@@ -2875,6 +2897,7 @@
           && !NEG_MIL.test(head)
           && /(伊朗|格什姆|霍尔木兹|波斯湾|中东|以色列|美军|叙利亚|黎巴嫩|也门|胡塞)/.test(head)
           && !WAR_ESCALATE.test(head)
+          && !_isBigMilStrike(head)
           && !/(核设施|核电站|宣战|战争状态|全面战争|政权更迭)/.test(head)) {
           _mark('0.12-3', 'aCap');
           return ['B', '地缘'];
@@ -2905,7 +2928,7 @@
       /* ⑥ v94：常态化美伊/胡塞打击言论与小型摩擦压 B（除非全面战争/核升级） */
       if (/(特朗普|美方|美国)/.test(head) && /伊朗|中东|胡塞|委内瑞拉|墨西哥|朝鲜/.test(head)
         && /(打击|空袭|轰炸|军事行动|出兵|袭击)/.test(head)
-        && !WAR_ESCALATE.test(head) && !NEG_MIL.test(head)) {
+        && !WAR_ESCALATE.test(head) && !NEG_MIL.test(head) && !_isBigMilStrike(head)) {
         _mark('0.12-6', 'aCap');
         return ['B', '政治事件'];
       }
@@ -3129,7 +3152,10 @@
         if (NEGATIVE_STANCE.test(head) || /回应.{0,10}威胁|完全信任/.test(head)) return ['B', '政治事件'];
         return ['A', '政治事件'];
       }
-      return ['B', '政治事件'];
+      /* v128【桶C·台账 #141】川普通道不再截胡「大国军方已落地实质军事打击」：
+       * 标题虽含总统名，但实质内容是国家级军队已发动精准打击/空袭/军事行动 → 不在此判 B/政治事件，
+       * 放行给后续 S_RE/A_RE 地缘主链（条件式口头威胁/假设句仍留本通道判 B/政治事件）。 */
+      if (!_isBigMilStrike(head)) return ['B', '政治事件'];
     }
 
     /* 0.14) 预告式讲话：五大央行一把手留 B，其余官员出清 C */
@@ -3764,7 +3790,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 127;
+  const GRADE_VER = 128;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -7916,6 +7942,85 @@
     return txt;
   }
 
+  /* ================= v128 同冲突动态脱敏闸（池/入池层，不改 gradeCore 纯函数） =================
+   * 背景：任何新爆发冲突（如大国对某国发动打击）一旦演变为长期战事，同一冲突每天会涌入
+   * 十几条 A 级战术打击稿，持续触发 A 级重点与推送。静态分级规则只判「这一条是不是大事」，
+   * 无法区分「同一冲突的第 1 条」和「第 12 条」，故放在本地快讯池入池/合并层做动态配额：
+   *   ① conflictKey：对「A 级·地缘·军事打击类」标题提取核心目标/冲突实体，复用既有
+   *      国家/地区词表（GEO_SET / GEO_NAME_SET / DEDUP_GEO / GEO_CITIES 并集，零硬编码国名）；
+   *   ② 同一 conflictKey 在 24 小时滚动窗口内：前 2 条实质军事打击保持 A；
+   *      第 3 条起若不含重大升级信号（CONFLICT_ESCALATE）→ 动态脱敏降为 B（地缘），不再进 A 重点；
+   *   ③ 一旦带重大升级信号（全面开战/宣战/封锁/核/航母/使馆/首都/油价暴涨/地面进攻/政权等）
+   *      不受配额限制，保持 A/S（S 由静态 S_PAT 严选，本闸只动 A→B）。
+   * 纯函数式、按 ts 升序确定性计算，幂等（已降 B 的条目不再参与 A 配额）；不在 gradeCore 内。 */
+  const CONFLICT_ESCALATE = /全面开战|宣战|封锁|核|航母|使馆|首都|油价.{0,6}(暴涨|飙升|大涨)|地面进攻|政权/;
+  const CONFLICT_STRIKE_RE = /空袭|轰炸|精准打击|军事打击|军事行动|导弹(?:袭击|打击|攻击)|火箭弹|炮击|袭击|打击|交火|击落|地面进攻|无人机(?:袭击|攻击|空袭)?/;
+  const CONFLICT_QUOTA = 2;
+  const CONFLICT_WIN_MS = 24 * 3600 * 1000;
+  const CONFLICT_ENTITY_POOL = (function () {
+    const skip = new Set(['川普', '拜登', '普京', '特朗普', '泽连斯基',
+      '白宫', '国会', '参议院', '众议院', '五角大楼', '克里姆林宫', '唐宁街',
+      '联合国', '欧盟委员会', '欧洲议会']);
+    const set = new Set();
+    [GEO_SET, GEO_NAME_SET, DEDUP_GEO, GEO_CITIES].forEach(arr => {
+      arr.forEach(x => { if (x && String(x).length >= 2 && !skip.has(x)) set.add(x); });
+    });
+    return Array.from(set).sort((a, b) => b.length - a.length);
+  })();
+  function conflictKeyOf(title) {
+    const t = String(title || '');
+    if (!t) return '';
+    const pick = (seg) => {
+      if (!seg) return '';
+      for (const name of CONFLICT_ENTITY_POOL) if (seg.indexOf(name) >= 0) return name.replace(/武装$/, '');
+      return '';
+    };
+    /* 优先取介词/动作引导的核心目标（「对X发动…」「空袭X…」），避免把行为主体国当冲突键 */
+    const tm = t.match(/(?:对|向|针对|空袭|轰炸|打击|袭击)(?:了)?([^，。；：:]{1,14})/);
+    if (tm) {
+      const k = pick(tm[1]);
+      if (k) return k;
+    }
+    const hits = [];
+    CONFLICT_ENTITY_POOL.forEach(name => { const i = t.indexOf(name); if (i >= 0) hits.push({ name, i }); });
+    if (!hits.length) return '';
+    hits.sort((a, b) => a.i - b.i);
+    if (hits.length > 1 && hits[0].i === 0) return hits[1].name.replace(/武装$/, '');
+    return hits[0].name.replace(/武装$/, '');
+  }
+  /** 池/入池层动态脱敏：就地修改 items（A→B），返回被降级条数。 */
+  function applyConflictDesens(items) {
+    if (!Array.isArray(items) || !items.length) return 0;
+    const cands = [];
+    for (const it of items) {
+      if (!it || !it.title) continue;
+      if (String(it.level || '').toUpperCase() !== 'A') continue;
+      if (String(it.cat || '') !== '地缘') continue;
+      if (!CONFLICT_STRIKE_RE.test(it.title)) continue;
+      cands.push(it);
+    }
+    cands.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0) || String(a.id || '').localeCompare(String(b.id || '')));
+    const keyTs = new Map();
+    let n = 0;
+    for (const it of cands) {
+      const key = conflictKeyOf(it.title);
+      if (!key) continue;
+      it.conflictKey = key;
+      const ts = Number(it.ts) || 0;
+      const arr = (keyTs.get(key) || []).filter(x => ts - x <= CONFLICT_WIN_MS);
+      arr.push(ts);
+      keyTs.set(key, arr);
+      if (arr.length <= CONFLICT_QUOTA) continue;            // 窗口内前 2 条保持 A
+      if (CONFLICT_ESCALATE.test(String(it.title))) continue; // 重大升级信号破闸
+      if (it.fixed || it.aiLocked) continue;                  // 人工改判 / AI 锁不动
+      it.level = 'B';
+      it.cat = '地缘';
+      it.desens = true;
+      n++;
+    }
+    return n;
+  }
+
   w.LiveNews = {
     collect: collect,
     proxyHealth: proxyHealth,   // 代理通道健康度（设置页展示 / 排查用）
@@ -7937,6 +8042,8 @@
     _splitClaim: splitClaim,
     _dedupSlots: dedupSlots,
     _grade: grade,
+    applyConflictDesens: applyConflictDesens,   // v128 同冲突动态脱敏闸（池/入池层调用）
+    _conflictKeyOf: conflictKeyOf,
     _gradeCore: gradeCore,      // P0-3：分级单一出口（调试/自检用）
     _explain: explain,           // P2-A：决策追溯 { level, cat, ruleId, stage }
     _catAudit: _gradeCatAudit,   // P0-2：C 级分类登记表一致性自检

@@ -983,7 +983,22 @@
   var aiRunning = 0;               // 当前并发数(上限2)
   var AI_MAX_CONC = 2, AI_QUEUE_MAX = 4;
 
-  /** 分层捞取25条:①品种直接命中的cause ②全市场S/A非echo ③B级非echo补齐 */
+  /* v128【异动归因候选·宏观核心品种全局事件兜底】：
+   * 宏观核心品种（DXY/GOLD/US10Y/BRENT/WTI/SPX/NDX）的 LLM 候选池必须无条件包含时间窗内
+   * 全部 S/A 级「地缘 / 政治事件 / 宏观突发」全局事件——不能因为快讯是全局事件（noAsset=true、
+   * 未硬映射到具体品种代码）或只是 B 级而被 ①硬映射筛选 / ②S/A 配额挤出候选池。
+   * 语义因果判断交给 LLM（系统提示已允许一级宏观/地缘传导）。 */
+  var MACRO_CORE_KEYS = { DXY: 1, GOLD: 1, US10Y: 1, BRENT: 1, WTI: 1, SPX: 1, NDX: 1 };
+  function isMacroGlobalEvent(n) {
+    if (!n) return false;
+    var lv = String(n.level || '').toUpperCase();
+    if (lv !== 'S' && lv !== 'A') return false;
+    if (n.noAsset === true) return true;
+    var cat = String(n.cat || '');
+    return /地缘|政治事件|宏观|突发/.test(cat);
+  }
+  /** 分层捞取25条:①品种直接命中的cause ①-b宏观核心品种无条件纳入S/A地缘政治宏观突发全局事件
+   *  ②全市场S/A非echo ③B级非echo补齐 */
   function collectRawNews(key, withinMin, limit) {
     limit = limit || 25;
     var from = Date.now() - (withinMin || 25) * 60000;
@@ -994,6 +1009,10 @@
     function take(n) { if (n && !used[n.id || n.ts]) { used[n.id || n.ts] = 1; picked.push(n); } }
     // ① 品种直接命中的cause(用newsFor口径,含hk)
     newsFor(key, withinMin, ['cause']).forEach(take);
+    // ①-b 宏观核心品种：所有 S/A 级地缘/政治事件/宏观突发全局事件无条件进候选池
+    if (MACRO_CORE_KEYS[String(key || '').toUpperCase()]) {
+      pool.filter(isMacroGlobalEvent).forEach(take);
+    }
     // ② 全市场 S/A 级非echo
     pool.filter(n => n.level === 'S' || n.level === 'A').forEach(take);
     // ③ B级及其它非echo补齐
@@ -8732,6 +8751,7 @@
     /* 先把「已灌入的部分」落到 S.news —— 后面的处理即使出问题，
      * 首屏也绝不会是空的（这是「下拉后全屏空白」的最后一道兜底）。 */
     S.news = out;
+    try { desensPool(); } catch (eDs) {}
 
     /* v630【后台分片重算】pending 里的条目 gv 与当前口径不符，需要重算更正分级，
      * 但绝不能再同步 forEach 占死主线程。用 setTimeout 每片处理 N 条后让出主线程，
@@ -8930,12 +8950,24 @@
     return out.length;
   }
 
+  /** v128：同冲突动态脱敏闸（池/入池层）——同一冲突 24h 内第 3 条起常规战术打击 A→B。
+   * 纯分级 gradeCore 不动，只在入流/落池前对内存池做一次幂等动态配额降级。 */
+  function desensPool() {
+    try {
+      if (w.LiveNews && typeof w.LiveNews.applyConflictDesens === 'function') {
+        return w.LiveNews.applyConflictDesens(S.news) || 0;
+      }
+    } catch (e) {}
+    return 0;
+  }
+
   /** 把当前信息流回写进池子（pool 内部 5 秒合并一次落盘，配额不足自动降级） */
   function poolSync() {
     markTask('池子同步poolSync');
     const P = w.NewsPool;
     if (!P) return;
     try {
+      desensPool();
       P.prune(72);                 // 先清掉超过 3 天的
       P.merge(S.news.filter(n => n && !n.demo));
       /* v771【重开即见最新】pollFlash 拉回新快讯合并进内存后**立即同步落盘**——
@@ -8984,6 +9016,7 @@
         added++;
         if (_bi && _bi % 10 === 0) await new Promise(r => setTimeout(r, 0));
       }
+      desensPool();
       S.news.sort((a, b) => b.ts - a.ts);
       poolSync();
       if (added || merged) { renderFeed(); renderSNR(); renderSrcGrid(); }
@@ -9223,6 +9256,7 @@
         });
       }
     } catch (eHeal2) {}
+    desensPool();
     if (added || merged) renderFeed();
     _syncT('poll:merge', () => { poolSync(); });
     if (showStatus) { renderSNR(); renderSrcGrid(); }
