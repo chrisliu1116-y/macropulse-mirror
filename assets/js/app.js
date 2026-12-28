@@ -8630,7 +8630,10 @@
       level: (it.level || 'A').toUpperCase(),
       cat: it.cat || '快讯',
       // v452：云端KV池带来的 LLM 分级标记必须透传，否则 AI 角标丢失
-      aiGraded: it.aiGraded === true,
+      /* v132【LLM覆盖层抬级残留】LLM贴标停用（overlay.disabled）后，历史条目里的
+       * aiGraded 不得再透传/保留，否则旧 LLM 判的 A/政治事件 会被 merge 永久保留、
+       * 连 gv 升级重算都绕过去（本地规则已判 B，显示仍停在旧 LLM 覆盖的 A/其他分类）。 */
+      aiGraded: (it.aiGraded === true) && !!(w.__llmNewsOverlay && !w.__llmNewsOverlay.disabled),
       /* v478b：判级来源版本标记必须随条目透传+回写池子，否则重算后标记丢失，
        * 下次启动又被当成旧贴标反复重算。 */
       gradeSrc: it.gradeSrc || '',
@@ -8707,8 +8710,9 @@
        * 光改规则不改存量，用户永远看不到变化。 */
       /* v478b【清数据仍见旧S标】带 aiGraded 但无 gradeSrc 的条目 = 旧版LLM贴标，
        * 强制走本地v2.0重算并清掉 AI 角标，避免旧S级残留（统计显示S0但卡片显示S4的矛盾）。 */
-      const _staleAi = it.aiGraded === true && it.gradeSrc !== 'v477';
-      if (_staleAi) { it.aiGraded = false; it.level = undefined; }
+      const _aiLive = !!(w.__llmNewsOverlay && !w.__llmNewsOverlay.disabled);
+      const _staleAi = it.aiGraded === true && (it.gradeSrc !== 'v477' || !_aiLive);
+      if (_staleAi) { it.aiGraded = false; it.level = undefined; it.aiLocked = false; }
       /* v630【冷启动卡死】原逻辑 gv 不匹配就同步 _enrich 重算：云端池 2000 条
        * 全是 gv=null，每次冷启动都对 2000 条跑完整 gradeCoreRules（581 个正则）
        * → 主线程被同步占死一两分钟，点啥都没反应。现在首屏**不重算**、直接用
@@ -9155,18 +9159,17 @@
           if (idx !== undefined) {
             // 保留上一次的行情验证结果，别被重新拉取的原始条目冲掉
             const prev = S.news[idx];
+            /* v132【LLM覆盖层抬级残留】只有覆盖层启用时才保留 prev 的 AI 判级；
+             * 覆盖层停用（disabled）时必须用本地规则重算的 norm.level/cat 覆盖旧 AI 级，
+             * 否则旧 A/政治事件 会随每轮 pull 一直续命（且 norm.gv 被刷新成当前版本）。 */
+            const _aiOn = !!(w.__llmNewsOverlay && !w.__llmNewsOverlay.disabled);
             S.news[idx] = Object.assign(norm, {
               spike: (prev && prev.spike) || norm.spike || null,
-              /* v464【AI标/S级跳变根因】norm 是刚抓的源条目(aiGraded=false、级别=本地规则)，
-               * 直接覆盖会冲掉上一轮 overlay/fast-grade 贴好的 AI 标和 LLM 级别，
-               * 于是 25s 一轮：贴标→被冲掉→再贴→再冲掉，用户看到「标/S级变来变去」。
-               * 必须保留 prev 的 aiGraded 和 LLM 判过的 level/cat。 */
-              aiGraded: (prev && prev.aiGraded) || norm.aiGraded || false,
-              level: (prev && prev.aiGraded && prev.level) || norm.level,
-              cat: (prev && prev.aiGraded && prev.cat) || norm.cat,
-              fixed: (prev && prev.aiGraded && prev.fixed) || norm.fixed || false,
-              /* v476：AI判级保护锁（与用户改判 fixed 完全独立，仅防本地规则重算冲掉AI标） */
-              aiLocked: (prev && prev.aiGraded && prev.aiLocked) || norm.aiLocked || false,
+              aiGraded: (_aiOn && ((prev && prev.aiGraded) || norm.aiGraded)) || false,
+              level: (_aiOn && prev && prev.aiGraded && prev.level) || norm.level,
+              cat: (_aiOn && prev && prev.aiGraded && prev.cat) || norm.cat,
+              fixed: (prev && prev.fixed) || norm.fixed || false,
+              aiLocked: (_aiOn && prev && prev.aiGraded && prev.aiLocked) || false,
               /* 【关键】fromCache 必须一起保留。 */
               fromCache: (prev && prev.fromCache) || false
             });
@@ -9228,7 +9231,8 @@
         const _cut = Date.now() - 24 * 3600 * 1000;
         let _bChecked = 0;
         S.news = S.news.filter(x => {
-          if (!x || x.aiGraded || x.aiLocked || x.fixed) return true;
+          const _aiOnH = !!(w.__llmNewsOverlay && !w.__llmNewsOverlay.disabled);
+          if (!x || x.fixed || (_aiOnH && (x.aiGraded || x.aiLocked))) return true;
           const _lv = String(x.level || '').toUpperCase();
           /* v716：今天(24h内)且 gv 非当前口径的 B 条目——云端 v492 一律 B 的受害者。
            * 限 60 条/轮控制成本；本地判 A/S 则就地升级（不降级、不出清 B）。 */

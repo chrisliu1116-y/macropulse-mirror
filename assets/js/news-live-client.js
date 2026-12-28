@@ -1195,7 +1195,9 @@
    * 通用语义类：官方主体/角色 + 转述连接（：/，/报道/称/表示/透露/指出/援引）+
    * 条件词（如果/若/除非/假如/倘若/一旦/直到）→ 条件假设句，沿用既有
    * STRATEGIC_HIT?A:B 分流；若同句出现已落地/正式宣布等完成态词则仍按事实处理。 */
-  const CONDITIONAL_SPEECH = /(总统|总理|首相|外长|财长|防长|国务卿|国家安全顾问|发言人|主席|官员|军方|国防部).{0,18}(?:[：:，,]|报道|称|表示|透露|指出|援引).{0,50}(如果|若|除非|假如|倘若|一旦|直到)/;
+  /* v132【桶C·台账 #145】条件词补「如有|必要时」：官方/军方「如有需要/如有必要/必要时可随时回应/行动」
+   * 属条件式戒备/待命表态（无落地动作），与 如果/若/除非 同属既有一律落 B 条件句。 */
+  const CONDITIONAL_SPEECH = /(总统|总理|首相|外长|财长|防长|国务卿|国家安全顾问|发言人|主席|官员|军方|国防部).{0,18}(?:[：:，,]|报道|称|表示|透露|指出|援引).{0,50}(如果|若|除非|假如|倘若|一旦|直到|如有|必要时)/;
   const COND_FACT_LANDED = /已正式|正式宣布|宣布.{0,6}(关闭|封锁|开放|启动|签署|达成|实施)|已(?:关闭|封锁|开放|启动|签署|达成|实施|落地)/;
   /* 战场小事：一名员工身亡、某市停水停电、居民区受损 —— 天天有，不进重点。
    * 但只要出现大规模 / 战略目标 / 首都 / 海峡油田，就还是 A。 */
@@ -3812,7 +3814,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 131;
+  const GRADE_VER = 132;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -3860,9 +3862,17 @@
         const key = String(raw.title || '').replace(/\s+/g, '').slice(0, 20);
         const hit = ov.byTitle && ov.byTitle[key];
         if (hit && hit.level && 'SABC'.indexOf(hit.level) >= 0) {
-          lv = hit.level;
-          if (hit.category) cat = hit.category;
-          raw.aiGraded = true;   // 标记：这条级别经过 CF 边缘 LLM 分级（前端展示 AI 角标）
+          /* v132【LLM覆盖层抬级守门】对既有冲突的细节补充/军方待命/戒备/
+           * 「如有需要(如有必要/必要时)可随时回应(行动)」等无实质新进展的表态，
+           * 即使边缘 LLM 误判 A/S，也禁止覆盖本地规则升 A（保持本地 B/C 结果）。 */
+          const _ovUp = ('SA'.indexOf(hit.level) >= 0) && ('SA'.indexOf(lv) < 0);
+          const _ovNoProg = /(?:待命|戒备|进入.{0,4}戒备|如有需要|如有必要|必要时|随时.{0,10}(?:回应|行动|介入|打击|支援))/;
+          const _ovEscal = /全面开战|宣战|封锁|核|航母|使馆|首都|地面进攻|政权|油价.{0,6}(?:暴涨|飙升|大涨)/;
+          if (!(_ovUp && _ovNoProg.test(String(raw.title || '')) && !_ovEscal.test(String(raw.title || '')))) {
+            lv = hit.level;
+            if (hit.category) cat = hit.category;
+            raw.aiGraded = true;   // 标记：这条级别经过 CF 边缘 LLM 分级（前端展示 AI 角标）
+          }
         }
       } catch (e) {}
     }
@@ -7964,18 +7974,23 @@
     return txt;
   }
 
-  /* ================= v128 同冲突动态脱敏闸（池/入池层，不改 gradeCore 纯函数） =================
+  /* ================= v128/v132 同冲突动态脱敏闸（池/入池层，不改 gradeCore 纯函数） =================
    * 背景：任何新爆发冲突（如大国对某国发动打击）一旦演变为长期战事，同一冲突每天会涌入
-   * 十几条 A 级战术打击稿，持续触发 A 级重点与推送。静态分级规则只判「这一条是不是大事」，
-   * 无法区分「同一冲突的第 1 条」和「第 12 条」，故放在本地快讯池入池/合并层做动态配额：
-   *   ① conflictKey：对「A 级·地缘·军事打击类」标题提取核心目标/冲突实体，复用既有
+   * 十几条 A 级战术打击/表态/细节补充稿，持续触发 A 级重点与推送。静态分级规则只判
+   * 「这一条是不是大事」，无法区分「同一冲突的第 1 条」和「第 12 条」，故放在本地快讯池
+   * 入池/合并层做动态配额：
+   *   ① conflictKey：对「A 级地缘/政治事件」标题提取核心目标/冲突实体，复用既有
    *      国家/地区词表（GEO_SET / GEO_NAME_SET / DEDUP_GEO / GEO_CITIES 并集，零硬编码国名）；
-   *   ② 同一 conflictKey 在 24 小时滚动窗口内：前 2 条实质军事打击保持 A；
-   *      第 3 条起若不含重大升级信号（CONFLICT_ESCALATE）→ 动态脱敏降为 B（地缘），不再进 A 重点；
+   *   ② 同一 conflictKey 在 24 小时滚动窗口内：前 2 条 A 级条目（含打击/表态/细节补充，
+   *      地缘或政治事件、aiGraded 覆盖条目均计入）保持 A；
+   *      第 3 条起若不含重大升级信号（CONFLICT_ESCALATE）→ 动态脱敏降为 B（保留原类别），
+   *      不再进 A 重点；仅跳过用户手动 fixed 改判条目；
    *   ③ 一旦带重大升级信号（全面开战/宣战/封锁/核/航母/使馆/首都/油价暴涨/地面进攻/政权等）
    *      不受配额限制，保持 A/S（S 由静态 S_PAT 严选，本闸只动 A→B）。
+   * v132【台账 #145】扩面：从「仅地缘+军事打击词」扩为「地缘/政治事件全部 A 级条目」，
+   * 封堵既有冲突的军方待命/条件回应表态、战况细节补充经 LLM 覆盖层标 A 后绕过脱敏闸。
    * 纯函数式、按 ts 升序确定性计算，幂等（已降 B 的条目不再参与 A 配额）；不在 gradeCore 内。 */
-  const CONFLICT_ESCALATE = /全面开战|宣战|封锁|核|航母|使馆|首都|油价.{0,6}(暴涨|飙升|大涨)|地面进攻|政权/;
+  const CONFLICT_ESCALATE = /全面开战|全面战争|宣战|封锁|核|航母|使馆|首都|油价.{0,6}(暴涨|飙升|大涨)|地面进攻|政权/;
   const CONFLICT_STRIKE_RE = /空袭|轰炸|精准打击|军事打击|军事行动|导弹(?:袭击|打击|攻击)|火箭弹|炮击|袭击|打击|交火|击落|地面进攻|无人机(?:袭击|攻击|空袭)?/;
   const CONFLICT_QUOTA = 2;
   const CONFLICT_WIN_MS = 24 * 3600 * 1000;
@@ -8007,18 +8022,23 @@
     CONFLICT_ENTITY_POOL.forEach(name => { const i = t.indexOf(name); if (i >= 0) hits.push({ name, i }); });
     if (!hits.length) return '';
     hits.sort((a, b) => a.i - b.i);
-    if (hits.length > 1 && hits[0].i === 0) return hits[1].name.replace(/武装$/, '');
+    /* v132：仅当句首实体是「行为主体大国」（美国/美军/俄罗斯…）时才取第二个实体作目标；
+     * 否则「目标国局势…美方…」会把首个目标国的 key 误判成美方（脱敏配额被拆散）。 */
+    const _actor0 = /^(?:美国|美方|美军|俄罗斯|俄军|乌克兰|乌军|以色列|以军|中国|中方|伊朗|伊朗军方|北约|联合国)$/;
+    if (hits.length > 1 && hits[0].i === 0 && _actor0.test(hits[0].name)) return hits[1].name.replace(/武装$/, '');
     return hits[0].name.replace(/武装$/, '');
   }
-  /** 池/入池层动态脱敏：就地修改 items（A→B），返回被降级条数。 */
+  /** 池/入池层动态脱敏：就地修改 items（A→B），返回被降级条数。
+   *  v132：覆盖地缘 + 政治事件全部 A 级条目（含 aiGraded 覆盖层条目；仅跳过手动 fixed）。 */
   function applyConflictDesens(items) {
     if (!Array.isArray(items) || !items.length) return 0;
     const cands = [];
     for (const it of items) {
       if (!it || !it.title) continue;
       if (String(it.level || '').toUpperCase() !== 'A') continue;
-      if (String(it.cat || '') !== '地缘') continue;
-      if (!CONFLICT_STRIKE_RE.test(it.title)) continue;
+      const _cat = String(it.cat || '');
+      if (_cat !== '地缘' && _cat !== '政治事件') continue;
+      if (!conflictKeyOf(it.title)) continue;
       cands.push(it);
     }
     cands.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0) || String(a.id || '').localeCompare(String(b.id || '')));
@@ -8034,9 +8054,10 @@
       keyTs.set(key, arr);
       if (arr.length <= CONFLICT_QUOTA) continue;            // 窗口内前 2 条保持 A
       if (CONFLICT_ESCALATE.test(String(it.title))) continue; // 重大升级信号破闸
-      if (it.fixed || it.aiLocked) continue;                  // 人工改判 / AI 锁不动
+      if (it.fixed) continue;                                 // 仅用户手动改判不动；aiGraded/aiLocked 照常脱敏
+      const _wasCat = it.cat || '地缘';
       it.level = 'B';
-      it.cat = '地缘';
+      it.cat = (_wasCat === '政治事件') ? '政治事件' : '地缘';
       it.desens = true;
       n++;
     }
