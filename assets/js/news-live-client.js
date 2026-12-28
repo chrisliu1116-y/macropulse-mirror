@@ -3114,7 +3114,17 @@
       const TRUMP_GUESS_WORRY = /(?:表示|称|说|指出|认为|坦言|承认)[^。；]{0,24}?(?:担心|担忧|忧虑|忧心|恐惧)|(?:担心|担忧|忧虑|忧心|恐惧)[^，,。；;]{0,12}?(?:会|将|可能|或)/;
       /* v124【桶C·台账 #137】概率/赔率/押注语境（概率飙升、预测平台押注）是市场预测不是总统动作，不得 A */
       const TRUMP_ODDS = /概率|可能性|赔率|押注|预测市场|预测平台|odds/i;
-      if (!TRUMP_GUESS_WORRY.test(head) && !TRUMP_ODDS.test(head)
+      /* v126【桶C·台账 #139】川普优先通道「第三方署名观点嫁接」守门：
+       * 纠错单 glh-283867579 — 分析师署名（「XX：」）转述总统法案动作，末尾附带交易/市场判断，
+       * 本质是第三方观点稿而非总统本人已发生的动作事实（旧逻辑穿过 TRUMP_BILL_ACT 直判 A/政治事件）。
+       * 通用语义类，两者同时命中才降 B/政治事件，零新增 return：
+       *   ① TRUMP_VIEW_PREFIX：非官方主体署名前缀（排除总统本人/白宫/美政府/官方部门与权威媒体电头）；
+       *   ② TRUMP_TRADE_VIEW：市场交易观点判断语义（交易空间/性价比/赔率/胜率/盈亏比/观点/点评/研判等）。
+       * 总统本人与白宫官方口径、以及无观点判断的纯事实报道仍按原 A 判定。 */
+      const TRUMP_VIEW_PREFIX = /^(?!(?:特朗普|川普|Trump|白宫|美国总统|美国政府|美政府|美国|美媒|外媒|媒体|报道|快讯|突发|重磅|新华社|央视))[^，。：:]{2,20}[：:]/;
+      const TRUMP_TRADE_VIEW = /(?:交易|做多|做空|押注|配置|策略|布局|博弈)[^，。；]{0,4}(?:空间|机会|价值|逻辑|性价比|赔率|胜率|窗口)|性价比|赔率|胜率|盈亏比|风险回报|观点|点评|评述|研判/;
+      const TRUMP_VIEW_COMMENT = TRUMP_VIEW_PREFIX.test(head) && TRUMP_TRADE_VIEW.test(head);
+      if (!TRUMP_GUESS_WORRY.test(head) && !TRUMP_ODDS.test(head) && !TRUMP_VIEW_COMMENT
         && ((TRUMP_BILL_ACT.test(head) && !TRUMP_BILL_TENTATIVE.test(head)) || (TRUMP_ACT.test(head) && TRUMP_COMMIT.test(head)))) {
         if (NEGATIVE_STANCE.test(head) || /回应.{0,10}威胁|完全信任/.test(head)) return ['B', '政治事件'];
         return ['A', '政治事件'];
@@ -3754,7 +3764,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 125;
+  const GRADE_VER = 126;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
