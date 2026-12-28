@@ -3530,8 +3530,10 @@
     if (LOCAL_FISCAL.test(head) && !/全国|中央|国务院|财政部|人民银行|央行/.test(head)) {
       return ['B', '中国政策'];
     }
-    // 1.6) 领导人条件假设句：指向战略要地留 A，其余 B
-    if (CONDITIONAL_SPEECH.test(head) && !COND_FACT_LANDED.test(head)) return STRATEGIC_HIT.test(head) ? ['A', '地缘'] : ['B', '地缘'];
+    /* 1.6) 领导人条件假设句：未落地的口头要价/条件威胁统一降 B（gv130 口径收紧：移除 STRATEGIC_HIT
+     * 为未落地假设句保 A 的旧特例，与 v96 croPillar「战略要地仅实际断航/封锁/复航或连带油价暴涨
+     * 才进 A」保持一致）；真落地动作由 COND_FACT_LANDED 守卫放行，仍按事实判 S/A。 */
+    if (CONDITIONAL_SPEECH.test(head) && !COND_FACT_LANDED.test(head)) return ['B', '地缘'];
 
     /* 1.7) 机构预测闸：顶级大行留 B，普通卖方出清 C */
     if (INST_FORECAST.test(head) && !HARD_EVENT.test(head)) {
@@ -3797,7 +3799,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 129;
+  const GRADE_VER = 130;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
