@@ -1910,8 +1910,20 @@
     const MA_MINOR_STAKE = /少数股权|少数股份|小股权|参股权|非控股|财务性投资/;
     if (/(并购|收购|合并|重组|要约收购)/.test(t) && !MA_MINOR_STAKE.test(t)
       && /(龙头|行业第一|排名第一|全球第一|全国第一|世界第一|市占率第一|销量第一|第一大|最大|前三|巨头|行业老大)/.test(t.replace(MA_OBJ_STRIP, ''))) return true;
+    /* v137【桶C·台账 #149】经营者集中/反垄断分支加「主体权重 + 量级」门控：
+     * 普通非龙头企业未依法申报即设立合营企业，市监总局发《违法实施经营者集中案
+     * 行政处罚决定书》是例行执法公告，无市场定价权，不得直通 A。
+     * 原条件只认「经营者集中 + 处罚」两个词。现在需满足任一：
+     *   ① 涉事主体为白名单龙头/巨头（ALL_LEADERS / LEADER / 半导体存储巨头 / 龙头|巨头|千亿|万亿）
+     *   ② 处理结果属实质性重大反垄断措施（禁止 / 附条件批准 / 拆分 / 剥离 / 亿元级罚款） */
+    const ANTI_SUBJECT_BIG = ENTITY_RE.ALL_LEADERS.test(t) || ENTITY_RE.LEADER.test(t)
+      || SEMI_MEMORY_GIANTS.test(t) || /龙头|巨头|千亿|万亿/.test(t);
+    const ANTI_RESULT_BIG = /禁止|附条件批准|拆分|剥离/.test(t)
+      || /(?:罚款|罚没|处罚|罚金)[^。；，]{0,12}\d+(?:\.\d+)?\s*亿(?:元)?/.test(t)
+      || /\d+(?:\.\d+)?\s*亿(?:元)?(?:的)?(?:罚款|罚没|处罚)/.test(t);
     if (/(反垄断|经营者集中|垄断调查|处罚决定)/.test(t)
-      && /(调查|立案|处罚|罚款|禁止|附条件批准)/.test(t)) return true;
+      && /(调查|立案|处罚|罚款|禁止|附条件批准)/.test(t)
+      && (ANTI_SUBJECT_BIG || ANTI_RESULT_BIG)) return true;
     /* v100：停产类只认真正的龙头标识，去掉「产能|工厂|基地」。
      * 纠错单：「斯泰兰蒂斯 Stellantis NV 延长安大略省温莎工厂停产期…」被判 A/重要快讯。
      * 根因是「停产 + 工厂」两个词就够 —— 任何公司都有自己的工厂，
@@ -1922,9 +1934,15 @@
 
     /* ---- 支柱 4 扩展：部委专项扶持 / 四大央行 / 中美数据 ---- */
     // 国家部委针对重点行业的专项文件（低空经济 / 半导体 / 固态电池 / 商业航天）
+    /* v137【桶C·台账 #149】原第三条件 `/(部|委|局|国务院|工信部|…)/` 用了裸单字
+     * 「部|委|局」——标题动词「部署」的「部」、「布局」的「局」、「委员会」的
+     * 「委」都会误命中，把地方省市级规划（含「部署/布局」等动词的产业规划）抬成
+     * 国家部委专项政策 A。改为明确的国家级机构词（不含裸单字），且标题不含
+     * 上述国家级机构名的纯地方规划自然不命中 → 回落 C/B。 */
+    const NATIVE_MINISTRY = /国务院|国常会|国家发展改革委|发改委|工业和信息化部|工信部|财政部|科技部|商务部|能源局|民航局|住建部|交通运输部|自然资源部|生态环境部|农业农村部|卫健委|教育部|文化和旅游部|应急管理部|国资委|市场监管总局|金融监管总局|证监会|网信办|国家数据局|国家航天局|国防科工局/;
     if (/(低空经济|半导体|芯片|固态电池|商业航天|人形机器人|算力|储能)/.test(t)
       && /(专项|扶持|补贴|试点|行动计划|实施方案|指导意见|规划|试点城市)/.test(t)
-      && /(部|委|局|国务院|工信部|发改委|财政部|科技部|民航局)/.test(t)) return true;
+      && NATIVE_MINISTRY.test(t)) return true;
     // v94：核心央行正式决议/政策声明/购债（排除投行预测、利率定价、前瞻与评论）
     if (/(美联储|FOMC|中国人民银行|中国央行)/.test(t)
       && !INST_OR_PRICING_RE.test(t)
@@ -3193,7 +3211,17 @@
       const TRUMP_RETRO_NEW = /新一轮|新(?:关税|制裁|禁令|目标|打击|行动|措施|法案)|首次|新增|加征|解雇|撤换|封锁|断交|退出|开战|宣战|全面/;
       const TRUMP_RETRO_SUMMARY = TRUMP_RETRO_SPEAKER.test(head) && !TRUMP_RETRO_NEW.test(head)
         && (TRUMP_RETRO_EXEC.test(head) || TRUMP_RETRO_TIME.test(head));
-      if (!TRUMP_GUESS_WORRY.test(head) && !TRUMP_ODDS.test(head) && !TRUMP_VIEW_COMMENT && !TRUMP_RETRO_SUMMARY
+      /* v137【桶C·台账 #149】常态化战区「过去完成态回顾性吹嘘」守门：
+       * 纠错单：总统回顾常态战区既有行动（「实施了…」过去完成态）并附带现状描述——
+       * 「实施了」是回顾既成事实（不是新宣布动作）；「我们」里的「我」又误命中
+       * TRUMP_COMMIT 承诺动词，「封锁」命中 TRUMP_ACT → 直通 A。
+       * 通用语义：既有 BIG_STRIKE_WARZONE 战区词 + 过去完成态（实施了|采取了|已经实施等）
+       * 且无新动作信号（宣布|新|升级|全面扩大|正式等）→ 不升 A，沿下方既有
+       * `if (!_isBigMilStrike(head)) return ['B','政治事件']` 回落 B（零新增 return）。 */
+      const TRUMP_RETRO_PAST = /(?:实施了|采取了|已经实施|已实施|已采取|已经采取|发动了|进行了)/;
+      const TRUMP_RETRO_FRESH = /宣布|新(?:一轮|增|制裁|关税|封锁|禁令|打击|行动|措施|目标|法案)|升级|全面扩大|扩大(?:封锁|制裁|行动|打击|战争)|正式|加码|追加/;
+      const TRUMP_WAR_RETRO = BIG_STRIKE_WARZONE.test(head) && TRUMP_RETRO_PAST.test(head) && !TRUMP_RETRO_FRESH.test(head);
+      if (!TRUMP_GUESS_WORRY.test(head) && !TRUMP_ODDS.test(head) && !TRUMP_VIEW_COMMENT && !TRUMP_RETRO_SUMMARY && !TRUMP_WAR_RETRO
         && ((TRUMP_BILL_ACT.test(head) && !TRUMP_BILL_TENTATIVE.test(head)) || (TRUMP_ACT.test(head) && TRUMP_COMMIT.test(TRUMP_COMMIT_SCAN)))) {
         if (NEGATIVE_STANCE.test(head) || /回应.{0,10}威胁|完全信任/.test(head)) return ['B', '政治事件'];
         return ['A', '政治事件'];
@@ -3851,7 +3879,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 135;
+  const GRADE_VER = 136;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -4122,7 +4150,14 @@
    * 不碰正文里的日期。 */
   const WIRE_PREFIX = /^[\u4e00-\u9fa5A-Za-z]{2,8}\d{1,2}月\d{1,2}日\s*[｜|丨]\s*/;
   function normTitle(s) {
-    return String(s || '').replace(WIRE_PREFIX, '')
+    let _raw = String(s || '');
+    /* v137【桶B·台账 #149·去重】见闻长标题「【完整标题】+ 正文截断重复」形态：
+     * 方括号内（长度 ≥8）才是主标题，括号外只是正文开头被重复拼接；
+     * 旧 TITLE_NOISE 只剥 ≤14 字的短【】，长标题的括号整段留下 → 归一后两边
+     * 前缀/后缀完全对不上（台账 #149 dup 实跑）。通用提取主标题参与比对。 */
+    const _mb = /^【([^】]{8,})】/.exec(_raw);
+    if (_mb) _raw = _mb[1];
+    return _raw.replace(WIRE_PREFIX, '')
       .replace(TITLE_NOISE, '')
       .replace(/[\s\u3000]/g, '')
       .replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
@@ -4446,6 +4481,11 @@
     [/被列为|被评为|列为|评为|获评|入选/g, '评'],
     [/板块首选|顶级计算半导体供应商|计算半导体板块首选|顶级供应商|首选/g, '首选'],
     [/计算半导体|半导体/g, '半导体'],
+    /* v137【桶B·台账 #149·去重】同一政策工具/同一动作宾语的语序微调归一：
+     * 「股票回购增持再贷款」↔「回购增持再贷款」、「增持上市公司股票」↔「增持股票」。
+     * 不归一时跨源改写会打断长公共串（本次两条标题 claimRatio 仅 0.506 卡在 0.52 下）。 */
+    [/股票回购增持再贷款/g, '回购增持再贷款'],
+    [/上市公司股票/g, '股票'],
   ];
   const DEDUP_PUNCT = /[，。、；：“”‘’（）()《》…—\-\s\/／]+/g;
 
@@ -4560,7 +4600,7 @@
 
   function splitClaim(t) {
     let s = String(t || '').replace(/^财联社\d+月\d+日电[，,]?/, '').replace(WIRE_PREFIX, '');
-    s = s.replace(/^[【\[][^】\]]{0,14}[】\]]\s*/, '');
+    s = s.replace(/^【([^】]{8,})】\s*/, '$1').replace(/^[【\[][^】\]]{0,14}[】\]]\s*/, '');
     const m = s.match(DEDUP_SPEAK);
     return m ? s.slice(m[0].length) : s;
   }
@@ -4814,8 +4854,14 @@
   const FIRM_ACT = /回购(?!操作)|增持|减持|并购|收购|中标|签约|发债|定增|分红/;
   /** 标题开头的公司名（「丰田将…」「丰田：…」→ 丰田） */
   function firmNameOf(s) {
+    // v137【桶B·台账 #149】方括号长标题「【公司名：…】」形态先取括号内主标题，
+    // 否则开头是「【」导致公司名抽不出 → sameNews 的 firmClash 主体闸失效，
+    // 不同公司的同型稿会被误合。
+    let _t = String(s || '');
+    const _mb = /^【([^】]{8,})】/.exec(_t);
+    if (_mb) _t = _mb[1];
     // 非贪婪：否则「丰田将股票回购计划扩大至…」会匹配出一长串当成公司名
-    const m = String(s).match(/^([\u4e00-\u9fa5A-Za-z]{2,10}?)(?=[：:将拟宣计公])/);
+    const m = _t.match(/^([\u4e00-\u9fa5A-Za-z]{2,10}?)(?=[：:将拟宣计公])/);
     return m ? m[1] : '';
   }
 
