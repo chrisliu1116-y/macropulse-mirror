@@ -747,7 +747,11 @@
     if (!m || !m[1]) return null;
     const f = m[1].split(',');
     const price = +f[1];            // 买价/最新价
-    const prev = +f[8] || +f[3];    // 昨收
+    /* v858【外汇涨跌幅恒 0% 根因】新浪外汇报价格式（本机实测 2026-12-31）：
+     *   f[1]=最新价  f[3]=昨收  f[8]=现价(恒等于 f[1]，不是昨收)  f[10]=涨跌幅%  f[11]=涨跌额
+     * 旧写法 +f[8] || +f[3] 取到的是现价 → prev ≡ price → 涨跌幅恒为 0.00%。
+     * 昨收优先取 f[3]；f[3] 缺失时用 f[11] 涨跌额反推 price - f[11]，均无效则 0（P1：pct 走 null→'--'）。 */
+    const prev = +f[3] || (f[11] !== '' && isFinite(+f[11]) ? price - (+f[11]) : 0);    // 昨收
     if (!isFinite(price) || price <= 0) return null;
     return { price, prev, src: 'sina' };
   }
@@ -918,7 +922,7 @@
       if (r && r.price > 0) {
         const prev = r.prev || 0;
         out[key] = { price: r.price, prev, chg: prev ? r.price - prev : 0,
-          pct: prev ? (r.price - prev) / prev * 100 : 0,
+          pct: prev > 0 ? (r.price - prev) / prev * 100 : null,
           at: Date.now(), src: r.src };
         return true;
       }
@@ -2802,7 +2806,7 @@
           if (r && r.price > 0) {
             const prev = r.prev || 0;
             out[k] = { price: r.price, prev: prev, chg: prev ? r.price - prev : 0,
-              pct: prev ? (r.price - prev) / prev * 100 : 0,
+              pct: prev > 0 ? (r.price - prev) / prev * 100 : null,
               at: Date.now(), src: 'sina' };
           }
         } catch (e) { /* 下一级 */ }
@@ -2893,7 +2897,7 @@
     if (!(v > 0)) return;
     const price = (k === 'EURUSD') ? (1 / v) : v;
     /* 日频汇率无当日涨跌：prev 留 0，UI 显示 --，绝不伪造成 0% 平盘 */
-    out[k] = { price, prev: 0, chg: 0, pct: 0, at: Date.now(), src: 'frankfurter' };
+    out[k] = { price, prev: 0, chg: 0, pct: null, at: Date.now(), src: 'frankfurter' };
   }
   async function ultimateFallback(keys, out) {
     if (!keys || !keys.length) return;
