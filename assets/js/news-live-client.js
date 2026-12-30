@@ -1571,6 +1571,35 @@
     return mx;
   }
 
+  /* v138【桶B·台账 #150】多品种合并播报「分句数值绑定」helper：
+   * 一条标题用分号/句号并列多个品种（「A品种 … 跌1%；B品种 … 跌2%」）时，
+   * 旧逻辑 maxPricePct(整条标题) 取全局最大值，再分别去撞每个品种各自的
+   * VOL_THRESHOLDS（黄金 2.0 / 白银 4.0 / 原油 4.0 …），低波动品种子句的
+   * 数字会被高波动品种的数字顶上来 → 整类跨品种数值串台误判。
+   * 通用口径：先剥交易所/协会等机构名（「XX黄金交易所」「XX白银协会」里的品种词
+   * 是机构名的一部分，不是行情主语）；再按强句界（；;。换行）分句，句内按逗号
+   * 跟踪「当前主语品种」——分句命中 instRe 即绑定该品种；出现另一品种词
+   * （_ASSET_SUBJ_RE）则解绑；无品种词的中性分句（「跌幅2.5%」「报…元/克」）
+   * 沿用前一分句主语。只返回绑定到该品种的分句内价格涨跌幅最大值，交给该品种
+   * 现行阈值校验。单品种标题（无分号）与旧口径等价（主语跨逗号延续）。 */
+  const _ASSET_SUBJ_RE = /黄金|金价|沪金|白银|银价|沪银|铜价|伦铜|沪铜|原油|布油|布伦特|WTI|美油|油价|天然气|美元指数|DXY|离岸人民币|在岸人民币|人民币汇率|USDCNH|日元|欧元|英镑|澳元|加元|瑞郎|纽元/;
+  const _ORG_INST_NAME = /[\u4e00-\u9fa5A-Za-z]{0,10}(?:交易所|协会|理事会)/g;
+  function _instPricePct(head, instRe) {
+    const sentences = String(head || '').replace(_ORG_INST_NAME, '').split(/[；;。\n]/);
+    let mx = 0;
+    for (const sen of sentences) {
+      let bound = false;
+      for (const part of sen.split(/[，,]/)) {
+        if (instRe.test(part)) bound = true;
+        else if (_ASSET_SUBJ_RE.test(part)) bound = false;
+        if (!bound) continue;
+        const v = maxPricePct(part);
+        if (v > mx) mx = v;
+      }
+    }
+    return mx;
+  }
+
   /* 支柱 2 名单：只认这 4 个指数、这 6 家半导体龙头 */
   const CRO_CORE_INDEX = ENTITY_RE.CRO_CORE_INDEX;
   const CRO_SEMI6 = ENTITY_RE.CRO_SEMI6;
@@ -1752,12 +1781,12 @@
     /* ---- 支柱 3：战略大宗、汇率攻防、供给源头 ---- */
     /* 只认期货与现货源头（COMEX / 伦敦金 / 布伦特 / WTI / 上期所原油）。
      * 黄金股、贵金属 ETF、板块高开都属于「股票」，不是大宗资产本身。 */
-    if (/黄金|金价|XAU|COMEX/.test(t) && (mxP >= THRESHOLDS.PCT_GOLD_OIL_A || /历史新高|创历史/.test(t))
+    if (/黄金|金价|XAU|COMEX/.test(t) && (_instPricePct(t, /黄金|金价|XAU|COMEX/) >= THRESHOLDS.PCT_GOLD_OIL_A || /历史新高|创历史/.test(t))
       && !MARKET_OUTLOOK_TONE.test(t)
       && !/板块|ETF|黄金股|概念|个股|赤峰|山东黄金|紫金|晓程|中金黄金/.test(t)) return true;
     // v94：国际原油单日 ≥4% 或结算价大幅收涨/跌或大跌破关键位进 A；多品种盘面汇总需原油自身 ≥7%
     if (/布伦特|布油|WTI|美油|原油|油价/.test(t)
-      && ((mxP >= VOL_THRESHOLDS.OIL_A && !/商品期货(?:开盘|收盘)|早盘(?:开盘|收盘)|午盘收盘|期货收评|隔夜全球要闻/.test(t))
+      && ((_instPricePct(t, /布伦特|布油|WTI|美油|原油|油价/) >= VOL_THRESHOLDS.OIL_A && !/商品期货(?:开盘|收盘)|早盘(?:开盘|收盘)|午盘收盘|期货收评|隔夜全球要闻/.test(t))
         || /国际原油期货结算价大幅收(?:涨|跌)|(?:国际原油|原油期货)(?:大跌|持续下跌).{0,20}(?:跌破|失守)\d+美元|(?:SC原油|上期所原油|上海原油).{0,12}(?:涨|跌)(?:超|幅)?[7-9](?:\.\d+)?%/.test(t))
       && !MARKET_OUTLOOK_TONE.test(t)
       && !/燃料油|沥青|液化气|PX|PTA|乙二醇|塑料|甲醇/.test(t)) return true;
@@ -1786,7 +1815,7 @@
     const JPY_MOVE = /振幅|日内|波动|大涨|大跌|暴涨|暴跌|升值|贬值|走高|走低|拉升|跳水/;
     if (JPY_OFFICIAL.test(t) && /宣布|实施|进行|启动|执行|开展/.test(t)
       && /外汇干预|汇市干预|干预汇市|入市干预|买入日元|抛售美元|卖出美元|干预/.test(t)) return true;
-    if (JPY_PAIR.test(t) && JPY_MOVE.test(t) && mxP >= THRESHOLDS.PCT_JPY_A) return true;
+    if (JPY_PAIR.test(t) && JPY_MOVE.test(t) && _instPricePct(t, JPY_PAIR) >= THRESHOLDS.PCT_JPY_A) return true;
     if (/离岸人民币|USDCNH|CNH/.test(t) && /\d{3,4}\s*点/.test(t)) return true;
     if (/美元指数|DXY/.test(t)) return false;
     if (/外汇存款准备金|离岸央票|稳汇率/.test(t)) return true;
@@ -3387,26 +3416,26 @@
         && !INST_OR_PRICING_RE.test(head)) {
         return ['A', '能源'];
       }
-      if (/黄金|金价|现货黄金|COMEX黄金|沪金/.test(head) && pxPct >= VOL_THRESHOLDS.GOLD_A && NOT_EARNINGS_NUM
+      if (/黄金|金价|现货黄金|COMEX黄金|沪金/.test(head) && _instPricePct(head, /黄金|金价|现货黄金|COMEX黄金|沪金/) >= VOL_THRESHOLDS.GOLD_A && NOT_EARNINGS_NUM
         && !/板块|ETF|黄金股|概念|个股|紫金|山东黄金|中金黄金|赤峰|晓程/.test(head)) {
         return ['A', '贵金属'];
       }
-      if (/铜价|伦铜|LME铜|沪铜|COMEX铜/.test(head) && pxPct >= VOL_THRESHOLDS.COPPER_A && NOT_EARNINGS_NUM) {
+      if (/铜价|伦铜|LME铜|沪铜|COMEX铜/.test(head) && _instPricePct(head, /铜价|伦铜|LME铜|沪铜|COMEX铜/) >= VOL_THRESHOLDS.COPPER_A && NOT_EARNINGS_NUM) {
         return ['A', '大宗商品'];
       }
       const NOT_FUT_ROUNDUP = !/商品期货(?:开盘|收盘)|早盘(?:开盘|收盘)|午盘收盘|期货收评|隔夜全球要闻/.test(head);
       const SC_EXTREME = /(?:SC原油|上期所原油|上海原油).{0,10}(?:涨|跌)(?:超|幅)?[7-9](?:\.\d+)?%/.test(head);
-      if (/布伦特|布油|WTI|美油|原油|油价/.test(head) && pxPct >= VOL_THRESHOLDS.OIL_A && !OIL_QUOTE.test(head) && (NOT_FUT_ROUNDUP || SC_EXTREME)) {
+      if (/布伦特|布油|WTI|美油|原油|油价/.test(head) && _instPricePct(head, /布伦特|布油|WTI|美油|原油|油价/) >= VOL_THRESHOLDS.OIL_A && !OIL_QUOTE.test(head) && (NOT_FUT_ROUNDUP || SC_EXTREME)) {
         return ['A', '能源'];
       }
-      if (/白银|银价|现货白银|沪银/.test(head) && pxPct >= VOL_THRESHOLDS.SILVER_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
+      if (/白银|银价|现货白银|沪银/.test(head) && _instPricePct(head, /白银|银价|现货白银|沪银/) >= VOL_THRESHOLDS.SILVER_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
         return ['A', '贵金属'];
       }
       /* v105【桶C 0.25-v2 天然气分支区域口径】欧洲天然气（荷兰 TTF / 欧气）为区域现货品种，
        * 波动大但传导弱，不享受「天然气 ≥6% → A」；只有 NYMEX / 美国天然气（Henry Hub）
        * 等主干口径按 NG_A 进 A。被排除的欧洲天然气由 0.3 段 B_PAT 能源词表接住落 B/能源。 */
       if (/天然气/.test(head) && !/欧洲天然气|欧气|荷兰.{0,6}天然气|TTF/.test(head)
-        && pxPct >= VOL_THRESHOLDS.NG_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
+        && _instPricePct(head, /天然气/) >= VOL_THRESHOLDS.NG_A && NOT_EARNINGS_NUM && NOT_FUT_ROUNDUP) {
         return ['A', '能源'];
       }
       if (COMMOD_FUT.test(head) && /主力合约|期货|夜盘|期市|现货/.test(head)
@@ -3417,11 +3446,12 @@
       /* ③ 外汇与 10Y 美债利率（双向） */
       const bpMatch = head.match(/(\d+(?:\.\d+)?)\s*(?:个?基点|点|bp|BP)/);
       const maxBp = bpMatch ? parseFloat(bpMatch[1]) : 0;
-      if (/美元指数|DXY/.test(head) && mxPct >= VOL_THRESHOLDS.DXY_A) return ['A', '外汇'];
+      if (/美元指数|DXY/.test(head) && _instPricePct(head, /美元指数|DXY/) >= VOL_THRESHOLDS.DXY_A) return ['A', '外汇'];
       if (/离岸人民币|在岸人民币|人民币汇率|USDCNH/.test(head)
-        && (mxPct >= VOL_THRESHOLDS.CNH_PCT_A || maxBp >= VOL_THRESHOLDS.CNH_BP_A)) return ['A', '外汇'];
+        && (_instPricePct(head, /离岸人民币|在岸人民币|人民币汇率|USDCNH/) >= VOL_THRESHOLDS.CNH_PCT_A || maxBp >= VOL_THRESHOLDS.CNH_BP_A)) return ['A', '外汇'];
+      const fxPct = Math.max(_instPricePct(head, FX_PAIR_RE), _instPricePct(head, /日元|欧元(?!区)/));
       if ((FX_PAIR_RE.test(head) || (/日元|欧元(?!区)/.test(head) && !FX_UNIT_CTX.test(head)))
-        && mxPct >= VOL_THRESHOLDS.FX_MAJOR_A
+        && fxPct >= VOL_THRESHOLDS.FX_MAJOR_A
         && !/年率|月率|季率|同比|环比|产出|零售|通胀|CPI|PPI|GDP|失业率/.test(head)) return ['A', '外汇'];
       if (/(10年期|十年期|10Y).{0,8}美债|美债.{0,8}(10年期|十年期|10Y)/.test(head)
         && maxBp >= VOL_THRESHOLDS.US10Y_BP_A) return ['A', '美债'];
@@ -3879,7 +3909,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 136;
+  const GRADE_VER = 137;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
