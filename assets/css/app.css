@@ -215,6 +215,7 @@ a{color:inherit;text-decoration:none}
 b,strong{font-weight:600}
 .up{color:var(--up)}
 .down{color:var(--down)}
+.flat{color:var(--flat)}
 
 /* 数字统一等宽，避免跳动 */
 .qp,.qpx,.tk-p,.tk-c,.rc-v b,.sh-px,.clock,.lg-item b,.rc-f,.lg-c,
@@ -1807,6 +1808,7 @@ body.chart-fs.draw-open .sh-tabs{left:calc((100% - var(--dp-w))/2)}
   justify-content:center;gap:3px;padding:12px 12px 11px;
 }
 .mx-cell.dir-down{--hc:14,203,129}
+.mx-cell.dir-flat{--hc:138,148,166}
 .mx-cell.h0{--ha:0}
 .mx-cell.h1{--ha:.085}
 .mx-cell.h2{--ha:.16}
@@ -2661,6 +2663,7 @@ body.light .mx-cell .mx-n{color:#5b6779}
 body.light .mx-cell b{color:#0a1220}
 body.light .mx-cell b.up{color:#c31f36}
 body.light .mx-cell b.down{color:#077950}
+body.light .mx-cell b.flat{color:#8791a3}
 body.light .mx-s{color:#94a0b2}
 body.light .mx-tr{background:rgba(15,23,42,.08)}
 body.light .mx-cell.z2{

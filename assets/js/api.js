@@ -2319,8 +2319,10 @@
   }
   async function resolveSinaRoll(key, anchor) {
     const a = U.get(key);
-    if (!a || !a.sinaRoll || !anchor || sinaRollBusy[key]) return;
+    if (!a || !a.sinaRoll || !anchor) return null;
+    if (sinaRollBusy[key]) return null;   // 正在推导，调用方稍后重试/兜底
     sinaRollBusy[key] = true;
+    let best = null, bestErr = 0.02;
     try {
       const now = new Date();
       const cands = [];
@@ -2329,7 +2331,6 @@
         cands.push(a.sinaRoll + String(d.getUTCFullYear()).slice(2)
           + String(d.getUTCMonth() + 1).padStart(2, '0'));
       }
-      let best = null, bestErr = 0.02;
       for (const s of cands) {
         try {
           const r = await sinaFut(s, a.pxScale || 1);
@@ -2346,6 +2347,24 @@
         sinaCache.clear();
       }
     } finally { sinaRollBusy[key] = false; }
+    return best;
+  }
+
+  /* v855【P0 NG 同源 + 换月自愈】新浪外盘期货取数统一入口：符号失效（空 points）或
+   * 与东财连续价偏差 >2.5% 时，用东财连续价当锚点推导主力月并立即重取。
+   * 报价链（tx 批次兜底）与分时链（intradayRaw / minutes）都走这里，保证 NG 报价
+   * 与分时同月同源，杜绝 TV NYMEX:NG1! 换月拼接出 -7% 假跌。 */
+  async function sinaFutAuto(key, a) {
+    const anc = (cache.get('anc:' + key) || {}).d;
+    let r = await sinaFut(sinaSymOf(key), a.pxScale || 1);
+    if (a.sinaRoll && anc && anc.price) {
+      const last = r.points[r.points.length - 1];
+      if (!last || Math.abs(last.close - anc.price) / anc.price > 0.025) {
+        const fixed = await resolveSinaRoll(key, anc.price);
+        if (fixed) r = await sinaFut(fixed, a.pxScale || 1);
+      }
+    }
+    return r;
   }
 
   /* ---------------- TWSE 证交所官方实时（台股加权 + 台股个股） ----------------
@@ -2680,13 +2699,13 @@
           const tq = await txQuote(tx);
           Object.keys(tq).forEach(k => { out[k] = tq[k]; });
         } catch (e) { /* 下面用新浪分时末点兜底 */ }
-        /* ② 腾讯没有对应符号的（天然气）用新浪分时末点当报价 */
+        /* ② 腾讯没有对应符号的（天然气）用新浪分时末点当报价（v855 换 sinaFutAuto 同源自愈） */
         for (const k of tx) {
           if (out[k]) continue;
           const a = U.get(k);
           if (!a || a.txSym) continue;
           try {
-            const r = await sinaFut(sinaSymOf(k), a.pxScale || 1);
+            const r = await sinaFutAuto(k, a);
             const last = r.points[r.points.length - 1];
             if (!last) continue;
             const prev = r.preClose || last.close;
@@ -2696,11 +2715,6 @@
               pct: prev ? (last.close - prev) / prev * 100 : 0,
               at: Date.now(), src: 'sina'
             };
-            /* 和东财连续合约价对不上 → 合约可能换月了，后台纠正一次 */
-            const anc = (cache.get('anc:' + k) || {}).d;
-            if (anc && anc.price && Math.abs(last.close - anc.price) / anc.price > 0.025) {
-              resolveSinaRoll(k, anc.price);
-            }
           } catch (e) { /* ignore */ }
         }
       })());
@@ -5924,18 +5938,12 @@
         try { const q = await cboeQuote(); if (q.prev) pre2 = q.prev; } catch (e) {}
         return { points: cm, preClose: pre2, synthetic: false, src: 'cboe' };
       }
-      /* 外盘商品：东财延 10 分钟，分时改走新浪（真实时，末点＝当前分钟） */
+      /* 外盘商品：东财延 10 分钟，分时改走新浪（真实时，末点＝当前分钟）。
+       * v855：换 sinaFutAuto，符号失效/换月时自动自愈，报价分时同源。 */
       if (a.rt === 'tx') {
         try {
-          const r = await sinaFut(sinaSymOf(key), a.pxScale || 1);
+          const r = await sinaFutAuto(key, a);
           if (r.points.length) {
-            if (a.sinaRoll) {
-              const anc = (cache.get('anc:' + key) || {}).d;
-              const last = r.points[r.points.length - 1];
-              if (anc && anc.price && Math.abs(last.close - anc.price) / anc.price > 0.025) {
-                resolveSinaRoll(key, anc.price);
-              }
-            }
             return { points: r.points, preClose: r.preClose || r.points[0].close, synthetic: false, src: 'sina' };
           }
         } catch (e) { /* 新浪抽风时退回东财（延 10 分钟，但仍是真数据） */ }
@@ -6820,8 +6828,12 @@
      * 空则继续走下方东财→intraday 兜底。 */
     if (a.rt === 'tx') {
       try {
-        const r = await sinaFut(sinaSymOf(key), a.pxScale || 1);
-        if (r && r.points && r.points.length) return r.points;
+        const r = await sinaFutAuto(key, a);
+        if (r && r.points && r.points.length) {
+          /* v855：把分时昨收挂到数组上，供异动「跨源日涨跌一致性闸」取分钟线 preClose */
+          r.points.preClose = r.preClose || 0;
+          return r.points;
+        }
       } catch (eTx) { /* 落下方兜底链 */ }
     }
     if (a.src === 'cboe') {

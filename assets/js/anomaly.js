@@ -797,6 +797,9 @@
 
           // ---- 六个尺度各自算一遍 ----
           const hits = [];
+          /* v855【P1】窗口极值先收集，dayPct 跨源一致性闸判完后再决定是否喂 VolBank
+           * （换月/跨源矛盾品种当轮不喂，防脏数据污染动态阈值）。 */
+          const _pendingObs = [];
           for (const s of t.scales) {
             const ww = this.winWindow(bars, s.win);
             if (!ww.ok) continue;                 // 粒度不够 / 有缺口 → 该尺度本轮放弃
@@ -815,9 +818,8 @@
               fromT: ww.from.time, fromC: from,
               ratio: Math.abs(chg) / (th.thr || 1)
             });
-            // 顺手喂波动率库（当天窗口极值，只增不减）
             const sm = this.sessionMax(bars, s.win);
-            if (sm > 0) w.VolProfile.VolBank.observe(t.k, s.win, sm);
+            if (sm > 0) _pendingObs.push({ win: s.win, sm: sm });
           }
 
           // 5 分钟窗口的消耗比例：短尺度越线时用它做「同向推力」闸门
@@ -864,9 +866,22 @@
               if (cq && cq.pct != null && isFinite(cq.pct)) { dayPrev = cq.prev; dayPct = +cq.pct; dayFrom = 'quote'; }
             } catch (e) { /* 保持 unknown */ }
           }
+          /* v855【P1 跨源日涨跌一致性闸】报价 dayPct 与分钟线末点/preClose 推算的
+           * dayPct 偏差 >3 个百分点 → 判「换月/跨源矛盾」：矩阵大字回退分钟线口径
+           * （不显示假跌/假涨），并当轮排除异动触发与 VolBank 观测。 */
+          const _minPre = (bars && bars.preClose > 0) ? bars.preClose : (dayPrev > 0 ? dayPrev : 0);
+          const _minDayPct = (barsFresh && _minPre > 0 && last > 0)
+            ? (last - _minPre) / _minPre * 100 : null;
+          const _pctMismatch = !!(barsFresh && dayPct != null && _minDayPct != null
+            && Math.abs(dayPct - _minDayPct) > 3);
+          if (_pctMismatch) { dayPct = _minDayPct; dayFrom = 'prev'; }
           const dayPctVal = dayPct == null ? 0 : dayPct;
           const _barMismatch = !!(barsFresh && q0 && q0.price > 0 && last > 0
             && Math.abs(last / q0.price - 1) > 0.005);
+          /* v855【P1】跨源矛盾品种当轮不喂 VolBank，防脏数据污染动态阈值 */
+          if (!_pctMismatch) {
+            _pendingObs.forEach(o => { if (o.sm > 0) w.VolProfile.VolBank.observe(t.k, o.win, o.sm); });
+          }
 
           const h5thr = (hits.find(x => x.win === 5) || {}).thr || t.t5 || 1;
           const h30thr = (hits.find(x => x.win === 30) || {}).thr || t.t30 || 1;
@@ -1003,7 +1018,7 @@
           const _tradable = _isNoNightIdx
             ? _stOpen
             : (_stOpen || _stPhase === 'pre' || _stPhase === 'post');
-          const _blockHits = dataStale || (stale && _isActive) || !_tradable;
+          const _blockHits = dataStale || _pctMismatch || (stale && _isActive) || !_tradable;
           if (_blockHits) best = null;
 
           /* ---------------- 瞬时脉冲判据（重复提醒状态机 v2 的核心） ----------------

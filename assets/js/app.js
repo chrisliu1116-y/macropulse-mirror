@@ -2987,7 +2987,11 @@
        * 不再因为 |dayPct|<0.01 把 5 分钟窗口涨幅偷偷显示成当日涨跌。 */
       const dayP = (r.dayPct != null) ? r.dayPct : null;
       const bigVal = isBp ? mainChg : (dayP == null ? mainChg : dayP);
-      const up = bigVal >= 0;
+      /* v855【负 bp 标红 + 0 值标红修复】bp 品种用 r.bp 定色（与文字同号，杜绝
+       * 「当日跌+窗口反弹」的红负矛盾）；平盘灰：非 bp <0.005、bp <0.05 判 flat。 */
+      const colorVal = isBp ? r.bp : bigVal;
+      const flat = colorVal != null && Math.abs(colorVal) < (isBp ? 0.05 : 0.005);
+      const up = flat ? null : (colorVal >= 0);
       const hideBig = r.status === 'offline' || r.status === 'dataStale'
         || (r.status === 'quiet' && r.dayPct == null && r.dayFrom === 'unknown');
       const noShort = r.status === 'dataStale' || r.status === 'quoteOnly' || r.status === 'offline';
@@ -3022,10 +3026,10 @@
       if (!dead && !noShort) parts.push(`${winName}振幅${amp}`);
       if (z >= 2 && !dead && !hit && !noShort) parts.push('阈值 ' + Math.round(ratio * 100) + '%');
       const tailFull = parts.join(' · ');
-      return `<button class="mx-cell z${z} h${heatOf(ratio)} ${up ? 'dir-up' : 'dir-down'} st-${r.status}"
+      return `<button class="mx-cell z${z} h${heatOf(ratio)} ${flat ? 'dir-flat' : up ? 'dir-up' : 'dir-down'} st-${r.status}"
           data-k="${esc(r.key)}">
         <span class="mx-n">${esc(r.short)}</span>
-        <b class="${(dead || hideBig) ? '' : up ? 'up' : 'down'}">${hideBig ? '--'
+        <b class="${(dead || hideBig) ? '' : flat ? 'flat' : up ? 'up' : 'down'}">${hideBig ? '--'
           : chgLabel({ chg: bigVal, bp: isBp ? r.bp : null })}</b>
         <span class="mx-tr"><i style="width:${Math.min(100, Math.max(5, ratio * 100)).toFixed(0)}%"></i></span>
         <em class="mx-s">${tailFull}</em>

@@ -96,7 +96,7 @@
      * （实测 95 个 tv 符号穷举：US10Y/US30Y 都返回，唯独 US5Y 缺席），
      * 正确符号是 TVC:US05Y（实测 4.837，update_mode=streaming 真实时）。
      * 东财 171.US5Y 挂掉时兜底链靠它 + Yahoo ^FVX（实测 4.827 同量级）。 */
-    US5Y:  { name: '美债5年',    short: '美债5Y',  src: 'em', secid: '171.US5Y',  dec: 4, grp: 'rate', kind: 'yield', unit: '%', tv: 'TVC:US05Y', invert: true, yh: '^FVX' },
+    US5Y:  { name: '美债5年',    short: '美债5Y',  src: 'em', secid: '171.US5Y',  dec: 4, grp: 'rate', kind: 'yield', unit: '%', tv: 'TVC:US05Y', invert: true, yh: '^FVX', cnbc: 'US5Y' },
     US10Y: { name: '美债10年',   short: '美债10Y', src: 'em', secid: '171.US10Y', dec: 4, grp: 'rate', kind: 'yield', unit: '%', tv: 'TVC:US10Y', invert: true, yh: '^TNX' },
     US30Y: { name: '美债30年',   short: '美债30Y', src: 'em', secid: '171.US30Y', dec: 4, grp: 'rate', kind: 'yield', unit: '%', tv: 'TVC:US30Y', invert: true, yh: '^TYX' },
 
@@ -130,12 +130,11 @@
      *    CNBC @NG.1 realTime:false）—— 宁可显示延迟 10 分钟的真主力价，
      *    也不显示实时的错误合约价；东财挂时 TV NYMEX:NG1! 兜底（同为延迟口径）。
      * 日 K / 分时仍走东财（secid 不变）。 */
-    /* v315 修复「分时尾端垂直跳到当前价」：NG 的分时/报价必须用**同一个合约**。
-     * 新浪 `NG` 是远月（21:41 实测 3.681），而东财主力是 3.266；此前 RT_OVERRIDE
-     * 用 sina `hf_NG` 取分时、东财取昨收/现价，图表把两套合约拼在一起就出现垂直断崖。
-     * 现在改用新浪主力月 NG2612 + sinaRoll 自愈：报价 txSym 与分时 sinaSym 同源；
-     * 换月后由东财连续合约价作锚点，自动校正到最接近的新月。 */
-    NG:    { name: 'NYMEX天然气', short: '天然气', src: 'em', secid: '102.NG00Y', dec: 3, grp: 'energy', kind: 'future', unit: '美元/百万英热', tv: 'NYMEX:NG1!' , hl: 'NATGAS', rt: 'tx', txSym: 'hf_NG2612', sinaSym: 'NG2612', sinaRoll: 'NG'},
+    /* v855【P0 NG 换月假跌根治】移除写死 txSym:'hf_NG2612' / sinaSym:'NG2612'
+     * （腾讯不提供带年月天然气符号、12月合约到期后全空），报价与分时统一走
+     * sinaFut(sinaSymOf('NG')) 同月同源，由 resolveSinaRoll 用东财连续价当锚点
+     * 自动推导主力月，杜绝 TV NYMEX:NG1! 换月拼接出 -7% 假跌。 */
+    NG:    { name: 'NYMEX天然气', short: '天然气', src: 'em', secid: '102.NG00Y', dec: 3, grp: 'energy', kind: 'future', unit: '美元/百万英热', tv: 'NYMEX:NG1!' , hl: 'NATGAS', rt: 'tx', sinaSym: 'NG', sinaRoll: 'NG'},
 
     /* ---------------- 贵金属 ---------------- */
     // 用户口径：黄金用「黄金兑美元」现货，而非 COMEX 期金
@@ -256,19 +255,17 @@
     'YM':  { name: '道指期货',         short: 'YM', src: 'yahoo', sym: 'YM=F', dec: 1, grp: 'glbfut', kind: 'future', unit: '点', tv: 'CBOT_MINI:YM1!' },
     'NK':  { name: '日经225期货',      short: 'NK', src: 'yahoo', sym: 'NKD=F', dec: 1, grp: 'glbfut', kind: 'future', unit: '点', tv: 'CME:NKD1!' },
     'A50': { name: '富时中国A50期货',  short: 'A50', src: 'yahoo', sym: 'XIN9.FGI', dec: 1, grp: 'glbfut', kind: 'future', unit: '点', sess: 'a50' },
-    /* v398【美债5Y 换源：与 US10Y/US30Y 同构走东财优先】旧定义 src:'yahoo' 覆盖了
-     * 前面 line 83 的 src:'em'，导致 5Y 分时每次都落 Yahoo ^FVX（周末不更新、只给
-     * 上周五旧线 + 假 +6.91%）。实测 US10Y/US30Y 走东财 emTrend 拿今天完整 491 根，
-     * 5Y 改用同款 171.US5Y；三层兜底：东财 → CNBC charts/1D(今天实时) → Yahoo。 */
-    'US5Y': { name: '美债5年期收益率', short: '美债5Y', src: 'em', secid: '171.US5Y', dec: 3, grp: 'rate', kind: 'rate', unit: '%' , cnbc: 'US5Y', yh: '^FVX', tv: 'TVC:US05Y' },
+    /* v855【US5Y 重复定义清理】上面 line 99 已定义 US5Y(kind:'yield')，此处 v398 的
+     * 重复定义把 kind 覆盖成 'rate'、dec 4→3，导致 5Y 显示相对变动率 %、10Y/30Y 显示 bp
+     * 的单位分裂。删除重复定义，统一走 line 99（kind:'yield'，cnbc 兜底已在 line 99 补）。 */
     /* v357【US2Y 已整只剔除】确认与 IP 封禁无关：报价 CNBC 可通，但 2 年期
      * 分钟序列客观不存在（东财 133.US2Y 断连/空体、CNBC bars 8 变体全 404、
      * Yahoo ^IRX 是 13 周国库券不是 2 年期），且拒绝用 2YY=F 期货推算冒充。
      * 日 K 的财政部曲线虽有 2 Yr 列，但点进去分时永远失败，留着只会误导。 */
     /* v310【中债真指数】CNBC restQuote 实测 CN10Y 返回 China 10 Year Bond；
      * 与 511260/511090 国债 ETF 并存，指数本身不冒充、ETF 作实时参考。 */
-    'CN10Y': { name: '中债10年期国债收益率', short: '中债10Y', src: 'cnbc', cnbc: 'CN10Y', dec: 3, grp: 'rate', kind: 'rate', unit: '%' },
-    'CN30Y': { name: '中债30年期国债收益率', short: '中债30Y', src: 'cnbc', cnbc: 'CN30Y', dec: 3, grp: 'rate', kind: 'rate', unit: '%' },
+    'CN10Y': { name: '中债10年期国债收益率', short: '中债10Y', src: 'cnbc', cnbc: 'CN10Y', dec: 3, grp: 'rate', kind: 'yield', unit: '%' },
+    'CN30Y': { name: '中债30年期国债收益率', short: '中债30Y', src: 'cnbc', cnbc: 'CN30Y', dec: 3, grp: 'rate', kind: 'yield', unit: '%' },
     /* ===== v303【中债实时参考】中债 10Y/30Y 收益率没有稳定免费直连，
      * 用两只国债 ETF（腾讯/东财双源、交易时段逐笔）作为高可靠实时参考，
      * 搜「中国国债 / 中债10Y / 30年国债」都能命中；国债期货 TL/T 已在 bondfut 组。 */
