@@ -289,6 +289,9 @@
      '汇金.{0,6}(增持|入市|买入)|国家队.{0,4}(入市|增持|买入)|' +
      '(下调|调整|取消|降低|减半).{0,12}印花税|印花税.{0,10}(下调|调整|取消|降低|减半)|' +
      '特别国债|中央经济工作会议|政治局会议.{0,12}(经济|部署|定调)|国常会.{0,12}(部署|决定|通过)|' +
+     /* v141【桶C·台账 #153】国常会/国务院常务会议稿件在 A 通道收紧为需实质政策信号后，
+      * 无实质信号的常规会议（仍具有高层会议属性）回落本 B/中国政策 留档，不再落杂讯 C。 */
+     '国常会|国务院常务会议|' +
      /* v74【桶A 词表缺漏·误判台账 #95】资本市场稳市政策部署类通用表述：
       * 「维护资本市场平稳运行」「中长期资金入市政策文件」「国常会表态发力稳市」
       * 「平准基金功能优化」都是国务院/监管层直接作用于A股价格的政策表态，
@@ -1523,13 +1526,20 @@
 
   /* ---------------- 第 3 步：A 级 6 大支柱 ---------------- */
   /** 抽出标题里所有百分比数字（取最大绝对值） */
+  /* v141【桶B·台账 #153】预测/假设语境的百分比不是已发生的涨跌幅：
+   * 「潜在涨幅超50%」「目标涨幅30%」「上涨空间25%」是研报/分析师的预测值，
+   * 不得喂给行情异动阈值（分析师观点借预测数字顶进 A 的根因）。统一在数值提取层剥离。 */
+  /* 结构式：预测词 + ≤8 字内出现幅度名词（涨幅/升幅/跌幅/空间/幅度）+ 数值% 才剥离；
+   * 「财报超预期 盘后暴涨12%」的“预期”不是预测这 12% 涨幅 — 幅度名词不在其后 → 不剥。 */
+  const FORECAST_PCT = /(?:(?:潜在|预期|预计|预测|目标|理论|看涨|看跌)[^，。；]{0,8}?(?:涨幅|升幅|跌幅|空间|幅度)|上涨空间|下跌空间|上行空间|下行空间|反弹空间|涨幅空间|看涨空间|看跌空间)\s*(?:超|达|逾|约|为|可达|超过|将达)?\s*\d+(?:\.\d+)?\s*%/g;
   function maxPctOf(head) {
     /* 「100%股权 / 51%股份 / 30%持股」是持股比例，不是涨跌幅。
      * 实跑踩过：「湖南黄金：拟43.34亿元购买黄金天岳100%股权、中南冶炼100%股权」
      * 被判 A 级贵金属 —— 就是这里的 100% 被当成 100% 涨幅，直接过了支柱 3 的 ≥2%。 */
     const cleaned = String(head || '')
       .replace(/\d+(?:\.\d+)?\s*%\s*的?(?:股权|股份|持股|表决权|权益|股本|股份总数|仓位|质押|营收|收入|占比|受损|产能|生产能力|stake)/gi, '')
-      .replace(/(?:入股|累计(?:上涨|下跌|跌幅|涨幅)[^，。；]{0,6})\d+(?:\.\d+)?\s*%/g, '');
+      .replace(/(?:入股|累计(?:上涨|下跌|跌幅|涨幅)[^，。；]{0,6})\d+(?:\.\d+)?\s*%/g, '')
+      .replace(FORECAST_PCT, '');
     const re = /(\d+(?:\.\d+)?)\s*%/g;
     let m, mx = 0;
     while ((m = re.exec(cleaned))) {
@@ -1549,7 +1559,9 @@
    * 所以凡是被「进口/出口/产量/库存/消费量/开工率…」修饰的百分比，
    * 一律不计入价格阈值（这些走 B 级宏观数据）。
    */
-  const QTY_METRIC = /(进口|出口|产量|产能|库存|消费量|需求量|供应量|加工量|装船量|发货量|销售量|到港量|开工率|钻井数|订单量|进口量|出口量|失业人数|申请人数|持仓量|交付量|运量)/;
+  /* v141【桶B·台账 #153】储备量（黄金储备/外汇储备/储备资产）的同比变动是数量指标，
+   * 不是金价/汇率涨跌：补入 QTY_METRIC，避免「…黄金储备同比大增32%」被当金价涨幅。 */
+  const QTY_METRIC = /(进口|出口|产量|产能|库存|储备|消费量|需求量|供应量|加工量|装船量|发货量|销售量|到港量|开工率|钻井数|订单量|进口量|出口量|失业人数|申请人数|持仓量|交付量|运量)/;
   const PRICE_WORD = /(价格|油价|金价|铜价|期价|现货|售价|报价|涨|跌|升|降幅|涨幅|收于|报收)/;
 
   /** 只取「价格语境」的百分比（数量指标的 % 不算） */
@@ -1558,7 +1570,8 @@
      * 「购买…100%股权」的 100 不是涨幅（湖南黄金那条就是这么被捞成 A 的）。 */
     const s = String(head || '')
       .replace(/\d+(?:\.\d+)?\s*%\s*的?(?:股权|股份|持股|表决权|权益|股本|股份总数|仓位|质押|营收|收入|占比|受损|产能|生产能力|stake)/gi, '')
-      .replace(/(?:入股|累计(?:上涨|下跌|跌幅|涨幅)[^，。；]{0,6})\d+(?:\.\d+)?\s*%/g, '');
+      .replace(/(?:入股|累计(?:上涨|下跌|跌幅|涨幅)[^，。；]{0,6})\d+(?:\.\d+)?\s*%/g, '')
+      .replace(FORECAST_PCT, '');
     const re = /(\d+(?:\.\d+)?)\s*%/g;
     let m, mx = 0;
     while ((m = re.exec(s))) {
@@ -1687,11 +1700,17 @@
      * 都是监管层直接作用于 A 股价格的政策表态，属于同样的政策支柱。
      * 只在既有 return true 分支内扩主体词与动作词，不新增任何早退分支。 */
     /* 美国主体不算中国政策支柱（与 normCat 的美国判断同口径，避免扩词误伤） */
+    /* v141【桶C·台账 #153】国常会/政治局会议类稿件：仅方向性口号（「推动…持续健康发展」）
+     * 没有财政/货币/降准降息/流动性/消费/地产/资本市场/科技专项/资金工具等实质政策信号时
+     * 不构成宏观定价政策，不享受本 A 通道（自然回落 B 留档会议本身）。 */
+    const MEETING_TOP = /国常会|国务院常务会议|政治局会议|中央经济工作会议|中央金融工作会议/;
+    const POLICY_SUBSTANCE = /财政|货币|降准|降息|利率|存款准备金|LPR|MLF|逆回购|流动性|专项债|特别国债|赤字|减税|退税|扩内需|消费|内需|地产|房地产|楼市|住房|资本市场|股市|中长期资金|稳市|平准基金|科技专项|专项资金|设备更新|以旧换新|两新|两重|资金|补贴|贴息|再贷款|专项借款|宏观政策|逆周期|经济工作|经济形势|就业|粮食|农业/;
     const _usPolicy = /美国|美方|华盛顿|白宫|美联储|SEC|美国证监会|美财政部|美国财政部|美国监管部门/.test(t);
     if (!_usPolicy && (/国务院|政治局|中央经济工作会议|中央金融工作会议|国常会/.test(t)
          || (/证监会|金融监管总局|监管部门|监管层|监管机构|监管/.test(t) && !/证监局/.test(t)
              && /资本市场|中长期资金|稳市|平准基金|汇金|国家队|入市/.test(t)))
-      && /报告|印发|发布|决定|部署|通知|意见|方案|维护|推动|优化|发力|平稳运行|稳市|入市/.test(t)) return true;
+      && /报告|印发|发布|决定|部署|通知|意见|方案|维护|推动|优化|发力|平稳运行|稳市|入市/.test(t)
+      && !(MEETING_TOP.test(t) && !POLICY_SUBSTANCE.test(t))) return true;
     /* v105：监管部门调整融资融券/保证金比例是资本市场政策工具（与上面「证监会+资本市场」同型），
      * 独立成支不混进国务院分支：收紧/上调/下调/恢复都算实质监管动作 → A。
      * 背景：v105 修掉「保证金」误配「证金」后，守门用例「证监会收紧融券业务，上调保证金比例」
@@ -1779,10 +1798,17 @@
     if (CRO_SEMI6.test(t) && /火灾|停产|停工|缺陷|推迟出货|断供|爆炸/.test(t)) return true;
 
     /* ---- 支柱 3：战略大宗、汇率攻防、供给源头 ---- */
+    /* v141【桶C·台账 #153】黄金储备/官方储备/外汇储备的变动是储备量指标，不是金价行情：
+     * 储备语境下只保留全球主要央行/宏观权重主体（中国央行/外汇局、美联储、欧洲央行、
+     * 日本央行、英国央行、世界黄金协会/IMF 汇总）的定价权重；普通中小国家的储备数字
+     * 不具市场定价权，不得走贵金属行情通道进 A（桶B 已在 QTY_METRIC 剥离储备百分比）。 */
+    const GOLD_RESERVE_STAT = /(?:黄金|官方|外汇|国际)储备|储备资产/;
+    const GOLD_MAJOR_HOLDER = /中国央行|人民银行|外管局|外汇管理局|美联储|欧洲央行|欧央行|日本央行|英国央行|英格兰银行|世界黄金协会|国际货币基金组织|IMF/;
     /* 只认期货与现货源头（COMEX / 伦敦金 / 布伦特 / WTI / 上期所原油）。
      * 黄金股、贵金属 ETF、板块高开都属于「股票」，不是大宗资产本身。 */
     if (/黄金|金价|XAU|COMEX/.test(t) && (_instPricePct(t, /黄金|金价|XAU|COMEX/) >= THRESHOLDS.PCT_GOLD_OIL_A || /历史新高|创历史/.test(t))
       && !MARKET_OUTLOOK_TONE.test(t)
+      && (!GOLD_RESERVE_STAT.test(t) || GOLD_MAJOR_HOLDER.test(t))
       && !/板块|ETF|黄金股|概念|个股|赤峰|山东黄金|紫金|晓程|中金黄金/.test(t)) return true;
     // v94：国际原油单日 ≥4% 或结算价大幅收涨/跌或大跌破关键位进 A；多品种盘面汇总需原油自身 ≥7%
     if (/布伦特|布油|WTI|美油|原油|油价/.test(t)
@@ -2012,7 +2038,10 @@
       && !_aiCapexThirdParty(t)
       && (/(?:只租不卖|不再向.{0,12}直接出售芯片|每块GPU.{0,10}先拿|(?:减收|营收.{0,8}减少).{0,8}\d{2,}亿美元|大陪审团传票|内部控制.{0,8}重大缺陷|总检察长.{0,30}调查|重大州级调查|董事会遭.{0,8}起诉|(?:暂停|叫停).{0,14}(?:数据中心|算力合作|潜在交易)|(?:\d{2,3}亿|千亿)美元.{0,10}(?:芯片项目|融资|算力)|回购.{0,10}扩大\d{2,}亿美元|许可致损\d{2,}亿美元|芯片自毁新规)/.test(t))) return true;
     if (/(?:白宫.{0,6}(?:人工智能|AI|超级智能)协议|延长.{0,6}贸易休战|(?:[2-9]\d|\d{3})%关税威胁|签署贸易协议|利用人工智能强化.{0,6}网络安全)/.test(t) || (/征收(?:[2-9]\d|\d{3})%关税/.test(t) && !(MINOR_COUNTRY_RE.test(t.replace(/^.{0,12}[，,｜|]/, '').slice(0, 12)) && !/美国|美方|特朗普|川普|中国|中方|欧盟|日本|韩国/.test(t.replace(/^.{0,12}[，,｜|]/, '').slice(0, 12))))) return true;
-    if (!MARKET_OUTLOOK_TONE.test(t) && ((((_isMoveSubjectIn(t, US_MAG7) || _isMoveSubjectIn(t, /\bNVIDIA\b/i))
+    /* v141【桶C·台账 #153】主观研报/交易观点（多头空头、押注、看好、目标价空间）不是龙头
+     * 自身的行情异动：分析师观点稿不得借龙头名 + 预测涨幅数字抬进 A。 */
+    const STAKE_VIEW = /多头|空头|押注|看好|看多|看空|目标价|目标涨幅|潜在涨幅|潜在空间|上涨空间|看涨空间|看跌空间|研报|荐股/;
+    if (!MARKET_OUTLOOK_TONE.test(t) && !STAKE_VIEW.test(t) && ((((_isMoveSubjectIn(t, US_MAG7) || _isMoveSubjectIn(t, /\bNVIDIA\b/i))
         && !FIRM_NOT_SELF.test(t) && !/商品期货|期货主力|主力合约|早盘收盘|午盘收盘/.test(t)
         && (mx >= VOL_THRESHOLDS.MAG7_A || /腰斩|halve from record high|回撤50%|市值(?:增加|蒸发).{0,6}(?:\d{3,}亿美元|\d+(?:\.\d+)?万亿)|\d+万亿市值化为乌有/.test(t))
         && !/身家腰斩|历史数据却站在多头|终将再创新高|持股信心动摇/.test(t)))
@@ -2026,8 +2055,13 @@
      * 「上交所召开并购重组专题座谈会，『并购六条』以来沪市新增披露资产重组 1859 单」
      * 「上海证券交易所召开并购重组研讨会」
      * 这类是资本市场制度信号，不是普通会议。 */
+    /* v141【桶C·台账 #153】交易所向单一公司下发的问询函/关注函/监管函等是例行信披监管，
+     * 不是交易所层面的并购重组制度信号：带监管函件类型词时不走本制度级通道
+     * （普通非龙头公司的问询函/筹划重组自然回落 B/C）。 */
+    const EXCH_LETTER = /问询函|关注函|监管函|警示函|监管工作函|纪律处分|通报批评|公开谴责/;
     if (/(上海|深圳|北京)?证券交易所|上交所|深交所|北交所/.test(t)
-      && /并购重组|资产重组|并购六条|重组新政|退市新规|注册制|交易制度|座谈会|研讨会/.test(t)) return true;
+      && /并购重组|资产重组|并购六条|重组新政|退市新规|注册制|交易制度|座谈会|研讨会/.test(t)
+      && !EXCH_LETTER.test(t)) return true;
     if (/程序化|高频|量化/.test(t) && /新规|收费|报备|监管|细则/.test(t)) return true;
     if (/公募基金费率|费率改革/.test(t)) return true;
     if (/保险资金/.test(t) && /权益|投资比例/.test(t)) return true;
@@ -3217,7 +3251,8 @@
       /* v133【桶C·台账 #146】补通用关税动作语「(加征|征收|开征)…关税」：
        * 总统本人放话对某类商品加征/征收关税属实质政策动作（与已有 签署…关税 / nn%关税 同族），
        * 仅在有承诺动词（TRUMP_COMMIT）同现时才进 A；第三方复盘既有行动仍由下方守门挡回 B。 */
-      const TRUMP_ACT = /买入|卖出|抛售|做空|做多|抄底|出兵|封锁|世纪同框|抓捕|逮捕|引渡|制裁|退出|撕毁|断交|下令|指示|批准|签署.{0,12}(?:贸易协议|人工智能协议|AI协议|超级智能协议|国家安全总统备忘录|关税|行政令)|加入.{0,10}(?:白宫|人工智能|AI|超级智能)协议|延长.{0,6}贸易休战|(?:[2-9]\d|\d{3})%关税|(?:加征|征收|开征)[^，。；]{0,10}关税|解雇|撤换/;
+      const TRUMP_ACT = /买入|卖出|抛售|做空|做多|抄底|出兵|封锁|世纪同框|抓捕|逮捕|引渡|制裁|退出|撕毁|断交|下令|指示|批准|签署.{0,12}(?:贸易协议|人工智能协议|AI协议|超级智能协议|国家安全总统备忘录|关税|行政令)|加入.{0,10}(?:白宫|人工智能|AI|超级智能)协议|延长.{0,6}贸易休战|(?:[2-9]\d|\d{3})%关税|(?:加征|征收|开征)[^，。；]{0,10}关税|解雇|撤换/;
+
       /* v125【桶C·台账 #138】极窄双锁：仅核心资产域（芯片/半导体/人工智能/AI/出口管制/关税/贸易/制裁）
        * + 重大法案/禁令/行政令 + 决定性拍板/拒签/转向简称动词（签/不签/拒签/否决/叫停等）。
        * 收紧 v124 过宽的泛词；简称拒签/不签动词属决定性表态，
@@ -3613,13 +3648,19 @@
     const INDUSTRY_BUYBACK = /科创板|创业板|北交所|两市|A股|港股|全市场|上市公司|多家/
       .test(head) && /回购/.test(head) && !/^[\u4e00-\u9fa5A-Za-z]{2,10}\s*[：:]/.test(head);
     const NOT_GEO_MACRO = !/无人机|导弹|空袭|胡塞|也门|伊朗|乌克兰|俄罗斯|普京|顿巴斯|贝森特|雷扎伊|霍尔木兹|EIA报告|OPEC月报|IEA月报|API原油|隔夜回购利率/.test(head) && !/^报道[：:]英伟达/.test(head);
+    /* v141【桶C·台账 #153】交易所/证监会对单一公司下发问询函/关注函/监管函属于公司事项
+     * （信披监管函件），归入 firmNews 后由既有「问询函→C/公司事项」出清，不再落在
+     * 公司重大 B 或制度级政策 A。通用主体/动作结构，不针对任何具体公司。 */
+    const REG_LETTER_TO_FIRM = /(?:交易所|上交所|深交所|北交所|证监局|证监会|监管机构|监管部门).{0,24}?(?:下发|发出|出具|送达|披露).{0,10}?(?:问询函|关注函|监管函|警示函|告知书)/;
     const firmNews = NOT_GEO_MACRO && (
-      firmHead || (isFirmEvent(head) && !INDUSTRY_BUYBACK) ||
+      firmHead || (isFirmEvent(head) && !INDUSTRY_BUYBACK) || REG_LETTER_TO_FIRM.test(head) ||
       (stocks && stocks.length && FIRM_MATTER.test(head) && !MACRO_SUBJECT.test(head)) ||
       (FIRM_DEBT.test(head) && !MACRO_SUBJECT.test(head)) ||
       (FIRM_EARNINGS.test(head) && !/汇金|国家队|央行|财政部|平准基金|社保基金/.test(head)));
     if (firmNews) {
-      if (/未达|不存在|未构成|澄清|异动公告|风险提示|说明公告|问询函|关注函回复/.test(head)) {
+      /* v141【桶C·台账 #153】交易所/证监会对单一公司的监管函件（问询函/关注函/监管函/
+       * 警示函/监管工作函）与澄清/风险提示同属例行信披事项 → 公司事项 C 出清。 */
+      if (/未达|不存在|未构成|澄清|异动公告|风险提示|说明公告|问询函|关注函|监管函|警示函|监管工作函/.test(head)) {
         return ['C', '公司事项'];
       }
       const probe = head + ' ' + String(brief || '').slice(0, 150);
@@ -3837,7 +3878,10 @@
     }
 
     // 5) B 级匹配循环
-    if (/外汇储备|黄金储备|储备资产|外储规模/.test(head)) return ['B', '宏观数据'];
+    /* v141【桶C·台账 #153】储备数据（黄金储备/外汇储备/储备资产/外储规模）：
+     * 中小经济体（MINOR_COUNTRY_RE）无全球定价权 → 小国杂讯 C 出清；
+     * 主要经济体仍 B/宏观数据 留档（能否 A 由上方黄金储备主要央行通道与央行政策分支决定）。 */
+    if (/外汇储备|黄金储备|储备资产|外储规模/.test(head)) return MINOR_COUNTRY_RE.test(head) ? ['C', '小国杂讯'] : ['B', '宏观数据'];
     for (let _bi = 0; _bi < B_RE.length; _bi++) {
       const [r, cat] = B_RE[_bi];
       if (r.test(scope)) { _mark('B_RE[' + _bi + ']', 'B_RE'); return ['B', cat]; }
@@ -3939,7 +3983,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 138;
+  const GRADE_VER = 139;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -4190,6 +4234,7 @@
     WIN_ROUND: 3 * 86400000,   // 同轮 dedupe 字面比较窗
     WIN_SYNC: 6 * 3600000,     // 跨轮 / 同主体同议题 / 地缘 / 人事
     WIN_BURST: 2 * 3600000,    // 同一波行情
+    WIN_ECHO: 15 * 60 * 1000,  // 同资产同方向同诱因的跨源复述改写（v141 台账#153）
     WIN_BODY: 12 * 3600000,    // 正文交叉判重
     WIN_DELAY_REPOST: 12 * 3600000, // 延迟转载：仅规范化后近乎同标题可放宽到此窗（不拉长普通同主题窗）
     // 延迟转载近乎同标题阈值（规范化后 exact 或 Dice ≥ 0.93，且无数字/槽位冲突）
@@ -4219,6 +4264,9 @@
     if (_mb) _raw = _mb[1];
     return _raw.replace(WIRE_PREFIX, '')
       .replace(TITLE_NOISE, '')
+      /* v141【桶B·台账 #153】标准企业后缀（股份有限公司/有限责任公司/有限公司/集团股份）在
+       * 简称 vs 全称的跨源改写里造成差异：归一化时统一剥离（「XX股份有限公司」→「XX」）。 */
+      .replace(/(?:集团)?股份有限公司|集团股份|有限责任公司|有限公司/g, '')
       .replace(/[\s\u3000]/g, '')
       .replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
   }
@@ -4874,7 +4922,9 @@
      * 补通用英文涨跌词（含词边界，避免 downgrade/downside 之类误命中），
      * 与中文方向同等处理；纯数字/无关词仍返回 null。 */
     const DOWN = /跌|下挫|走低|跳水|暴跌|重挫|下行|回落|\b(?:fell|fall|falls|fallen|dropped?|drops?|declined?|slipped?|slump(?:ped)?|plunged?|tumbled?|sank|sunk|down|lower|weaker|loss|lost)\b/i;
-    const UP = /涨|走高|拉升|暴涨|上扬|上行|攀升|\b(?:rose|rise|rises|risen|gained?|gains?|climbed?|soared?|surged?|jumped?|up|higher|stronger|rallied?|advance[sd]?)\b/i;
+    /* v141【桶B·台账 #153】补通用急涨词：飙升/大涨/急涨（原表缺「飙升」→「飙升18%」dir=0 返回 null，
+     * sameMoveBurst 与幅度差闸整体失效）。 */
+    const UP = /涨|飙升|走高|拉升|暴涨|大涨|急涨|上扬|上行|攀升|\b(?:rose|rise|rises|risen|gained?|gains?|climbed?|soared?|surged?|jumped?|up|higher|stronger|rallied?|advance[sd]?)\b/i;
     const dir = DOWN.test(s) ? -1 : UP.test(s) ? 1 : 0;
     if (!dir) return null;
     return { pct: parseFloat(m[1]), dir: dir };
@@ -4893,6 +4943,43 @@
     try { ka = tagAssets(x.title, '').map(z => z.k); } catch (e) {}
     try { kb = tagAssets(y.title, '').map(z => z.k); } catch (e) {}
     if (!ka.length || !kb.length) return false;
+    return ka.some(k => kb.indexOf(k) >= 0);
+  }
+
+  /* v141【桶C #153·去重】同资产 + 同方向 + 同核心诱因的跨源复述改写（一条带具体百分比、
+   * 一条纯文字描述）15 分钟（WIN_ECHO）内合并。三槽：① tagAssets 资产键有交集
+   * ② 涨跌方向一致（飙升/大涨 vs 暴跌/重挫；中英方向词）③ 核心诱因同族
+   * （关税/货币/地缘/供给/美元/需求）。数字槽位冲突则不合（幅度不同步）。边界突破单独事件不参与。 */
+  const ECHO_DIR_UP = /飙升|暴涨|大涨|急涨|拉升|大幅上涨|上涨|走高|涨超|涨逾|收涨|攀升|反弹|走强|\b(?:soar(?:ed)?|surge[ds]?|jump(?:ed)?|rallied?|rally|climb(?:ed)?|rise|rose|gain(?:ed)?s?)\b/i;
+  const ECHO_DIR_DOWN = /暴跌|大跌|急跌|重挫|跳水|大幅下跌|下跌|走低|跌超|跌逾|收跌|回落|走弱|\b(?:plunge[ds]?|slump(?:ped)?|tumble[ds]?|drop(?:ped)?|fall|fell|decline[ds]?|sink|sank)\b/i;
+  const ECHO_TRIGGERS = [
+    /关税|加征|贸易战|贸易摩擦|出口管制|征税/,
+    /降息|加息|利率|美联储|央行|货币政策|流动性/,
+    /地缘|冲突|战争|袭击|空袭|封锁|制裁|停火|大选/,
+    /减产|增产|供给|库存|产量|停产|罢工|OPEC/i,
+    /美元指数|美元走强|美元走弱|汇率/,
+    /需求|消费|刺激|复苏|衰退/,
+  ];
+  function echoDir(s) {
+    const t = String(s || '');
+    const up = ECHO_DIR_UP.test(t), dn = ECHO_DIR_DOWN.test(t);
+    return (up && !dn) ? 1 : (dn && !up) ? -1 : 0;
+  }
+  function sameAssetEcho(x, y) {
+    if (!x || !y) return false;
+    if (Math.abs((x.ts || 0) - (y.ts || 0)) > DEDUP_CONFIG.WIN_ECHO) return false;
+    const A = String(x.title || ''), B = String(y.title || '');
+    const da = echoDir(A), db = echoDir(B);
+    if (!da || !db || da !== db) return false;
+    if (/(升破|跌破|突破|失守|站上|涨破)\s*[\d,]{3,}/.test(A) || /(升破|跌破|突破|失守|站上|涨破)\s*[\d,]{3,}/.test(B)) return false;
+    if (!ECHO_TRIGGERS.some(re => re.test(A) && re.test(B))) return false;
+    /* 两边都有 % 时幅度差须同一波（与 sameMoveBurst 同阈值）：18% vs 6% 是两波，不合 */
+    const pa = pctDir(A), pb = pctDir(B);
+    if (pa && pb && Math.abs(pa.pct - pb.pct) > DEDUP_CONFIG.DIFF_PCT_MAX) return false;
+    if (numConflict(normTitle(A), normTitle(B))) return false;
+    let ka = [], kb = [];
+    try { ka = tagAssets(A, '').map(z => z.k); } catch (e) {}
+    try { kb = tagAssets(B, '').map(z => z.k); } catch (e) {}
     return ka.some(k => kb.indexOf(k) >= 0);
   }
 
@@ -4953,7 +5040,43 @@
     }
     return false;
   }
+  /* v141【桶B·台账 #153】监管机构函件结构判重：
+   * 「上交所向X下发问询函…」vs「上交所发布关于X股份有限公司筹划…问询函」这类同一函件的
+   * 简称/全称改写，按结构槽位判同：同监管机构 + 同公司主体 + 同函件类型 + 数字槽位不冲突
+   * （时间窗由 dupVerdict 的 win 统一管）。公司名经 normTitle 已剥离股份有限公司等后缀，
+   * 主体从「向/关于/对 + 主体 + 动作」抽取。 */
+  const REG_LETTER_RE = /(问询函|关注函|监管函|警示函|监管工作函|纪律处分|通报批评|公开谴责)/;
+  const REG_AUTH_RE = /(上海证券交易所|深圳证券交易所|北京证券交易所|上交所|深交所|北交所|证监会|证监局)/;
+  function regLetterFirm(s) {
+    const n = normTitle(s);
+    const m = n.match(/(?:向|关于|对)([\u4e00-\u9fa5A-Za-z]{2,10}?)(?=下发|发出|出具|送达|筹划|重大|资产|收购|重组|拟|问询函|关注函|监管函|警示函|的|$)/);
+    return m ? m[1] : '';
+  }
+  function sameRegLetter(a, b) {
+    const ta = String(a || ''), tb = String(b || '');
+    const la = ta.match(REG_LETTER_RE), lb = tb.match(REG_LETTER_RE);
+    if (!la || !lb || la[1] !== lb[1]) return false;
+    const aa = ta.match(REG_AUTH_RE), ab = tb.match(REG_AUTH_RE);
+    if (!aa || !ab || aa[1] !== ab[1]) return false;
+    if (numConflict(normTitle(ta), normTitle(tb))) return false;
+    const fa = regLetterFirm(ta), fb = regLetterFirm(tb);
+    return !!fa && fa === fb;
+  }
+  /* v141：监管函件主体闸 —— 两边都是监管函件时，不同公司/不同监管机构/不同函件类型
+   * 一律视为冲突（防「…下发问询函 涉筹划重大资产重组」这类长共用串把不同公司的函件误合）。 */
+  function regLetterClash(t1, t2) {
+    const a = String(t1 || ''), b = String(t2 || '');
+    const la = a.match(REG_LETTER_RE), lb = b.match(REG_LETTER_RE);
+    if (!la || !lb) return false;
+    if (la[1] !== lb[1]) return true;
+    const aa = a.match(REG_AUTH_RE), ab = b.match(REG_AUTH_RE);
+    if (aa && ab && aa[1] !== ab[1]) return true;
+    const fa = regLetterFirm(a), fb = regLetterFirm(b);
+    if (fa && fb && fa !== fb) return true;
+    return false;
+  }
   function sameFirmAction(a, b) {
+    if (sameRegLetter(a, b)) return true;
     if (!FIRM_ACT.test(a) || !FIRM_ACT.test(b)) return false;
     const na = firmNameOf(a), nb = firmNameOf(b);
     if (!na || na !== nb) return false;   // 主体不同（丰田 vs 本田）绝不合
@@ -5095,7 +5218,7 @@
       const ga = DEDUP_GEO.filter(g => A0.indexOf(g) >= 0);
       const gb = DEDUP_GEO.filter(g => B0.indexOf(g) >= 0);
       const geoClash = ga.length > 0 && gb.length > 0 && !ga.some(g => gb.indexOf(g) >= 0);
-      if (firmClash || geoClash || macroSlotConflict(A0, B0) || dirPolarityConflict(A0, B0)) return false;
+      if (firmClash || geoClash || macroSlotConflict(A0, B0) || dirPolarityConflict(A0, B0) || regLetterClash(A0, B0)) return false;
     }
     if (sameNorm(normTitle(t1), normTitle(t2))) return true;
     /* 冒号前半截是发言主体、各源写法不同（「欧洲央行管委诺特」/「欧洲央行行长候选人诺特」），
@@ -5326,6 +5449,9 @@
   }
 
   function sameSyncEvent(t1, t2) {
+    /* v141【台账 #153·去重】监管函件主体闸：不同公司/不同机构/不同函件类型不得因
+     * 「同交易所+同议题」被当成同主体同议题合并（发函对象才是主体）。 */
+    if (regLetterClash(t1, t2)) return false;
     const a = normTitle(t1), b = normTitle(t2);
     /* personHead 必须吃「原始标题」：normTitle 会把冒号「：」和动词前后结构抹平，
      * 「特朗普：…」变成「特朗普…」后人名识别就失效了。 */
@@ -5344,6 +5470,11 @@
       isPerson = !!pa && !!pb;
     }
     if (numConflict(a, b)) return false;
+    /* v141：同波行情幅度须一致（18% vs 6% 是两波）；单位数「6%」进不了 numsOf，这里用 pctDir 补闸。 */
+    {
+      const xa = pctDir(String(t1 || '')), xb = pctDir(String(t2 || ''));
+      if (xa && xb && Math.abs(xa.pct - xb.pct) > DEDUP_CONFIG.DIFF_PCT_MAX) return false;
+    }
     const ta = syncTopicOf(a), tb = syncTopicOf(b);
     if (!ta || ta !== tb) return false;      // 同人不同议题（AI vs 关税）不并
     if (dirConflict(a, b)) return false;
@@ -5701,8 +5832,11 @@
        *
        * 判据：同事件时取更长的标题（信息量更大），
        * 但英文标题仍然让位给中文标题。 */
-      if (same && cjkCount(it.title) >= 2 && it.title.length > target.title.length
-          && cjkCount(target.title) >= 2) {
+      /* v141：同事件合并时，含具体数值百分比的事实型标题优先（即便略短）——
+       * 「XX铜价一度飙升18%…」与纯文字「…铜价大幅飙升」合并时保留带具体数值的主条。 */
+      const _facts = (s) => (String(s).match(/\d+(?:\.\d+)?\s*%/g) || []).length;
+      if (same && cjkCount(it.title) >= 2 && cjkCount(target.title) >= 2
+          && (it.title.length > target.title.length || _facts(it.title) > _facts(target.title))) {
         target.title = it.title;
         titleChanged = true;
       }
@@ -5900,6 +6034,8 @@
     if (dt <= DEDUP_CONFIG.WIN_BODY && sameNewsBody(a, b)) return { dup: true, rule: 'sameNewsBody' };
     /* ③ 同一波行情（窗口在 sameMoveBurst 内部） */
     if (sameMoveBurst(a, b)) return { dup: true, rule: 'sameMoveBurst' };
+    /* ③b v141：同资产同方向同诱因的跨源复述改写（15 分钟窗，纯文字一侧无数字） */
+    if (sameAssetEcho(a, b)) return { dup: true, rule: 'sameAssetEcho' };
     return { dup: false, rule: 'none' };
   }
 
@@ -6020,7 +6156,7 @@
             }
             if (macroBest >= 0) continue;   // 已有宏观槽位主条命中，不被其他较松判据改选
             dup = k;
-            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst');
+            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho');
             break;
           }
           if (!dup) { kept.push(it); continue; }
