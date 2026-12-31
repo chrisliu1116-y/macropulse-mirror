@@ -877,7 +877,26 @@
   const EVENT_SUBJECT = /(美联储|FOMC|欧洲央行|日本央行|英国央行|中国央行|人民银行|央行|OPEC|欧佩克|伊朗|以色列|俄罗斯|乌克兰|美国|中国|欧盟|特朗普|鲍威尔|沙特|胡塞|财报|业绩|非农|CPI|PPI|PCE|GDP|PMI|EIA|API|库存|产量|减产|增产|制裁|关税|袭击|冲突|停火|降息|加息|决议|声明|宣布|辞职|当选|法案|协议|收购|并购|破产|违约|回购|增持|减持|草案|投票|通过|谈判|会议|选举)/;
   const CAUSAL_LINK = /因为|由于|受.{0,12}(影响|拖累|提振|打压|推动)|导致|引发|推动|拖累|提振|打压|刺激|在.{0,14}(之际|背景下)/;
 
+  /* v862【异动归因防同义反复 · 纯行情播报硬过滤】
+   * 现场：铜/美元 +12.08%（5分钟窗口）被归因到「纽约期铜直线拉升，日内一度大涨超12%…」——
+   * 标题只有价格走势/点位，没有外部驱动事件，用它解释同一段行情是同义反复。
+   * 旧 newsKind 把 title+brief+summary+text 拼成一段：标题是纯行情、正文尾部带一句
+   * 「消息面上…关税…」也会判成 cause，本地 newsFor 与 LLM collectRawNews 候选池都会放进来。
+   * 现在：标题命中价格走势描述且不含因果/外部事件词 → 判为纯行情播报（echo），
+   * 在公共候选层直接剔除，不进本地归因与 LLM 候选；标题带明确事件的不受影响。 */
+  const PRICE_ACTION_RE = /直线拉升|直线跳水|快速拉升|快速下跌|短线拉升|短线下挫|迅速拉升|迅速跳水|大幅拉升|大幅下挫|持续拉升|持续走低|震荡走高|震荡走低|冲高回落|拉升|跳水|闪崩|崩盘|飙升|暴涨|暴跌|大涨|大跌|急涨|急跌|涨超|跌超|涨逾|跌逾|涨幅|跌幅|走高|走低|回落|反弹|冲高|下探|上攻|下挫|上行|下行|失守|跌破|站上|升破|收复|突破|刷新.{0,4}(高|低)|创.{0,8}(新高|新低)|涨停|跌停|现报|现涨|现跌|日内(?:涨|跌|一度)|盘中(?:涨|跌)|(?:涨|跌)\s*\d+(?:\.\d+)?%|涨至|跌至|收涨|收跌|高开|低开|平开|触及/;
+  const EXTERNAL_CAUSE_RE = /因|因为|由于|受.{0,12}(?:刺激|影响|拖累|提振|打压|推动)|导致|引发|推动|拖累|提振|打压|刺激|宣布|计划|签署|关税|政策|央行|美联储|数据|财报|地缘|冲突|战争|开战|袭击|空袭|导弹|无人机|爆炸|政变|骚乱|抗议|停火|和谈|谈判|制裁|禁运|封锁|断交|库存|产量|减产|增产|罢工|决议|加息|降息|议息|非农|CPI|PPI|PCE|GDP|PMI|公布|发布|法案|选举|局势|危机/;
+  function isPurePriceFlash(n) {
+    /* 只看标题：归因卡片/按钮展示的就是标题，正文尾部的事后注释不能把一个
+     * 纯价格波动的标题「洗」成事件稿；标题同时含事件/因果词的仍按事件稿处理。 */
+    const t = String((n && n.title) || '');
+    if (!t) return false;
+    return PRICE_ACTION_RE.test(t) && !EXTERNAL_CAUSE_RE.test(t);
+  }
+
   function newsKind(n) {
+    /* v862：标题即纯行情播报 → 直接 echo（不被正文里的事件词洗白） */
+    if (isPurePriceFlash(n)) return 'echo';
     const t = [n && n.title, n && n.brief, n && n.summary, n && n.text].filter(Boolean).join(' ');
     if (!t) return 'neutral';
     const echo = ECHO_RE.test(t);
@@ -896,7 +915,9 @@
     // 只用真实抓取的快讯做归因：演示/示例条目不能把一次真实异动「归因」到编造新闻上
     return S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
       && [...(n.direct || []), ...(n.us || []), ...(n.cn || []), ...(n.hk || [])].some(x => x.k === key)
-      && (!kinds || kinds.indexOf(newsKind(n)) >= 0));
+      && (!kinds || kinds.indexOf(newsKind(n)) >= 0)
+      /* v862：纯行情播报不得作为归因候选（仅在明确查 echo 时保留给「只有播报」提示） */
+      && !((!kinds || kinds.indexOf('echo') < 0) && isPurePriceFlash(n)));
   }
 
   /* ================= v495【异动按需AI归因·无状态】 =================
@@ -1003,7 +1024,7 @@
     limit = limit || 25;
     var from = Date.now() - (withinMin || 25) * 60000;
     var pool = S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
-      && newsKind(n) !== 'echo');
+      && !isPurePriceFlash(n) && newsKind(n) !== 'echo');
     pool.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     var picked = [], used = {};
     function take(n) { if (n && !used[n.id || n.ts]) { used[n.id || n.ts] = 1; picked.push(n); } }
