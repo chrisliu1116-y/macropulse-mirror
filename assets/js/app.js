@@ -894,6 +894,24 @@
     return PRICE_ACTION_RE.test(t) && !EXTERNAL_CAUSE_RE.test(t);
   }
 
+  /* v863【异动归因精度升级】二手行情复述降权（不删除）：
+   * 标题同时命中价格走势描述 + 「受…影响/刺激/拖累…」因果引述 + 涨跌动词
+   * （典型：受某消息影响，某资产飙升/大跌N%）→ 二手行情复述，信息量低于一手原发事件；
+   * 不直接删（防止真缺一手稿时无归因可用），只在候选排序中降权到一手原发之后。 */
+  const RECAP_CAUSE_RE = /受.{0,16}(?:消息|预期|传闻|数据|政策|关税|决议|事件)?(?:影响|刺激|拖累|提振|打压|推动)/;
+  const RECAP_MOVE_RE = /飙升|大涨|大跌|暴跌|拉升|跳水|涨超|跌超|急涨|急跌|走低|走高|回落|反弹|涨幅|跌幅|上涨|下跌/;
+  function isSecondhandRecap(n) {
+    const t = String((n && n.title) || '');
+    if (!t) return false;
+    return PRICE_ACTION_RE.test(t) && RECAP_CAUSE_RE.test(t) && RECAP_MOVE_RE.test(t);
+  }
+  /** v863：一手原发优先排序——非二手复述在前（同档按 ts 倒序），二手复述降权在后 */
+  function rankPrimaryFirst(list) {
+    return list.slice().sort((a, b) =>
+      (isSecondhandRecap(a) ? 1 : 0) - (isSecondhandRecap(b) ? 1 : 0)
+      || ((b.ts || 0) - (a.ts || 0)));
+  }
+
   function newsKind(n) {
     /* v862：标题即纯行情播报 → 直接 echo（不被正文里的事件词洗白） */
     if (isPurePriceFlash(n)) return 'echo';
@@ -913,11 +931,13 @@
   function newsFor(key, withinMin, kinds) {
     const from = Date.now() - (withinMin || 25) * 60000;
     // 只用真实抓取的快讯做归因：演示/示例条目不能把一次真实异动「归因」到编造新闻上
-    return S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
+    const list = S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
       && [...(n.direct || []), ...(n.us || []), ...(n.cn || []), ...(n.hk || [])].some(x => x.k === key)
       && (!kinds || kinds.indexOf(newsKind(n)) >= 0)
       /* v862：纯行情播报不得作为归因候选（仅在明确查 echo 时保留给「只有播报」提示） */
       && !((!kinds || kinds.indexOf('echo') < 0) && isPurePriceFlash(n)));
+    /* v863：本地归因候选同口径降权——一手原发排前、二手行情复述排后（不删除） */
+    return rankPrimaryFirst(list);
   }
 
   /* ================= v495【异动按需AI归因·无状态】 =================
@@ -1025,7 +1045,9 @@
     var from = Date.now() - (withinMin || 25) * 60000;
     var pool = S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
       && !isPurePriceFlash(n) && newsKind(n) !== 'echo');
-    pool.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    /* v863：一手原发优先（二手行情复述降权在后，同档按 ts 倒序；不删除） */
+    pool.sort((a, b) => (isSecondhandRecap(a) ? 1 : 0) - (isSecondhandRecap(b) ? 1 : 0)
+      || (b.ts || 0) - (a.ts || 0));
     var picked = [], used = {};
     function take(n) { if (n && !used[n.id || n.ts]) { used[n.id || n.ts] = 1; picked.push(n); } }
     // ① 品种直接命中的cause(用newsFor口径,含hk)
@@ -1038,7 +1060,10 @@
     pool.filter(n => n.level === 'S' || n.level === 'A').forEach(take);
     // ③ B级及其它非echo补齐
     pool.forEach(take);
-    return picked.slice(0, limit).map((n, i) => ({
+    /* v863：最终候选稳定分区——一手原发永远排在二手行情复述前（不删除，仅二手时仍兜底） */
+    var prim = [], recap = [];
+    picked.forEach(function (n) { (isSecondhandRecap(n) ? recap : prim).push(n); });
+    return prim.concat(recap).slice(0, limit).map((n, i) => ({
       idx: i, id: n.id || '', time: new Date(n.ts).toTimeString().slice(0, 5),
       title: String(n.title || '').slice(0, 120)
     }));
@@ -12915,7 +12940,8 @@
       /* v100：把「具体是哪条事件新闻」交给 Radar，卡片/列表才能写出归因。
        * 只取 cause 类型（行情播报已被 newsKind 排掉），按时间倒序取最新一条。 */
       newsCause: (key, min) => {
-        const list = newsFor(key, min, ['cause']).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+        /* v863：newsFor 已按「一手原发优先、二手复述降权」排序，直接取第一条（不再按 ts 覆盖顺序） */
+        const list = newsFor(key, min, ['cause']);
         return list[0] || null;
       },
       newsEchoOnly: (key, min) => newsEchoOnly(key, min),
