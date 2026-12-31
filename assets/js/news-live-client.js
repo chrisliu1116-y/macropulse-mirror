@@ -2758,6 +2758,33 @@
   let _gateTrace = null;
   function _mark(ruleId, stage) { _gateTrace = { ruleId: ruleId, stage: stage }; }
 
+  /* v140【桶C·台账 #152】trump:tariff-S 守门边界：范围门 + 远期计划降档。
+   * 纠错单：单一商品的远期计划（计划于 ≥1 年后生效、未正式签署/未生效）
+   * 旧逻辑仅凭「总统 + 关税提高至高税率」就顶格 S。通用口径：
+   *   · TRUMP_TARIFF_TRIGGER：关税动作/高税率/对等关税/计划税率（触发进入关税通道）；
+   *   · TRUMP_TARIFF_SCOPE：S 级必需的系统性范围（全面/全部/所有进口商品/全球/
+   *     主要经济体或贸易伙伴/对等关税）；单一商品或单一细分行业只落 A/关税；
+   *   · _trumpTariffFarPlan：含计划/拟 + 明年/后年/年份≥当前年+1 且无宣布/签署/
+   *     正式/立即/生效/落地等已落地信号 → 远期计划，降为 A/关税。 */
+  const TRUMP_TARIFF_TRIGGER = /((全面|全部|所有).{0,8}(加征|征收|开征|提高|上调|加码|增设).{0,8}关税)|关税.{0,8}(全面|升至|提高至|提高到|上调至|提至).{0,6}[3-9]\d\s*%|对(?:中国|华|欧盟|欧洲|日本|韩国|印度|加拿大|墨西哥|英国|德国|法国|东盟|主要贸易伙伴|主要经济体|全球|各国).{0,12}(?:全面|全品类|加征|征收|上调|提高).{0,10}关税|(?:宣布|签署|实施|落地|立即生效|正式生效).{0,10}对等关税|对等关税.{0,8}(?:立即|即日|正式)?生效|(?:计划|拟)[^。；]{0,30}(?:[2-9]\d|\d{3})\s*%\s*(?:的)?关税|(?:[2-9]\d|\d{3})\s*%\s*(?:的)?关税/;
+  const TRUMP_TARIFF_SCOPE = /全面|全部|所有.{0,4}(?:商品|产品|货物|进口)|全球|世界|各国|主要经济体|主要贸易伙伴|对等关税|对(?:中国|华|欧盟|欧洲|日本|韩国|印度|加拿大|墨西哥|英国|德国|法国|东盟)/;
+  function _trumpTariffFarPlan(head) {
+    const s = String(head || '');
+    if (!/(?:计划|拟)/.test(s)) return false;
+    if (/宣布|正式|签署|立即|即刻|即日|即日起|生效|落地|实施|已(?:于|经|决定)/.test(s)) return false;
+    const cur = new Date().getFullYear();
+    const m = s.match(/((?:19|20)\d{2})\s*年/);
+    if (m && parseInt(m[1], 10) >= cur + 1) return true;
+    return /明年|后年|次年/.test(s);
+  }
+  function _tariffNeedsChannel(head) {
+    const s = String(head || '');
+    if (!TRUMP_TARIFF_TRIGGER.test(s)) return false;
+    if (TRUMP_TARIFF_SCOPE.test(s)) return true;      // 广谱/国别：交关税通道判 S
+    // 单一商品：计划/拟态或明确政策动作 → 交关税通道判 A/关税（无动作的"威胁"留给 0.13e-2）
+    return /(?:计划|拟|宣布|签署|正式|实施|落地|立即|生效)/.test(s);
+  }
+
   function runPreGates(head, brief, text) {
     /* 0.13f-v2) 官方模糊战报（俄国防部表示俄军袭击了一批货物）→ 压回 B/地缘 */
     const WAR_BULLETIN_SUBJ = /国防部|军方|总参(谋部)?|国防委员会|武装部队|国防军/;
@@ -2800,7 +2827,8 @@
     const ME_GEO = /白宫.{0,6}(?:人工智能|AI|超级智能)协议|贸易休战|贸易协议|(?:[2-9]\d|\d{3})%关税|网络安全|美伊|美以|伊朗|以色列|加沙|中东/;
     const ME_PROGRESS = /签署|加入|延长|(?:[2-9]\d|\d{3})%关税|强化.{0,6}网络安全|偿还|追款|和平计划|正式停火/;
     if (TRUMP_ME_SUBJ.test(head) && ME_GEO.test(head) && ME_PROGRESS.test(head)
-      && !/希望达成|不确定|抱怨|讨论|将在G20|可能|拒绝民主党/.test(head)) {
+      && !/希望达成|不确定|抱怨|讨论|将在G20|可能|拒绝民主党/.test(head)
+      && !_tariffNeedsChannel(head)) {
       _mark('0.13e-2', 'croPillar');
       return ['A', '政治事件'];
     }
@@ -3157,10 +3185,12 @@
       if (/高清大图|组图|图集|大图来了/.test(head)) {
         return ['B', '政治事件'];
       }
-      /* S：大国全面加征关税或税率 >30%（必须含升级动作词） */
-      if (/((全面|全部|所有).{0,8}(加征|征收|开征|提高|上调|加码|增设).{0,8}关税)|关税.{0,8}(全面|升至|提高至|提高到|上调至|提至).{0,6}[3-9]\d\s*%|对(中国|华|欧盟|日本|韩国).{0,12}(全面|全品类|加征|征收|上调|提高).{0,10}关税/.test(head)) {
-        _mark('trump:tariff-S', 'pipeline');
-        return ['S', '关税'];
+      /* v140【桶C·台账 #152】关税通道：范围门 + 远期计划降档（零新增 return）。
+       * 广谱/国别 + 非远期计划 → S/关税；单一商品或远期计划 → A/关税。 */
+      if (TRUMP_TARIFF_TRIGGER.test(head)) {
+        const _tariffS = TRUMP_TARIFF_SCOPE.test(head) && !_trumpTariffFarPlan(head);
+        _mark(_tariffS ? 'trump:tariff-S' : 'trump:tariff-A', 'pipeline');
+        return [_tariffS ? 'S' : 'A', '关税'];
       }
       /* S：亲口宣布贸易战结束 / 战争正式停火签署 */
       if (/贸易战.{0,8}(结束|休战|终止)|(结束|终止|取消).{0,8}(贸易战|关税战)/.test(head)) {
@@ -3909,7 +3939,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 137;
+  const GRADE_VER = 138;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
