@@ -5065,7 +5065,7 @@
       const ga = DEDUP_GEO.filter(g => A0.indexOf(g) >= 0);
       const gb = DEDUP_GEO.filter(g => B0.indexOf(g) >= 0);
       const geoClash = ga.length > 0 && gb.length > 0 && !ga.some(g => gb.indexOf(g) >= 0);
-      if (firmClash || geoClash || dirPolarityConflict(A0, B0)) return false;
+      if (firmClash || geoClash || macroSlotConflict(A0, B0) || dirPolarityConflict(A0, B0)) return false;
     }
     if (sameNorm(normTitle(t1), normTitle(t2))) return true;
     /* 冒号前半截是发言主体、各源写法不同（「欧洲央行管委诺特」/「欧洲央行行长候选人诺特」），
@@ -5485,9 +5485,152 @@
     return false;
   }
 
+  /* ===== v139【台账 #151 · kind=dup】宏观数据精细分槽去重（中英跨语种 + 汇总/细分派生项挂靠）
+   * 纠错单：官方 PMI 发布被多源拆成「中文非制造业主项 + 英文同项短讯 + 英文综合 PMI
+   * 汇总项 + 大型企业制造业 PMI 细分项」，中英字面几乎无公共串、汇总/细分与主项指标名
+   * 不同，旧相似度通道全部漏合。结构方案：抽「经济体 + 统计期 + 精细指标」三槽，
+   * 仅在 15 分钟窗内生效：
+   *   ① 同经济体 + 同统计期 + 完全相同的核心指标槽（中英同项归一）→ 直合；
+   *   ② 派生/汇总项（综合 PMI / 大型·中型·小型企业细分 PMI）挂靠同波次核心 PMI
+   *      主条（有对应主项优先、否则同波次任一 PMI 主条）；
+   *   ③ 核心主项严格分离：制造业 PMI ≠ 非制造业/服务业 PMI、CPI ≠ 核心 CPI、
+   *      PCE ≠ 核心 PCE、PPI 独立、非农 ≠ 失业率 ≠ 平均时薪、社融 ≠ 新增贷款
+   *      ≠ M2、出口 ≠ 进口 ≠ 贸易帐；跨经济体 / 跨统计期 / 超 15 分钟一律不合。
+   * 不调松全局相似度阈值，不新增 sameNews 早退分支。 */
+  const MACRO_WIN = 15 * 60 * 1000;
+  const MACRO_MONTHS = { january: 'M1', jan: 'M1', february: 'M2', feb: 'M2', march: 'M3', mar: 'M3',
+    april: 'M4', apr: 'M4', may: 'M5', june: 'M6', jun: 'M6', july: 'M7', jul: 'M7',
+    august: 'M8', aug: 'M8', september: 'M9', sept: 'M9', sep: 'M9', october: 'M10', oct: 'M10',
+    november: 'M11', nov: 'M11', december: 'M12', dec: 'M12' };
+  function macroEconOf(t) {
+    const s = String(t || '');
+    const hits = new Set();
+    if (/中国|国家统计局|\bChina(?:['’]s)?\b/i.test(s)) hits.add('CN');
+    if (/美国|United States|\bU\.?S\.?(?:A\.?)?(?![A-Za-z])/i.test(s)) hits.add('US');
+    if (/欧元区|Eurozone|Euro area|\bEU\b/.test(s)) hits.add('EU');
+    if (/日本|\bJapan\b/.test(s)) hits.add('JP');
+    if (/英国|United Kingdom|\bU\.?K\.?(?![A-Za-z])|\bBritain\b/.test(s)) hits.add('UK');
+    return hits.size === 1 ? [...hits][0] : '';
+  }
+  function macroPeriodOf(t) {
+    const s = String(t || '').replace(/\d{1,2}\s*月\s*\d{1,2}\s*日/g, ' ');
+    const hits = new Set();
+    let m;
+    const reCN = /(\d{1,2})\s*月(?:份|度)?/g;
+    while ((m = reCN.exec(s))) {
+      const n = parseInt(m[1], 10);
+      if (n >= 1 && n <= 12) hits.add('M' + n);
+    }
+    const reEN = /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec)\b\.?/g;
+    while ((m = reEN.exec(s))) {
+      const k = MACRO_MONTHS[m[1].toLowerCase()];
+      if (k) hits.add(k);
+    }
+    const reQ = /\bQ([1-4])\b|第\s*([一二三四1-4])\s*季度/g;
+    const qmap = { '一': 1, '二': 2, '三': 3, '四': 4, '1': 1, '2': 2, '3': 3, '4': 4 };
+    while ((m = reQ.exec(s))) {
+      const q = m[1] ? parseInt(m[1], 10) : qmap[m[2]];
+      if (q) hits.add('Q' + q);
+    }
+    return hits.size === 1 ? [...hits][0] : '';
+  }
+  function macroSlotsOf(t) {
+    const s = String(t || '');
+    if (!s) return null;
+    const econ = macroEconOf(s);
+    const period = macroPeriodOf(s);
+    if (!econ || !period) return null;
+    const derived = new Set();
+    let subSector = '';
+    const isSubPmi = /(?:大型|中型|小型|大中小型|中小型)[^，。；]{0,8}企业/.test(s) && /(?:PMI|采购经理)/i.test(s);
+    let scan = s;
+    if (isSubPmi) {
+      derived.add('PMI_SUB');
+      if (/非制造业|服务业|\bservices\b|non[-\s]?manufacturing/i.test(s)) subSector = 'SVC';
+      else if (/制造业|\bmanufacturing\b/i.test(s)) subSector = 'MFG';
+      scan = scan.replace(/(?:大型|中型|小型|大中小型|中小型)[^，。；]{0,10}?(?:制造业|非制造业|服务业)?\s*(?:PMI|采购经理(?:人)?指数)/gi, ' ');
+    }
+    if (/综合\s*PMI|综合采购经理(?:人)?指数|\bcomposite\s+PMI\b/i.test(s)) derived.add('PMI_COMP');
+    const cores = new Set();
+    const sansNonMfg = scan.replace(/non[-\s]?manufacturing/ig, ' ');
+    if (/非制造业|服务业[^，。；]{0,6}(?:PMI|采购经理)|(?:PMI|采购经理(?:人)?指数)[^，。；]{0,4}服务业|\bservices?\s+PMI\b|non[-\s]?manufacturing\s+PMI/i.test(scan)) cores.add('PMI_SVC');
+    if (/(?:^|[^非])制造业[^，。；]{0,6}(?:PMI|采购经理(?:人)?指数)|(?:PMI|采购经理(?:人)?指数)[^，。；]{0,6}(?:^|[^非])制造业/i.test(scan)
+      || /\bmanufacturing\s+PMI\b/i.test(sansNonMfg)) cores.add('PMI_MFG');
+    const coreCpi = /核心\s*CPI|核心[^，。；]{0,4}物价|core\s+CPI/i.test(s);
+    const plainCpi = /\bCPI\b|居民消费价格|消费者?物价指数?|consumer price index/i.test(s.replace(/核心\s*CPI|core\s+CPI/ig, ' '));
+    if (coreCpi) cores.add('CORE_CPI');
+    if (plainCpi) cores.add('CPI');
+    if (/核心\s*PCE|core\s+PCE/i.test(s)) cores.add('CORE_PCE');
+    if (/\bPCE\b|个人消费支出(?:物价)?指数?|personal consumption expenditures?/i.test(s.replace(/核心\s*PCE|core\s+PCE/ig, ' '))) cores.add('PCE');
+    if (/\bPPI\b|工业生产者出厂价格|生产者物价指数?|producer price(?:s)? index/i.test(s)) cores.add('PPI');
+    if (/非农|\bnon[-\s]?farm payrolls?\b|\bnonfarm payrolls?\b/i.test(s)) cores.add('NFP');
+    if (/失业率|\bunemployment rate\b/i.test(s)) cores.add('UNEMP');
+    if (/平均时薪|average hourly earnings/i.test(s)) cores.add('WAGE');
+    if (/社会融资|社融|\btotal social financing\b|\baggregate financing\b/i.test(s)) cores.add('TSF');
+    if (/新增(?:人民币)?贷款|新增信贷|\bnew (?:RMB|yuan|bank)\s+loans?\b/i.test(s)) cores.add('NEW_LOANS');
+    if (/\bM2\b|广义货币/i.test(s)) cores.add('M2');
+    const sansTradeTotal = s.replace(/进出口/g, ' ');
+    if (/贸易(?:顺差|逆差|帐|账|差额)|\btrade (?:balance|surplus|deficit)\b/i.test(s)) cores.add('TRADE_BAL');
+    if (/出口|\bexports?\b/i.test(sansTradeTotal)) cores.add('EXPORT');
+    if (/进口|\bimports?\b/i.test(sansTradeTotal)) cores.add('IMPORT');
+    const ambiguousCore = cores.size > 1;
+    const core = cores.size === 1 ? [...cores][0] : '';
+    if (!core && !derived.size && !ambiguousCore) return null;
+    return { econ, period, core, derived, subSector, ambiguousCore, cores: [...cores] };
+  }
+  function macroCoreTitle(t) {
+    const sl = macroSlotsOf(t);
+    return !!(sl && sl.core && !sl.ambiguousCore);
+  }
+  function macroIsPrimaryTitle(t) {
+    if (cjkCount(String(t || '')) < 2) return false;
+    return macroCoreTitle(t);
+  }
+  /* v139 宏观槽位冲突硬闸：不同经济体 / 不同统计期 / 同经济体同统计期但核心指标
+   * 互斥（制造业↔非制造业 PMI、CPI↔核心 CPI、PCE↔核心 PCE、非农↔失业率、
+   * 社融↔M2、出口↔进口 …）→ 禁止任何相似度/包含/行情形态判据合并。 */
+  function macroSlotConflict(t1, t2) {
+    const sa = macroSlotsOf(t1), sb = macroSlotsOf(t2);
+    if (!sa || !sb) return false;
+    if (sa.econ && sb.econ && sa.econ !== sb.econ) return true;
+    if (sa.period && sb.period && sa.period !== sb.period) return true;
+    if (sa.cores && sb.cores && sa.cores.length && sb.cores.length) {
+      if (!sa.cores.some(c => sb.cores.indexOf(c) >= 0)) return true;
+    }
+    return false;
+  }
+  function sameMacroRelease(a, b) {
+    if (!a || !b) return false;
+    if (Math.abs((a.ts || 0) - (b.ts || 0)) > MACRO_WIN) return false;
+    const sa = macroSlotsOf(a.title || ''), sb = macroSlotsOf(b.title || '');
+    if (!sa || !sb || sa.ambiguousCore || sb.ambiguousCore) return false;
+    if (!sa.econ || sa.econ !== sb.econ || sa.period !== sb.period) return false;
+    if (sa.core && sb.core) return sa.core === sb.core;
+    const pmiCore = c => c === 'PMI_MFG' || c === 'PMI_SVC';
+    const hasDerivedPmi = x => x.derived && (x.derived.has('PMI_COMP') || x.derived.has('PMI_SUB'));
+    if (pmiCore(sa.core) && hasDerivedPmi(sb)) return true;
+    if (pmiCore(sb.core) && hasDerivedPmi(sa)) return true;
+    return false;
+  }
+  function macroAttachScore(ta, tb) {
+    const sa = macroSlotsOf(ta), sb = macroSlotsOf(tb);
+    if (!sa || !sb) return 0;
+    if (sa.core && sb.core && sa.core === sb.core) return 3;
+    const pmiCore = c => c === 'PMI_MFG' || c === 'PMI_SVC';
+    const side = (coreSide, derivedSide) => {
+      if (!pmiCore(coreSide.core) || !derivedSide.derived) return 0;
+      if (derivedSide.derived.has('PMI_SUB') && derivedSide.subSector
+          && ((derivedSide.subSector === 'MFG' && coreSide.core === 'PMI_MFG')
+            || (derivedSide.subSector === 'SVC' && coreSide.core === 'PMI_SVC'))) return 3;
+      return 1;
+    };
+    return Math.max(side(sa, sb), side(sb, sa));
+  }
+
   /** 把 it 合并进 target：来源拼接、级别取高、正文取长、标的互补 */
   function mergeNews(target, it, sameOverride) {
-    const same = sameOverride != null ? sameOverride : sameNews(target.title, it.title);
+    const macroPair = sameMacroRelease(target, it);
+    const same = sameOverride != null ? sameOverride : (sameNews(target.title, it.title) || macroPair);
     const cur = String(target.src || '').split(' / ');
     String(it.src || '').split(' / ').forEach(x => { if (x && cur.indexOf(x) < 0) cur.push(x); });
     target.src = cur.join(' / ');
@@ -5504,24 +5647,35 @@
         target.brief = (b ? b.replace(/[。；;]\s*$/, '') + '。' : '') + '另一口径：' + t2;
       }
     }
-    // 中文标题优先：英文源翻成中文后才能合并，偶尔翻失败也别让英文占坑
-    if (cjkCount(target.title) < 2 && cjkCount(it.title) >= 2) target.title = it.title;
-    /* 同一件事，保留**信息更全**的那条标题。
-     *
-     * 起因（线上抓到）：一条源推的是完整标题
-     * 「…杰弗里斯表示，将推动通过法案以终止特朗普的关税措施并结束伊朗战争」，
-     * 另一条源推的是半截标题「…杰弗里斯表示，民主党将通过法案」，
-     * 两条被判为同一事件合并。合并时若保留了半截标题，
-     * 挂载的品种却来自完整标题（关税 → 美债/标普），
-     * 页面上就出现「民主党将通过法案」底下挂着美债 —— 对不上。
-     *
-     * 判据：同事件时取更长的标题（信息量更大），
-     * 但英文标题仍然让位给中文标题。 */
     let titleChanged = false;
-    if (same && cjkCount(it.title) >= 2 && it.title.length > target.title.length
-        && cjkCount(target.title) >= 2) {
-      target.title = it.title;
-      titleChanged = true;
+    if (macroPair) {
+      /* v139 宏观槽位主条择优：中文核心主条 > 核心主项（任一语种）> 汇总/细分派生项。
+       * 派生项（哪怕中文）不得盖掉核心主项；中文核心主条必压过英文短讯与派生项。 */
+      const mcT = macroCoreTitle(target.title), mcI = macroCoreTitle(it.title);
+      const mpT = macroIsPrimaryTitle(target.title), mpI = macroIsPrimaryTitle(it.title);
+      if ((mpI && !mpT) || (!mcT && mcI)) {
+        target.title = it.title;
+        titleChanged = true;
+      }
+    } else {
+      // 中文标题优先：英文源翻成中文后才能合并，偶尔翻失败也别让英文占坑
+      if (cjkCount(target.title) < 2 && cjkCount(it.title) >= 2) target.title = it.title;
+      /* 同一件事，保留**信息更全**的那条标题。
+       *
+       * 起因（线上抓到）：一条源推的是完整标题
+       * 「…杰弗里斯表示，将推动通过法案以终止特朗普的关税措施并结束伊朗战争」，
+       * 另一条源推的是半截标题「…杰弗里斯表示，民主党将通过法案」，
+       * 两条被判为同一事件合并。合并时若保留了半截标题，
+       * 挂载的品种却来自完整标题（关税 → 美债/标普），
+       * 页面上就出现「民主党将通过法案」底下挂着美债 —— 对不上。
+       *
+       * 判据：同事件时取更长的标题（信息量更大），
+       * 但英文标题仍然让位给中文标题。 */
+      if (same && cjkCount(it.title) >= 2 && it.title.length > target.title.length
+          && cjkCount(target.title) >= 2) {
+        target.title = it.title;
+        titleChanged = true;
+      }
     }
 
     /* 级别不取「较高者」，而是按最终显示的标题重算。
@@ -5651,6 +5805,8 @@
      * 不能因为长度比超范围就丢掉（test_dedupe 第七组两条用例守着）。 */
     if (containsOther(A, B)) return true;
     if (sharedCore(A, B)) return true;
+    /* v139：中英跨语种 / 汇总派生挂靠长度比常常超界，槽位命中即放行进内核 */
+    if (sameMacroRelease(k, it)) return true;
     /* v785 P0-2：删除 sameSyncEvent/sameGeoEvent/sameCorpPersonnel/sameNewsBody 的
      * 提前调用——它们通过 dupRelax 后还会在 dupVerdict 里原样重跑一遍（双重计算）。 */
     const na = normTitle(A), nb = normTitle(B);
@@ -5681,6 +5837,8 @@
     const dt = Math.abs((a.ts || 0) - (b.ts || 0));
     const win = (ctx && ctx.win) || DEDUP_CONFIG.WIN_SYNC;
     const mode = (ctx && ctx.mode) || 'full';
+    /* v139 宏观核心主项/经济体/统计期互斥硬闸（先于一切相似度与行情形态判据） */
+    if (macroSlotConflict(A, B)) return { dup: false, rule: 'macroConflict' };
 
     /* 延迟转载通道：超出普通窗（6h）但≤12h，且规范化后近乎同标题、无数字冲突才合并。
      * 不拉长普通同主题/同事件进展的时间窗（它们仍受 win 限制）。 */
@@ -5700,6 +5858,7 @@
     /* ① 标题类判据（字面 + 跨源改写 + 地缘 + 人事 + 整句包含） */
     if (dt <= win) {
       if (sameNews(A, B)) return { dup: true, rule: 'sameNews' };
+      if (sameMacroRelease(a, b)) return { dup: true, rule: 'sameMacroRelease' };
       if (dt <= DEDUP_CONFIG.WIN_SYNC) {
         if (sameSyncEvent(A, B)) return { dup: true, rule: 'sameSyncEvent' };
         if (sameGeoEvent(A, B)) return { dup: true, rule: 'sameGeoEvent' };
@@ -5814,7 +5973,7 @@
           const it = items[i++]; n++;
           /* 订阅源（推文 / 个人博主）直接入队，不参与任何合并。 */
           if (SUBSCRIBED_SRC.test(String(it.src || ''))) { kept.push(it); continue; }
-          let dup = null, byBody = false;
+          let dup = null, byBody = false, macroBest = -1;
           for (const k of kept) {
             /* items 与 kept 均 ts 降序——超过最大时间窗（含延迟转载窗）后后续只会更大，直接 break */
             const dtK = Math.abs((k.ts || 0) - (it.ts || 0));
@@ -5823,6 +5982,13 @@
             if (dtK > WIN && !nearExactDelayedTitle(k.title, it.title)) continue;
             const v = dupVerdict(k, it, dtK > WIN ? { win: WIN } : { win: DEDUP_CONFIG.WIN_ROUND });
             if (!v.dup) continue;
+            if (v.rule === 'sameMacroRelease') {
+              /* v138：宏观槽位命中时继续扫描，派生项（综合/大中小企业）优先挂靠对应核心主项 */
+              const sc = macroAttachScore(k.title, it.title);
+              if (!dup || (macroBest >= 0 && sc > macroBest)) { dup = k; byBody = false; macroBest = sc; }
+              continue;
+            }
+            if (macroBest >= 0) continue;   // 已有宏观槽位主条命中，不被其他较松判据改选
             dup = k;
             byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst');
             break;
