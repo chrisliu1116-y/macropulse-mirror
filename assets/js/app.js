@@ -906,15 +906,53 @@
     return PRICE_ACTION_RE.test(t) && RECAP_CAUSE_RE.test(t) && RECAP_MOVE_RE.test(t);
   }
   /** v863：一手原发优先排序——非二手复述在前（同档按 ts 倒序），二手复述降权在后 */
+  /* v864【异动归因精度升级 2】远期预测/研报观点剔除 + S/A 一手事件 180 分钟回溯窗：
+   * ① 机构远期目标价/研报观点（含 预计|预测|料将|目标价|看涨至|看跌至，且含 明年|后年|年底|未来…年
+   *    或年份明显晚于当前年）不能解释当下的分钟级异动 → 不作为 cause 候选；
+   * ② S/A 级一手原发事件回溯窗放宽至 180 分钟（普通 B/C 维持 withinMin 默认 25 分钟）。
+   * 排序：S/A 一手原发(0) > 普通一手原发(1) > 二手行情复述(2) > 远期预测(3，防御性沉底)。 */
+  const LONG_LOOKBACK_MIN = 180;
+  const FORECAST_VIEW_RE = /预计|预测|料将|目标价|看涨至|看跌至/;
+  const FORECAST_FAR_RE = /明年|后年|年底|未来.{0,6}年/;
+  function isForwardForecast(n) {
+    const t = String((n && n.title) || '');
+    if (!t || !FORECAST_VIEW_RE.test(t)) return false;
+    if (FORECAST_FAR_RE.test(t)) return true;
+    const cur = new Date().getFullYear();
+    const re = /(20\d{2})\s*年/g;
+    let m;
+    while ((m = re.exec(t))) { if (parseInt(m[1], 10) > cur) return true; }
+    return false;
+  }
+  function isSAPrimaryEvent(n) {
+    if (!n) return false;
+    const lv = String(n.level || '').toUpperCase();
+    if (lv !== 'S' && lv !== 'A') return false;
+    return !isPurePriceFlash(n) && !isForwardForecast(n) && !isSecondhandRecap(n);
+  }
+  function attributionRank(n) {
+    if (isForwardForecast(n)) return 3;      // 远期预测：不作为归因候选
+    if (isSecondhandRecap(n)) return 2;      // 二手行情复述
+    return isSAPrimaryEvent(n) ? 0 : 1;      // S/A 一手原发 0，普通一手原发 1
+  }
+  function causeWindowOk(n, withinMin, now) {
+    const t = Number(n && n.ts) || 0;
+    const cur = now || Date.now();
+    const shortFrom = cur - (withinMin || 25) * 60000;
+    const longFrom = cur - LONG_LOOKBACK_MIN * 60000;
+    if (t >= shortFrom) return true;
+    return t >= longFrom && isSAPrimaryEvent(n);
+  }
   function rankPrimaryFirst(list) {
     return list.slice().sort((a, b) =>
-      (isSecondhandRecap(a) ? 1 : 0) - (isSecondhandRecap(b) ? 1 : 0)
-      || ((b.ts || 0) - (a.ts || 0)));
+      attributionRank(a) - attributionRank(b) || ((b.ts || 0) - (a.ts || 0)));
   }
 
   function newsKind(n) {
     /* v862：标题即纯行情播报 → 直接 echo（不被正文里的事件词洗白） */
     if (isPurePriceFlash(n)) return 'echo';
+    /* v864：远期预测/研报观点不参与归因（neutral） */
+    if (isForwardForecast(n)) return 'neutral';
     const t = [n && n.title, n && n.brief, n && n.summary, n && n.text].filter(Boolean).join(' ');
     if (!t) return 'neutral';
     const echo = ECHO_RE.test(t);
@@ -929,14 +967,19 @@
   }
 
   function newsFor(key, withinMin, kinds) {
-    const from = Date.now() - (withinMin || 25) * 60000;
+    const now = Date.now();
+    const wantCause = !kinds || kinds.indexOf('cause') >= 0;
     // 只用真实抓取的快讯做归因：演示/示例条目不能把一次真实异动「归因」到编造新闻上
-    const list = S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
+    const list = S.news.filter(n => n.live === true && dupVisible(n)
       && [...(n.direct || []), ...(n.us || []), ...(n.cn || []), ...(n.hk || [])].some(x => x.k === key)
       && (!kinds || kinds.indexOf(newsKind(n)) >= 0)
       /* v862：纯行情播报不得作为归因候选（仅在明确查 echo 时保留给「只有播报」提示） */
-      && !((!kinds || kinds.indexOf('echo') < 0) && isPurePriceFlash(n)));
-    /* v863：本地归因候选同口径降权——一手原发排前、二手行情复述排后（不删除） */
+      && !((!kinds || kinds.indexOf('echo') < 0) && isPurePriceFlash(n))
+      /* v864：远期预测不作 cause 候选 */
+      && !(wantCause && isForwardForecast(n))
+      /* v864：cause 查询用 causeWindowOk——S/A 一手原发 180 分钟窗，其余维持 withinMin */
+      && (wantCause ? causeWindowOk(n, withinMin, now) : ((n.ts || 0) >= now - (withinMin || 25) * 60000)));
+    /* v863/v864：本地归因候选同口径排序——S/A 一手 > 普通一手 > 二手复述 */
     return rankPrimaryFirst(list);
   }
 
@@ -1042,11 +1085,15 @@
    *  ②全市场S/A非echo ③B级非echo补齐 */
   function collectRawNews(key, withinMin, limit) {
     limit = limit || 25;
-    var from = Date.now() - (withinMin || 25) * 60000;
-    var pool = S.news.filter(n => n.live === true && n.ts >= from && dupVisible(n)
-      && !isPurePriceFlash(n) && newsKind(n) !== 'echo');
-    /* v863：一手原发优先（二手行情复述降权在后，同档按 ts 倒序；不删除） */
-    pool.sort((a, b) => (isSecondhandRecap(a) ? 1 : 0) - (isSecondhandRecap(b) ? 1 : 0)
+    var now = Date.now();
+    var from = now - (withinMin || 25) * 60000;
+    var longFrom = now - LONG_LOOKBACK_MIN * 60000;
+    var pool = S.news.filter(n => n.live === true && dupVisible(n)
+      && !isPurePriceFlash(n) && !isForwardForecast(n) && newsKind(n) !== 'echo'
+      /* v864：S/A 一手原发可回溯 180 分钟；普通快讯维持 withinMin */
+      && ((n.ts || 0) >= from || ((n.ts || 0) >= longFrom && isSAPrimaryEvent(n))));
+    /* v863/v864：S/A 一手原发 > 普通一手原发 > 二手复述（同档 ts 倒序） */
+    pool.sort((a, b) => attributionRank(a) - attributionRank(b)
       || (b.ts || 0) - (a.ts || 0));
     var picked = [], used = {};
     function take(n) { if (n && !used[n.id || n.ts]) { used[n.id || n.ts] = 1; picked.push(n); } }
@@ -1060,12 +1107,15 @@
     pool.filter(n => n.level === 'S' || n.level === 'A').forEach(take);
     // ③ B级及其它非echo补齐
     pool.forEach(take);
-    /* v863：最终候选稳定分区——一手原发永远排在二手行情复述前（不删除，仅二手时仍兜底） */
-    var prim = [], recap = [];
-    picked.forEach(function (n) { (isSecondhandRecap(n) ? recap : prim).push(n); });
-    return prim.concat(recap).slice(0, limit).map((n, i) => ({
+    /* v863/v864：最终候选按 rank 分桶稳定分区——S/A 一手 > 普通一手 > 二手（不删除，仅二手时仍兜底） */
+    var buckets = [[], [], []];
+    picked.forEach(function (n) {
+      var r = attributionRank(n); if (r < 0 || r > 2) r = 1;
+      buckets[r].push(n);
+    });
+    return buckets[0].concat(buckets[1], buckets[2]).slice(0, limit).map((n, i) => ({
       idx: i, id: n.id || '', time: new Date(n.ts).toTimeString().slice(0, 5),
-      title: String(n.title || '').slice(0, 120)
+      title: String(n.title || '').slice(0, 120), level: String(n.level || '')
     }));
   }
 
