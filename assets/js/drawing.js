@@ -647,7 +647,9 @@
           var lvs = this._extLevels(d);
           var HIT_TICK = 8;
           for (var t2 = 0; t2 < lvs.length; t2++) {
-            if (lvs[t2].y == null || lvs[t2].y < 1 || lvs[t2].y > this._h - 1) continue;
+            /* v865：与绘制口径一致——y ∈ [0, _h] 才画刻度，命中段同口径。
+             * 出屏目标只有贴边价签、无刻度，不可命中；非正数档位在 _extLevels 已整档剔除。 */
+            if (lvs[t2].y == null || lvs[t2].y < 0 || lvs[t2].y > this._h) continue;
             var hx = (q[2].x == null) ? 2 : q[2].x;
             segs.push([{ x: hx - HIT_TICK, y: lvs[t2].y }, { x: hx + HIT_TICK, y: lvs[t2].y }]);
           }
@@ -1212,8 +1214,8 @@
      *
      * 画法（对齐专业软件，一眼能看懂「从哪起、到哪去」）：
      *   A→B 实线（基准波段本体）／B→C 细虚线（回调段）／C 处竖向投射虚线／
-     *   目标位水平实线 + 右端价签。目标落在屏幕外时也给价签并标 ↑↓，
-     *   否则用户会以为「画完什么都没出来」。 */
+     *   目标位短刻度 + 价签（v600）。目标落在屏幕外时贴顶/底缘给 ↑/↓ 价签
+     *   （v865 恢复并落实本承诺），否则用户会以为「画完什么都没出来」。 */
     /* v428【对数坐标波段测算】用户口径：对数坐标下 K 线是「同样百分比占同样高度」，
      * 波段延伸也必须按涨跌幅比例投射，而不是按绝对价差。
      *   · 等差：100% = C + (B − A)，200% = C + 2(B − A)         —— 差几个价格点
@@ -1233,6 +1235,10 @@
       for (var i = 0; i < pcts.length; i++) {
         /* ratio 分支：等比价格；否则等差价差（原逻辑） */
         var price = ratio != null ? C * Math.pow(ratio, pcts[i]) : C + ab * pcts[i];
+        /* v865【非正数目标拦截】等差坐标量深跌幅时目标价可能跌穿 0（如 A=100→B=60、
+         * C=50 → 200%=−30）：负价无意义，整档跳过——不画刻度、不出贴边价签、
+         * 投射虚线 far 也不向负价位置延伸（对数坐标天然 >0，不受影响）。 */
+        if (!(price > 0)) continue;
         out.push({ pct: pcts[i], price: price, y: this._yOf(price) });
       }
       return out;
@@ -1279,37 +1285,53 @@
         ctx.restore();
       }
 
-      /* ④ 目标位短刻度 + 价签（v600）
+      /* ④ 目标位短刻度 + 价签（v600；v865 重写可见性判定）
        * 用户口径（对齐专业软件 Fib 扩展画法，2026-11-26 拍板）：
        *   · 不画贯穿到右缘的长横线 —— 只在 C 点竖线的目标价位打一个短横刻度（十字），
        *     彻底消除「多条波段线横线全连到右侧、混在一起」以及靠右波段价签被右缘截断。
-       *   · 价签紧贴刻度左侧显示，用画线本身的颜色；不加序号、不额外区分颜色。
-       *   · 目标价不在可视区内时不画不标（沿用 v427）；左侧空间不足时价签翻到刻度右侧，
-       *     始终留在绘图区内。 */
+       *   · 价签紧贴刻度左侧显示，用画线本身的颜色；不加序号、不额外区分颜色；
+       *     左侧空间不足时价签翻到刻度右侧，始终留在绘图区内。
+       * v865【顶部死区根治】旧版用硬编码 TOP=34css 预留带判定可见性，量涨幅的目标位
+       *   落进死区就被静默吞掉（深信服周K 305.61 看得见却不显示，2026-12-31 尽调）。
+       *   现改为按画布真实可视范围判定：y ∈ [0, _h] 即画刻度，价签钳位 [10, _h-10] 防裁字。
+       * v865【屏外贴边价签】出屏目标（price>0，非正数已在 _extLevels 拦截）在顶/底缘
+       *   给 ↑/↓ 贴边价签，不画刻度、不画长横线；边缘取 18css 避开「最高/最低价」小字。
+       *   屏外价签与区内价签统一排序错开，避免贴边签与刚入区的签叠字。 */
       var x0 = Math.max(Cp.x, 2);
-      var TOP = 34, BOT = this._h - 12;   // 顶部留出图例/工具条的位置，别压住按钮
+      var H = this._h;
       var TICK = 8;                        // 短刻度半宽（左右各 8px）
-      var lastY = null;
+      var chips = [];                      // {y: 价签y, label, tick: 刻度y 或 null}
       for (var j = 0; j < lv.length; j++) {
         var y = lv[j].y;
-        /* 只在目标价位真实落在可视绘图区内时显示（含少量边缘余量，避免刚出界就闪没） */
-        if (y == null || y <= TOP - 6 || y >= BOT + 6) continue;
-        var cy = Math.max(TOP, Math.min(BOT, y));
-        ctx.setLineDash(preview ? [4, 4] : []);
-        ctx.lineWidth = preview ? 1.2 : 1.8;
-        ctx.strokeStyle = color;
-        /* 短横刻度：以 C 点竖线为中心，左右各 TICK px（不连右缘） */
-        ctx.beginPath(); ctx.moveTo(x0 - TICK, y); ctx.lineTo(x0 + TICK, y); ctx.stroke();
-        ctx.setLineDash([]);
-        /* 短竖标：与横刻度合成十字，强化「从 C 出发」 */
-        ctx.globalAlpha = 0.5;
-        ctx.beginPath(); ctx.moveTo(x0, y - 4); ctx.lineTo(x0, y + 4); ctx.stroke();
-        ctx.globalAlpha = 1;
-        /* 两个目标位都在区内、但价签挨太近时上下错开，避免重叠 */
-        if (lastY != null && Math.abs(cy - lastY) < 15) cy = lastY + (cy < this._h / 2 ? 15 : -15);
-        cy = Math.max(TOP, Math.min(BOT, cy));
-        lastY = cy;
-        var label = Math.round(lv[j].pct * 100) + '%  ' + this._fmt(lv[j].price);
+        if (y == null) continue;
+        var ptxt = Math.round(lv[j].pct * 100) + '%';
+        if (y < 0 || y > H) {
+          /* 出屏：贴顶/底缘价签（↑ 超上沿 / ↓ 破下沿），不画刻度 */
+          chips.push({ y: (y < 0) ? 18 : H - 18, label: (y < 0 ? '↑ ' : '↓ ') + ptxt + '  ' + this._fmt(lv[j].price), tick: null });
+        } else {
+          chips.push({ y: Math.max(10, Math.min(H - 10, y)), label: ptxt + '  ' + this._fmt(lv[j].price), tick: y });
+        }
+      }
+      /* 价签防重叠：按 y 排序后上下错开（覆盖「贴边签遇上刚入区签」的情形） */
+      chips.sort(function (a, b) { return a.y - b.y; });
+      for (var k = 1; k < chips.length; k++) {
+        if (chips[k].y - chips[k - 1].y < 15) chips[k].y = Math.min(H - 10, chips[k - 1].y + 15);
+      }
+      for (var k = 0; k < chips.length; k++) {
+        var cy = chips[k].y, label = chips[k].label;
+        if (chips[k].tick != null) {
+          var ty = chips[k].tick;
+          ctx.setLineDash(preview ? [4, 4] : []);
+          ctx.lineWidth = preview ? 1.2 : 1.8;
+          ctx.strokeStyle = color;
+          /* 短横刻度：以 C 点竖线为中心，左右各 TICK px（不连右缘） */
+          ctx.beginPath(); ctx.moveTo(x0 - TICK, ty); ctx.lineTo(x0 + TICK, ty); ctx.stroke();
+          ctx.setLineDash([]);
+          /* 短竖标：与横刻度合成十字，强化「从 C 出发」 */
+          ctx.globalAlpha = 0.5;
+          ctx.beginPath(); ctx.moveTo(x0, ty - 4); ctx.lineTo(x0, ty + 4); ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
         /* 价签贴刻度左侧；测宽后若左侧放不下则翻到右侧，始终留在绘图区 */
         ctx.save();
         ctx.font = '9.5px -apple-system,"SF Mono",Menlo,monospace';
