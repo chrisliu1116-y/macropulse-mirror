@@ -253,8 +253,45 @@
     return true;
   }
 
+  /* ============ v142【台账 #154】战区双因子「地缘质变破冰」 ============
+   * 背景：某战区大国联合空袭/最高层斩首传闻/毁灭性反击类事件，
+   *   对原油/黄金/全球风险资产有重大定价权，却因 BIG_STRIKE_WARZONE 战区脱敏（含多个冲突区）
+   *   被整体压 B。破冰不是放宽战区脱敏，而是增设「核心目标 + 质变级动作」双因子组合：
+   *   ① 最高层斩首/政权变动：最高领袖|总统|总理|国家元首|最高领导人 + 身亡|遇刺|暗杀|刺杀|斩首|生死未卜|下落不明|目标之一|掩体/住所被击
+   *   ② 战略咽喉全面封锁：霍尔木兹海峡|红海|苏伊士运河|曼德海峡|海峡 + 全面封锁|关闭海峡|正式封锁|全面停航|航运中断
+   *   ③ 核红线实质打击：核设施|核电站|核武器|核反应堆 + 遭袭/被炸/遭…袭击/打击/摧毁/动用/波及
+   *   ④ 全面升级/大规模直接打击：大规模空袭|大规模打击|大规模军事行动|联合军事行动|联合军事打击|全面战争|正式宣战|毁灭性反击/回应/报复/打击|全面反击
+   * 严禁裸地名/单因子放行：威胁/计划/假设语境、回顾性过去时、单艘商船油轮遇袭/被扣一律不算
+   *   （HYP/RETRO 只查因子命中点附近 ±12 字局部窗口，避免长标题其他分句误杀真事件）；
+   *   常态化「商船/油轮遇袭」「无人机袭扰」「零星交火」「口头谴责」「回顾吹嘘」继续拦截。 */
+  const GEO_BREACH_HYP = /(?:威胁|警告|扬言|计划|准备|拟|考虑|风险|担忧|忧虑|如果|若|假设|一旦|可能|或将|尚未|未遂|是否会|能否)/;
+  const GEO_BREACH_RETRO = /(?:回顾|盘点|此前|早前|先前|上次|过去|去年|曾经|曾于|曾对|曾实施|曾发动|已发动过|实施过|发动过|历史)/;
+  const GEO_BREACH_LEADER = /(?:(?:最高领袖|最高领导人|国家元首|总统|总理)[^，。；]{0,16}?(?:遇袭身亡|身亡|遇刺|遭?暗杀|被?暗杀|刺杀|斩首|生死未卜|生死不明|下落不明|情况.{0,2}不明|丧生|罹难|遇难|死亡|目标之一|列为?[^，。；]{0,4}目标)|(?:刺杀|暗杀|斩首|身亡|遇刺)[^，。；]{0,12}?(?:最高领袖|最高领导人|国家元首|总统|总理)|(?:最高领袖|最高领导人|国家元首|总统|总理)[^，。；]{0,14}?(?:掩体|住所|官邸)[^，。；]{0,6}?(?:被|遭)(?:击|炸|袭))/;
+  const GEO_BREACH_CHOKE = /(?:(?:霍尔木兹海峡|霍尔木兹|红海|苏伊士运河|曼德海峡|海峡)[^，。；]{0,10}?(?:全面封锁|正式封锁|全面停航|航运中断|彻底封锁|关闭海峡|关闭航道|关闭)|(?:全面封锁|正式封锁|全面停航|航运中断|彻底封锁|关闭海峡|关闭航道|关闭)[^，。；]{0,10}?(?:霍尔木兹海峡|霍尔木兹|红海|苏伊士运河|曼德海峡|海峡))/;
+  const GEO_BREACH_VESSEL = /(?:商船|油轮|货轮|集装箱船|船只)[^，。；]{0,8}?(?:遇袭|遭袭|被袭|被扣|被截|扣押|拦截|起火|爆炸|受损)/;
+  const GEO_BREACH_NUKE = /(?:(?:核设施|核电站|核反应堆|核武器)[^，。；]{0,16}?(?:遭袭|被炸|被打击|遭打击|被摧毁|遭摧毁|遇袭|空袭|轰炸|打击|摧毁|动用|波及|遭(?:到)?[^，。；]{0,10}?(?:袭击|空袭|打击|轰炸)|被[^，。；]{0,10}?(?:袭击|空袭|打击|轰炸))|(?:空袭|轰炸|打击|摧毁|动用|波及)[^，。；]{0,16}?(?:核设施|核电站|核反应堆|核武器))/;
+  const GEO_BREACH_ESCALATE = /(?:大规模(?:联合)?(?:军事)?(?:空袭|打击|军事打击|军事行动|进攻)|联合军事行动|联合军事打击|联合打击|联合空袭|首轮(?:空袭|打击)|数十架[^，。；]{0,10}?(?:空袭|轰炸)|全面战争|全面开战|正式宣战|宣布宣战|毁灭性[^，。；]{0,6}?(?:反击|回应|报复|打击|后果)|(?:作出|发动|发起|实施|展开|予以)[^，。；]{0,3}?[“"「]?毁灭性|全面反击|大规模报复)/;
+  function _geoQualBreach(h) {
+    const t = String(h || '');
+    if (!t) return false;
+    const factors = [GEO_BREACH_LEADER, GEO_BREACH_CHOKE, GEO_BREACH_NUKE, GEO_BREACH_ESCALATE];
+    for (let i = 0; i < factors.length; i++) {
+      const re = factors[i];
+      const m = re.exec(t);
+      if (!m) continue;
+      const seg = t.slice(Math.max(0, m.index - 12), Math.min(t.length, m.index + m[0].length + 12));
+      if (GEO_BREACH_HYP.test(seg) || GEO_BREACH_RETRO.test(seg)) continue;
+      if (re === GEO_BREACH_CHOKE && GEO_BREACH_VESSEL.test(seg)) continue;
+      return true;
+    }
+    return false;
+  }
+
   /* ---------------- A 级规则：承接 v2.0 下放的常规重磅政策与事件 ---------------- */
   const A_PAT = [
+    // v142【台账 #154】地缘质变破冰：仅作「进入 A 级匹配循环的入口」；局部 HYP/RETRO/单船 与战区脱敏豁免由 _geoQualBreach 在 croPillar/_isBigMilStrike 二次校验。
+    ['^(?!.*(?:分析师|策略师|研报|点评|观点|解读|展望|前瞻|评论)).*(?:(?:' + GEO_BREACH_LEADER.source + ')|(?:' + GEO_BREACH_CHOKE.source + ')|(?:' + GEO_BREACH_NUKE.source + ')|(?:' + GEO_BREACH_ESCALATE.source + '))', '地缘'],
+
     // 海外央行：五大央行决议（含例行25bp）、主席讲话、央行购金
     ['美联储|鲍威尔|FOMC|议息|点阵图|会议纪要|' +
      '欧央行|拉加德|欧洲央行|日本央行|植田|BOJ|英国央行|贝利|' +
@@ -322,7 +359,7 @@
 
     // 加密：单币种两位数级别的异动 / 非系统性监管动作
     ['(比特币|BTC|以太坊|ETH).{0,12}(跌破|升破|突破|暴涨|暴跌|闪崩).{0,8}[\\d,]+|' +
-     'SEC.{0,10}(起诉|批准).{0,12}(ETF|现货)', '加密']
+     'SEC.{0,10}(起诉|批准).{0,12}(ETF|现货)', '加密'],
   ];
 
   /* ---------------- B 级规则：有信息价值 ---------------- */
@@ -1221,6 +1258,10 @@
   const BIG_STRIKE_WARZONE = /胡塞|也门|加沙|黎巴嫩|真主党|哈马斯|叙利亚|伊拉克|伊朗|霍尔木兹|波斯湾|俄乌|乌克兰|俄罗斯|俄军|乌军|普京|基辅|莫斯科|顿巴斯|克里米亚/;
   function _isBigMilStrike(h) {
     const t = String(h || '');
+    /* v142【台账 #154】双因子「地缘质变破冰」优先穿透战区脱敏：
+     * 命中「核心目标+质变级动作」组合（_geoQualBreach）→ 视同大国实质军事打击放行；
+     * 未命中的常态战区稿仍按 BIG_STRIKE_WARZONE 脱敏拦截。 */
+    if (_geoQualBreach(t)) return true;
     return BIG_STRIKE_MOVE.test(t) && !BIG_STRIKE_HYP.test(t) && !BIG_STRIKE_ROUTINE.test(t) && !BIG_STRIKE_WARZONE.test(t);
   }
   /* 机构资金流 / 配置动作：「加仓医药减仓科技硬件」是调仓报告，不是事件 */
@@ -3383,7 +3424,8 @@
     }
     /* 回应不是动作（除非含反制/对等措施）→ B */
     if (/回应|答记者问|答问|就此表示/.test(head)
-      && !/反制|对等|加征关税|立案调查|启动调查|宣布.{0,10}(反制|措施|关税|制裁)/.test(head)) {
+      && !/反制|对等|加征关税|立案调查|启动调查|宣布.{0,10}(反制|措施|关税|制裁)/.test(head)
+      && !_geoQualBreach(head)) {
       return ['B', '政策回应'];
     }
     /* 小额地方收储 → B */
@@ -3401,7 +3443,8 @@
     }
     if (NE.TALK.test(head) && !NE.LANDED.test(head) && !NE.PRICE_MAKER.test(head)
       && !/^[^\s，。]{2,18}\s*[：:]/.test(head)
-      && !/^【(观点|分析|解读|评论)|[?？]/.test(head)) {
+      && !/^【(观点|分析|解读|评论)|[?？]/.test(head)
+      && !_geoQualBreach(head)) {
       return ['B', '机构观点'];
     }
 
@@ -3827,10 +3870,10 @@
         if (SPEECH_LIKE.test(head) || HOPE_SPEECH.test(head)) return ['B', c];
         return asA(c, head, text);
       }
-      if (c === '地缘' && ((RHETORIC.test(head) && !/\d/.test(head)) || _geoWarRhetoric(head))) return ['B', c];
-      if (c === '地缘' && ROUTINE_REPORT.test(head) && !/首次|史无前例|最大规模|史上/.test(head)) return ['B', c];
-      if (c === '地缘' && LOCAL_SKIRMISH.test(head) && !STRATEGIC_SCALE.test(head)) return ['B', c];
-      if (c === '地缘' && ROUTINE_CLAIM.test(head) && !STRATEGIC_SCALE.test(head)) return ['B', c];
+      if (c === '地缘' && ((RHETORIC.test(head) && !/\d/.test(head) && !_geoQualBreach(head)) || _geoWarRhetoric(head))) return ['B', c];
+      if (c === '地缘' && ROUTINE_REPORT.test(head) && !/首次|史无前例|最大规模|史上/.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (c === '地缘' && LOCAL_SKIRMISH.test(head) && !STRATEGIC_SCALE.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (c === '地缘' && ROUTINE_CLAIM.test(head) && !STRATEGIC_SCALE.test(head) && !_geoQualBreach(head)) return ['B', c];
       if (c === '地缘' && LIMITED_STRIKE.test(head)) return asA(c, head, text);
       if (c === '地缘' && (PROXY_WAR.test(head) || FACILITY_HIT.test(head)) && !STRATEGIC_HIT.test(head)) return asA(c, head, text);
       const hasLanding = tagAssets(head, '').length || geoAssets(head).length || tagCN(head, '', stocks, c).length;
@@ -3845,15 +3888,15 @@
       if (!r.test(scope)) continue;
       _mark('A_RE[' + _ai + ']', 'A_RE');
       const c = normCat(cat, scope, usRate);
-      if (c === '地缘' && RHETORIC.test(head) && !/\d/.test(head)) return ['B', c];
-      if (c === '地缘' && (SPEECH_LIKE.test(head) || HOPE_SPEECH.test(head)) && !HARD_REAL.test(head)) return ['B', c];
-      if (c === '地缘' && ROUTINE_REPORT.test(head) && !/首次|史无前例|最大规模|史上/.test(head)) return ['B', c];
-      if (c === '地缘' && LOCAL_SKIRMISH.test(head) && !STRATEGIC_SCALE.test(head)) return ['B', c];
-      if (c === '地缘' && ROUTINE_CLAIM.test(head) && !STRATEGIC_SCALE.test(head)) return ['B', c];
+      if (c === '地缘' && RHETORIC.test(head) && !/\d/.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (c === '地缘' && (SPEECH_LIKE.test(head) || HOPE_SPEECH.test(head)) && !HARD_REAL.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (c === '地缘' && ROUTINE_REPORT.test(head) && !/首次|史无前例|最大规模|史上/.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (c === '地缘' && LOCAL_SKIRMISH.test(head) && !STRATEGIC_SCALE.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (c === '地缘' && ROUTINE_CLAIM.test(head) && !STRATEGIC_SCALE.test(head) && !_geoQualBreach(head)) return ['B', c];
       if (c === '地缘' && NEGATIVE_STANCE.test(head)) return ['B', c];
       if (MEDIA_ACT.test(head)) return ['B', c];
-      if (RECAP.test(head) && !REAL_DATA.test(head)) return ['B', c];
-      if (SPECULATION.test(head) && !REAL_DATA.test(head)) return ['B', c];
+      if (RECAP.test(head) && !REAL_DATA.test(head) && !_geoQualBreach(head)) return ['B', c];
+      if (SPECULATION.test(head) && !REAL_DATA.test(head) && !_geoQualBreach(head)) return ['B', c];
       if (FIRM_EVENT.test(head)) return ['B', '公司重大'];
       if (FUND_FLOW.test(head)) return ['B', '机构观点'];
       if (c === '政治事件' && !POLITICAL_HEAD.test(head)) return ['B', c];
@@ -3864,8 +3907,8 @@
       if (c === '中国政策' && /逆回购|公开市场操作|净回笼|净投放/.test(head)
         && !/买断式|首次|创设|降准|降息|MLF|再贷款|专项债|国债买卖/.test(head)) return ['B', c];
       if (c === '中国政策' && REVIEW_HEAD.test(head) && !POLICY_ACT.test(head)) return ['B', c];
-      if (isOpinion || trumpDaily || speech || instCall || instForecast || expertForecast || routineData) return ['B', c];
-      if (!SUBSTANCE.test(head) && c !== '政治事件') return ['B', c];
+      if (isOpinion || trumpDaily || speech || instCall || instForecast || expertForecast || routineData) { if (!_geoQualBreach(head)) return ['B', c]; }
+      if (!SUBSTANCE.test(head) && c !== '政治事件' && !_geoQualBreach(head)) return ['B', c];
       if (c !== '地缘' && c !== '中国政策' && (FIRM_PRODUCT.test(head) || MARKET_DATA.test(head))) {
         return ['B', c];
       }
@@ -3983,7 +4026,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 139;
+  const GRADE_VER = 140;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
