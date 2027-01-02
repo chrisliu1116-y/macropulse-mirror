@@ -1960,6 +1960,8 @@ body.light .ns-body{box-shadow:0 -20px 60px -28px rgba(16,24,40,.5)}
 }
 .ns-text{font-size:14px;line-height:1.74;color:var(--tx);white-space:pre-wrap;letter-spacing:.1px}
 .ns-text-empty{color:var(--tx3);font-size:12.5px;line-height:1.65}
+/* v871【另一口径分段】合并正文的第二口径另起段：标签轻度加粗，与上段以空行分隔 */
+.brec-lab{font-weight:600;color:var(--tx)}
 /* 详情页的英文原文（中英对照）：整段给全，等宽感、可换行 */
 .ns-en-text{
   font-size:13px;line-height:1.68;color:var(--tx2);white-space:pre-wrap;

@@ -35,6 +35,26 @@
       return (word(str[off - 1]) && word(str[off + m.length])) ? ' ' : '';
     }).replace(/[ \t]+/g, ' ').trim();
   };
+  /* v871【另一口径分段】合并快讯正文的「另一口径：」另起独立一段（兼容存量旧数据无换行的拼接）。
+   * 例：「（央视新闻）。另一口径：据…」→ 两段独立显示；「另一口径：」加粗作小标。
+   * 防 XSS：先 plain() 清脏，再逐段 esc() 转义，最后才插入 <br><br> / <b> 标签（绝不拼接未转义原文）。
+   * 无「另一口径：」的普通快讯走原样 esc(plain()) 输出，排版零变化。 */
+  const briefHTML = (s) => {
+    const t = plain(s);
+    if (t.indexOf('另一口径') < 0) return esc(t);
+    const parts = t.split(/\s*(另一口径[:：])/);
+    let html = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (i === 0) {
+        if (parts[i]) html += esc(parts[i]);
+      } else if (i % 2 === 1) {
+        const seg = parts[i + 1] || '';
+        html += (html ? '<br><br>' : '') + '<b class="brec-lab">' + esc(parts[i]) + '</b>' + esc(seg);
+        i++;
+      }
+    }
+    return html;
+  };
   const store = {
     get(k, dflt) { try { const v = localStorage.getItem(k); return v == null ? dflt : JSON.parse(v); } catch (e) { return dflt; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
@@ -2073,7 +2093,7 @@
           <span class="c-time">${hhmm(n.ts)} · ${agoText(n.ts)}</span>
         </div>
         <h3 class="c-title">${esc(plain(n.title))}</h3>
-        <p class="c-brief"${n.brief ? '' : ' hidden'}>${esc(plain(n.brief))}</p>
+        <p class="c-brief"${n.brief ? '' : ' hidden'}>${briefHTML(n.brief)}</p>
         ${enBlock(n)}
         ${n.noAsset
           ? `<div class="c-imp macro">
@@ -3481,7 +3501,7 @@
       <div class="sm-badge">S</div>
       <div class="sm-cat">${esc(n.cat)} · ${esc(n.src)} · ${hhmm(n.ts)}</div>
       <h2 class="sm-title">${esc(plain(n.title))}</h2>
-      <p class="sm-brief">${esc(plain(n.brief))}</p>
+      <p class="sm-brief">${briefHTML(n.brief)}</p>
       ${dir ? `<div class="sm-lab">直接标的</div><div class="sm-chips">${dir}</div>` : ''}
       ${usS ? `<div class="sm-lab">美股映射</div><div class="sm-chips sm-chips-us">${usS}</div>` : ''}
       ${hkS ? `<div class="sm-lab">港股映射</div><div class="sm-chips sm-chips-hk">${hkS}</div>` : ''}
@@ -6616,7 +6636,7 @@
         : '');
     const bodyHTML = demoNotice
       + (body
-        ? `<div class="ns-text">${esc(plain(body))}</div>${srcLink}`
+        ? `<div class="ns-text">${briefHTML(body)}</div>${srcLink}`
         : `<div class="ns-text ns-text-empty">该来源只推了标题，没有正文段。可以看下面的影响链和真实走势判断影响。</div>${srcLink}`)
       /* 【中英对照】推文 / 博主原话整段贴出英文原文 —— 用户口径：
        * 「如果翻译出错了，我还可以看英文」。译文在上、原文在下，一眼可核。

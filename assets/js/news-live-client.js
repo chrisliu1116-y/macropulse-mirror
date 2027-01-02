@@ -4300,6 +4300,7 @@
     WIN_BURST: 2 * 3600000,    // 同一波行情
     WIN_ECHO: 15 * 60 * 1000,  // 同资产同方向同诱因的跨源复述改写（v141 台账#153）
     WIN_LEAD_ECHO: 2 * 3600 * 1000, // v144 台账#156：正文首句与对方标题/首句极高重合兜底窗（2h）
+    WIN_STRIKE: 15 * 60 * 1000,   // v145 台账#157：同发布主体+同数量载体+同受击目标 短窗（15min）
     WIN_BODY: 12 * 3600000,    // 正文交叉判重
     WIN_DELAY_REPOST: 12 * 3600000, // 延迟转载：仅规范化后近乎同标题可放宽到此窗（不拉长普通同主题窗）
     // 延迟转载近乎同标题阈值（规范化后 exact 或 Dice ≥ 0.93，且无数字/槽位冲突）
@@ -5357,6 +5358,50 @@
     return false;
   }
 
+  /* ===== v145【台账 #157】同发布主体 + 同数量载体 + 同受击目标 短窗结构判重 =====
+   * 现场：同一发布方相隔数十秒两稿——
+   *   A「…：两架无人机将某处设施列为目标」
+   *   B「…表示，两架无人机袭击了该处设施，发生交火，无人员伤亡报告」
+   * 「将…列为目标」vs「袭击了…」动词改写 + 尾部「交火/伤亡」结果补充句，把相似度稀释到阈值以下。
+   * 通用结构（不写死任何地名/机构/载体）：
+   *   ① 去重专用规范化：剥离尾部结果补充短语；
+   *   ② 统一「将 X 列为目标 / 把 X 当作目标 / 瞄准 X / 锁定 X」≡「袭击 X」；
+   *   ③ 抽 (发布主体, 数量+载体, 受击对象) 三要素，三者全等且 dt ≤ WIN_STRIKE → 同事件。
+   * 仅用于判重计算（不动展示文本），**不调松任何全局相似度阈值**。 */
+  const STRIKE_RESULT_TAIL = /[，,]\s*(?:发生.{0,8}?交火|无人员伤亡(?:报告|者)?|暂无.{0,6}?(?:人员)?伤亡|造成.{0,8}?伤亡|未造成.{0,8}?损失|无人员受伤|暂未收到.{0,6}?伤亡).*$/;
+  const STRIKE_NUM = { '一': '1', '二': '2', '两': '2', '三': '3', '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9', '十': '10' };
+  function strikeCore(t) {
+    let s = String(t || '').replace(/\s+/g, '');
+    s = s.replace(STRIKE_RESULT_TAIL, '');
+    s = s.replace(/(?:将|把)([^，。；:：]{1,24}?)(?:列[为作]?|视[为作]?|当[作成]?)(?:袭击|打击|攻击)?目标/g, '袭击$1');
+    s = s.replace(/(?:瞄准|锁定)(?:了)?([^，。；:：]{1,24})/g, '袭击$1');
+    return s;
+  }
+  function strikeActorOf(s) {
+    const m = String(s || '').match(/^([\u4e00-\u9fa5A-Za-z]{2,16}?)(?:[：:，,]|表示|宣称|称|说|通报|发布|宣布)/);
+    return m ? m[1] : '';
+  }
+  function strikeCarrierOf(s) {
+    const m = String(s || '').match(/([0-9一二两三四五六七八九十百几多]+)(?:架|枚|艘|辆|台|批次?)?(?:自杀式)?(无人机|无人艇|弹道导弹|巡航导弹|导弹|火箭弹|炮弹|火箭|战机|战斗机|轰炸机|直升机|军舰|快艇|无人车)/);
+    if (!m) return '';
+    return (STRIKE_NUM[m[1]] || m[1]) + '|' + m[2];
+  }
+  function strikeTargetOf(s) {
+    const m = String(s || '').match(/(?:袭击|打击|攻击|炮击|轰炸|空袭)了?([^，。；:：]{1,28})/);
+    if (!m) return '';
+    return m[1].replace(/^(?:向|对|位于|在)/, '');
+  }
+  function sameStrikeEvent(t1, t2) {
+    const a = strikeCore(t1), b = strikeCore(t2);
+    if (!a || !b) return false;
+    const aa = strikeActorOf(a), ab = strikeActorOf(b);
+    if (!aa || aa !== ab) return false;            // 同发布主体
+    const ca = strikeCarrierOf(a), cb = strikeCarrierOf(b);
+    if (!ca || ca !== cb) return false;            // 同数量+同载体
+    const ta = strikeTargetOf(a), tb = strikeTargetOf(b);
+    return !!ta && ta === tb;                      // 同受击目标
+  }
+
   function sameNews(t1, t2) {
     /* 主体闸（一个 return 管两类冲突，不新增早退分支 —— 去重棘轮锁上限 11）：
      *   ① 公司动作：主体不同（丰田 vs 本田）绝不合 —— 「丰田将回购…82亿美元」和
@@ -5945,7 +5990,7 @@
   function mergeNews(target, it, sameOverride) {
     const macroPair = sameMacroRelease(target, it);
     const same = sameOverride != null ? sameOverride
-      : (sameNews(target.title, it.title) || macroPair || sameRelayCore(target.title, it.title) || sameBriefLeadEcho(target, it));
+      : (sameNews(target.title, it.title) || macroPair || sameRelayCore(target.title, it.title) || sameBriefLeadEcho(target, it) || sameStrikeEvent(target.title, it.title));
     const cur = String(target.src || '').split(' / ');
     String(it.src || '').split(' / ').forEach(x => { if (x && cur.indexOf(x) < 0) cur.push(x); });
     target.src = cur.join(' / ');
@@ -5959,7 +6004,8 @@
       const t2 = String(it.title || '').trim();
       const b = String(target.brief || '');
       if (t2 && target.title.indexOf(t2) < 0 && b.indexOf(t2) < 0) {
-        target.brief = (b ? b.replace(/[。；;]\s*$/, '') + '。' : '') + '另一口径：' + t2;
+        /* v871【另一口径分段】换行写入，避免与主口径句号粘在同一行（渲染层 briefHTML 兼容存量旧数据） */
+        target.brief = (b ? b.replace(/[。；;\s]+$/, '') + '。' : '') + '\n另一口径：' + t2;
       }
     }
     let titleChanged = false;
@@ -6182,6 +6228,8 @@
     if (dt <= win && sameRelayCore(A, B)) return { dup: true, rule: 'relayCore' };
     /* v144【台账 #156·方案2】正文首句与对方标题/正文首句极高重合兜底（2 小时窗，≥0.85） */
     if (dt <= DEDUP_CONFIG.WIN_LEAD_ECHO && sameBriefLeadEcho(a, b)) return { dup: true, rule: 'briefLeadEcho' };
+    /* v145【台账 #157】同发布主体+同数量载体+同受击目标（15 分钟内；列为目标/瞄准 ≡ 袭击） */
+    if (dt <= DEDUP_CONFIG.WIN_STRIKE && sameStrikeEvent(A, B)) return { dup: true, rule: 'sameStrikeEvent' };
 
     /* ① 标题类判据（字面 + 跨源改写 + 地缘 + 人事 + 整句包含） */
     if (dt <= win) {
@@ -6320,7 +6368,7 @@
             }
             if (macroBest >= 0) continue;   // 已有宏观槽位主条命中，不被其他较松判据改选
             dup = k;
-            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho' || v.rule === 'sameRuleEffect' || v.rule === 'relayCore' || v.rule === 'briefLeadEcho');
+            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho' || v.rule === 'sameRuleEffect' || v.rule === 'relayCore' || v.rule === 'briefLeadEcho' || v.rule === 'sameStrikeEvent');
             break;
           }
           if (!dup) { kept.push(it); continue; }
