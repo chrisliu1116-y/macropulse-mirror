@@ -265,6 +265,10 @@
    *   （HYP/RETRO 只查因子命中点附近 ±12 字局部窗口，避免长标题其他分句误杀真事件）；
    *   常态化「商船/油轮遇袭」「无人机袭扰」「零星交火」「口头谴责」「回顾吹嘘」继续拦截。 */
   const GEO_BREACH_HYP = /(?:威胁|警告|扬言|计划|准备|拟|考虑|风险|担忧|忧虑|如果|若|假设|一旦|可能|或将|尚未|未遂|是否会|能否)/;
+  /* v143【桶C·台账 #155】外交表态语境：第三方政要「谴责…试图暗杀…」只是口头表态，不是一手事件。
+   * 窗口内有表态词且全条无一手实施动词（宣布/发动/实施/证实…）→ 不破冰；真正一手快讯不受影响。 */
+  const GEO_BREACH_DIPLO = /(?:谴责|抨击|批评|抗议|呼吁|敦促|表示关切|深表关切|关切|指责)/;
+  const GEO_BREACH_ACTUAL = /(?:宣布|证实|启动|宣告|已开始|并(?:发动|实施|展开|发起))/;
   const GEO_BREACH_RETRO = /(?:回顾|盘点|此前|早前|先前|上次|过去|去年|曾经|曾于|曾对|曾实施|曾发动|已发动过|实施过|发动过|历史)/;
   const GEO_BREACH_LEADER = /(?:(?:最高领袖|最高领导人|国家元首|总统|总理)[^，。；]{0,16}?(?:遇袭身亡|身亡|遇刺|遭?暗杀|被?暗杀|刺杀|斩首|生死未卜|生死不明|下落不明|情况.{0,2}不明|丧生|罹难|遇难|死亡|目标之一|列为?[^，。；]{0,4}目标)|(?:刺杀|暗杀|斩首|身亡|遇刺)[^，。；]{0,12}?(?:最高领袖|最高领导人|国家元首|总统|总理)|(?:最高领袖|最高领导人|国家元首|总统|总理)[^，。；]{0,14}?(?:掩体|住所|官邸)[^，。；]{0,6}?(?:被|遭)(?:击|炸|袭))/;
   const GEO_BREACH_CHOKE = /(?:(?:霍尔木兹海峡|霍尔木兹|红海|苏伊士运河|曼德海峡|海峡)[^，。；]{0,10}?(?:全面封锁|正式封锁|全面停航|航运中断|彻底封锁|关闭海峡|关闭航道|关闭)|(?:全面封锁|正式封锁|全面停航|航运中断|彻底封锁|关闭海峡|关闭航道|关闭)[^，。；]{0,10}?(?:霍尔木兹海峡|霍尔木兹|红海|苏伊士运河|曼德海峡|海峡))/;
@@ -281,6 +285,7 @@
       if (!m) continue;
       const seg = t.slice(Math.max(0, m.index - 12), Math.min(t.length, m.index + m[0].length + 12));
       if (GEO_BREACH_HYP.test(seg) || GEO_BREACH_RETRO.test(seg)) continue;
+      if (GEO_BREACH_DIPLO.test(seg) && !GEO_BREACH_ACTUAL.test(t)) continue;
       if (re === GEO_BREACH_CHOKE && GEO_BREACH_VESSEL.test(seg)) continue;
       return true;
     }
@@ -1399,6 +1404,13 @@
       _mark('croVeto#1', 'croVeto');
       return VCAT['统计栏目'];
     }
+    /* v143【桶C·台账 #155】年度回顾/走势预测专栏不是实时盘面事件：
+     * 「#主题走势预测」这类话题专栏讲往年涨跌统计+未来预判，不等于当日行情暴跌；
+     * 走统计栏目出清 C（真盘面快讯「现货黄金日内大跌N%」不含预测/展望专栏词，不受影响）。 */
+    if (/(?:#|＃|【)[^】\n]{0,20}?(?:预测|展望|前瞻)|(?:走势|前景|年度)(?:预测|展望|前瞻)/.test(t)) {
+      _mark('croVeto#1c', 'croVeto');
+      return VCAT['统计栏目'];
+    }
     // ①-a 小国/小币种利率动作与大选（v66 台账#88：塞尔维亚意外加息这类）
     /* 主体为小国或小币种，且涉及加息/降息/基准利率/利率决议/按兵不动/大选/承压，
      * 直接 C / 小国常规数据（出清），绝不挂美债/美元指数/标普。
@@ -1573,6 +1585,9 @@
   /* 结构式：预测词 + ≤8 字内出现幅度名词（涨幅/升幅/跌幅/空间/幅度）+ 数值% 才剥离；
    * 「财报超预期 盘后暴涨12%」的“预期”不是预测这 12% 涨幅 — 幅度名词不在其后 → 不剥。 */
   const FORECAST_PCT = /(?:(?:潜在|预期|预计|预测|目标|理论|看涨|看跌)[^，。；]{0,8}?(?:涨幅|升幅|跌幅|空间|幅度)|上涨空间|下跌空间|上行空间|下行空间|反弹空间|涨幅空间|看涨空间|看跌空间)\s*(?:超|达|逾|约|为|可达|超过|将达)?\s*\d+(?:\.\d+)?\s*%/g;
+  /* v143【桶B·台账 #155】历史年度涨跌幅不是当日盘面：'20XX年金价跌了N%' 是年度复盘数字，
+   * 不是实时行情涨跌（年度回顾/走势预测专栏靠它误进 A/贵金属）。通用剥离 '20XX年…涨/跌…X%'。 */
+  const HIST_YEAR_PCT = /20\d{2}\s*年(?:度|全年|以来|上半年|下半年|[一二三四]季度)?[^，。；]{0,10}?(?:涨|跌|升|降)[^，。；]{0,10}?\d+(?:\.\d+)?\s*%/g;
   function maxPctOf(head) {
     /* 「100%股权 / 51%股份 / 30%持股」是持股比例，不是涨跌幅。
      * 实跑踩过：「湖南黄金：拟43.34亿元购买黄金天岳100%股权、中南冶炼100%股权」
@@ -1580,7 +1595,8 @@
     const cleaned = String(head || '')
       .replace(/\d+(?:\.\d+)?\s*%\s*的?(?:股权|股份|持股|表决权|权益|股本|股份总数|仓位|质押|营收|收入|占比|受损|产能|生产能力|stake)/gi, '')
       .replace(/(?:入股|累计(?:上涨|下跌|跌幅|涨幅)[^，。；]{0,6})\d+(?:\.\d+)?\s*%/g, '')
-      .replace(FORECAST_PCT, '');
+      .replace(FORECAST_PCT, '')
+      .replace(HIST_YEAR_PCT, '');
     const re = /(\d+(?:\.\d+)?)\s*%/g;
     let m, mx = 0;
     while ((m = re.exec(cleaned))) {
@@ -1612,7 +1628,8 @@
     const s = String(head || '')
       .replace(/\d+(?:\.\d+)?\s*%\s*的?(?:股权|股份|持股|表决权|权益|股本|股份总数|仓位|质押|营收|收入|占比|受损|产能|生产能力|stake)/gi, '')
       .replace(/(?:入股|累计(?:上涨|下跌|跌幅|涨幅)[^，。；]{0,6})\d+(?:\.\d+)?\s*%/g, '')
-      .replace(FORECAST_PCT, '');
+      .replace(FORECAST_PCT, '')
+      .replace(HIST_YEAR_PCT, '');
     const re = /(\d+(?:\.\d+)?)\s*%/g;
     let m, mx = 0;
     while ((m = re.exec(s))) {
@@ -1964,7 +1981,11 @@
     /* 收储要有量级才算政策：「珠海拟1.81亿元收储华发旗下闲置土地」
      * 是单块地的地方操作，不改变任何资产定价（老口径遗留）。 */
     if (/收储/.test(t) && /百亿|千亿|万亿|全国|多城|大规模|住建部|央行|专项|批量/.test(t)) return true;
-    if (/房地产|楼市|地产/.test(t) && /新政|放松|刺激|支持|下调|取消限购/.test(t)) return true;
+    /* v143【桶C·台账 #155】房地产政策主体/工具门控：裸「支持房地产…转型发展」的省市泛泛口号
+     * 不是全国性/一线松绑，不进 A。须含硬政策工具（新政/放松/下调/降首付/取消限购…），
+     * 或「支持」同时带中央部委/高层主体、一线城市或量级资金/工具词。 */
+    if (/房地产|楼市|地产/.test(t) && (/新政|放松|刺激|下调|取消限购|取消限售|降首付|降利率|松绑|收储|收购存量|白名单|贴息/.test(t)
+      || (/支持/.test(t) && /国务院|中共中央|住建部|中国人民银行|中国央行|央行|财政部|金融监管总局|证监会|自然资源部|一线城市|北上广深|全国|多城|百亿|千亿|万亿|专项|资金|贷款|贴息|收储/.test(t)))) return true;
     // ④ 中美核心经济数据（CPI / PPI / 就业）
     /* 私营机构的就业口径不算 A（用户：民间数据不够 A）——
      * 「Revelio Labs称美国10月非农就业岗位环比增加2.6万个」原来靠
@@ -4026,7 +4047,7 @@
    *    大规模战争终结；油轮/设施/单边打击全部下放 A；其余七科目同步收紧；
    *    新增 isRecapOrCommentary 在 S_RE 入口拦“复盘综述/盘面归因”；
    *    ACT_WORD 补宣战/关闭/中断。GRADE_VER 64→65 让存量池重算。 */
-  const GRADE_VER = 140;
+  const GRADE_VER = 141;
 
   /* ---------------- 关于「C 级要不要进信息流」 ----------------
    * 11-05 曾试过把 C 级里「带硬信息」的那部分（小国数据 / 边缘板块 / 网络安全…）
@@ -4548,7 +4569,9 @@
     [/重新审视|审议|评估/g, '审'],
     [/推动|推进|力促/g, '推'],
     [/通过|经由|借助/g, '经'],
-    [/法案|立法/g, '法'],
+    [/新规|法案|法规|条例|立法/g, '法'],
+    /* v143【桶B/去重·台账 #155】「报告/上报/报送」同义归一（同一法规生效稿跨源措辞差异） */
+    [/上报|报告|报送/g, '报'],
     [/略显|略偏|稍显|偏|微/g, '微'],
     [/采取|采用/g, '用'],
     [/沟通|对话/g, '话'],
@@ -5024,6 +5047,34 @@
     try { ka = tagAssets(A, '').map(z => z.k); } catch (e) {}
     try { kb = tagAssets(B, '').map(z => z.k); } catch (e) {}
     return ka.some(k => kb.indexOf(k) >= 0);
+  }
+
+  /* v143【桶B/去重·台账 #155】同一法规/新规「正式生效」的跨源改写（深度稿 vs 快讯）：
+   * 实跑：一条深度稿（「…新规正式生效！…须在N小时内报告重大事故」）与一条快讯
+   * （「…法案正式生效 …N小时内需上报重大安全事件」）—— 措辞差大（新规/法案、
+   * 报告/上报、深度稿列举企业名）→ claimRatio 远低于阈值；且跨源延迟 >6h 被 WIN 拦。
+   * 结构判据（不写死任何地名/法案名/公司名）：
+   *   共同地域（含行政区划后缀的地名有子串交叠） + 共同「正式生效/施行」动作
+   *   + 共同特征数字（≥2位的数字串） + 同领域词交集 + 无数字冲突
+   * 时间窗放宽到 WIN_BODY（12h）——只对「法规生效」这一结构形态放宽，普通同主题不放宽。 */
+  function sameRuleEffect(a, b) {
+    const A = String((a && a.title) || ''), B = String((b && b.title) || '');
+    if (!A || !B) return false;
+    const EFF = /(?:正式)?(?:生效|施行|实施|落地)|起(?:施行|实施|执行)/;
+    if (!EFF.test(A) || !EFF.test(B)) return false;
+    const GEO_T = /[\u4e00-\u9fa5]{1,4}(?:州|省|市|国|自治区|地区)/g;
+    const ga = (A.match(GEO_T) || []).concat(DEDUP_GEO.filter(g => A.indexOf(g) >= 0));
+    const gb = (B.match(GEO_T) || []).concat(DEDUP_GEO.filter(g => B.indexOf(g) >= 0));
+    if (!ga.some(x => gb.some(y => x.indexOf(y) >= 0 || y.indexOf(x) >= 0))) return false;
+    const nums = s => (s.replace(/20\d{2}\s*年/g, '').match(/\d+(?:\.\d+)?/g) || []).filter(x => x.length >= 2);
+    const na = nums(A), nb = nums(B);
+    if (!na.some(x => nb.indexOf(x) >= 0)) return false;
+    const DOM = /(AI|人工智能|算法|数据|隐私|网络安全|安全|金融|税|环保|排放|能源|电力|医疗|医药|教育|劳工|就业|住房|租房|交通|汽车|贸易|关税|平台|反垄断|加密|数字资产|芯片|半导体)/g;
+    const domSet = s => new Set((s.match(DOM) || []).map(x => (x === '人工智能' ? 'AI' : x)));
+    const da = domSet(A), db = domSet(B);
+    if (![...da].some(x => db.has(x))) return false;
+    if (numConflict(normTitle(A), normTitle(B))) return false;
+    return true;
   }
 
   /* 【同一公司同一动作】—— 金额单位不同，本质是同一件事。
@@ -6062,6 +6113,11 @@
       return { dup: false, rule: 'none' };
     }
 
+    /* v143【台账 #155】同一法规/新规「正式生效」深度稿 vs 快讯跨源改写（可超 6h，上限 WIN_BODY 12h） */
+    if (dt <= DEDUP_CONFIG.WIN_BODY && sameRuleEffect(a, b)) {
+      return { dup: true, rule: 'sameRuleEffect' };
+    }
+
     /* ① 标题类判据（字面 + 跨源改写 + 地缘 + 人事 + 整句包含） */
     if (dt <= win) {
       if (sameNews(A, B)) return { dup: true, rule: 'sameNews' };
@@ -6135,7 +6191,7 @@
       if (SUBSCRIBED_SRC.test(String(k.src || ''))) continue;
       const dtK = Math.abs((k.ts || 0) - t);
       if (dtK > DEDUP_CONFIG.WIN_DELAY_REPOST) continue;
-      if (dtK > win && !nearExactDelayedTitle(k.title, it.title)) continue;
+      if (dtK > win && !nearExactDelayedTitle(k.title, it.title) && !sameRuleEffect(k, it)) continue;
       /* 长度差过大：不再一刀切跳过。只要共享核心主体 / 命中专项判据 /
        * 正文同一件事 / 摘要包含，一律放行进入统一内核。 */
       const kl = String(k.title).length;
@@ -6188,7 +6244,7 @@
             const dtK = Math.abs((k.ts || 0) - (it.ts || 0));
             if (dtK > DEDUP_CONFIG.WIN_DELAY_REPOST) break;
             /* 6h 外只放行「规范化后近乎同标题」的延迟转载，不拉长普通同主题窗 */
-            if (dtK > WIN && !nearExactDelayedTitle(k.title, it.title)) continue;
+            if (dtK > WIN && !nearExactDelayedTitle(k.title, it.title) && !sameRuleEffect(k, it)) continue;
             const v = dupVerdict(k, it, dtK > WIN ? { win: WIN } : { win: DEDUP_CONFIG.WIN_ROUND });
             if (!v.dup) continue;
             if (v.rule === 'sameMacroRelease') {
@@ -6199,7 +6255,7 @@
             }
             if (macroBest >= 0) continue;   // 已有宏观槽位主条命中，不被其他较松判据改选
             dup = k;
-            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho');
+            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho' || v.rule === 'sameRuleEffect');
             break;
           }
           if (!dup) { kept.push(it); continue; }
