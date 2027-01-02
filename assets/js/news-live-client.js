@@ -4299,6 +4299,7 @@
     WIN_SYNC: 6 * 3600000,     // 跨轮 / 同主体同议题 / 地缘 / 人事
     WIN_BURST: 2 * 3600000,    // 同一波行情
     WIN_ECHO: 15 * 60 * 1000,  // 同资产同方向同诱因的跨源复述改写（v141 台账#153）
+    WIN_LEAD_ECHO: 2 * 3600 * 1000, // v144 台账#156：正文首句与对方标题/首句极高重合兜底窗（2h）
     WIN_BODY: 12 * 3600000,    // 正文交叉判重
     WIN_DELAY_REPOST: 12 * 3600000, // 延迟转载：仅规范化后近乎同标题可放宽到此窗（不拉长普通同主题窗）
     // 延迟转载近乎同标题阈值（规范化后 exact 或 Dice ≥ 0.93，且无数字/槽位冲突）
@@ -5298,6 +5299,64 @@
     return !!(pa && pb && pa !== pb);
   }
 
+  /* ===== v144【台账 #156·方案1】去重专用「信源转述前缀」剥离 =====
+   * 跨源转述稿常把「XX电视台援引消息人士的话报道称，XX评估认为，」整串信源外壳
+   * 套在核心事实之前，把与另一条标题的字面重合稀释到阈值以下（跨源同事件漏合）。
+   * 只用于判重计算（normTitle 之前剥离，绝不影响展示）；循环剥 1~2 层；
+   * 安全护栏：剥离后 normTitle 核心串 <8 字不采用（防把短标题剥空）；
+   * 剥离后仍走既有 sameNews 相似度/槽位判决，**不调松任何全局阈值**。 */
+  const RELAY_PREFIX = /^.{0,24}?(?:援引[^，,。：:]{0,12}?报道称|报道称|消息称|评估认为|声称|透露|表示|认为|称)[，,：:\s]*/;
+  function stripRelayPrefix(s) {
+    let t = String(s || '');
+    for (let i = 0; i < 2; i++) {
+      const m = t.match(RELAY_PREFIX);
+      if (!m || !m[0]) break;
+      const rest = t.slice(m[0].length);
+      if (normTitle(rest).length < 8) break;
+      t = rest;
+    }
+    return t;
+  }
+  /* 方向极性冲突：涨/跌、增产/减产、加息/降息（含无「宣布/基点」等决策词的短稿） */
+  function dirSignConflict(a, b) {
+    if (dirConflict(a, b) || dirPolarityConflict(a, b)) return true;
+    return (DIR_HIKE.test(a) && DIR_CUT.test(b)) || (DIR_CUT.test(a) && DIR_HIKE.test(b));
+  }
+  function sameRelayCore(t1, t2) {
+    const A = String(t1 || ''), B = String(t2 || '');
+    if (!A || !B) return false;
+    const sa = stripRelayPrefix(A), sb = stripRelayPrefix(B);
+    if (sa === A && sb === B) return false;   // 两边都没有转述外壳 → 交既有判据
+    if (normTitle(sa).length < 8 || normTitle(sb).length < 8) return false;
+    if (dirSignConflict(sa, sb)) return false; // 方向相反（增产/减产、涨/跌…）不是同一件事
+    return sameNews(sa, sb);
+  }
+
+  /* ===== v144【台账 #156·方案2】正文首句极高重合兜底（2 小时窗） =====
+   * 跨源快讯正文首句常直接复用另一条的标题/正文首句（如财联社电头后逐字复述）。
+   * 剥离常见电头导语后取正文首句前 35 字（normTitle 有效长度 ≥16），
+   * 与另一条标题或正文首句重合 ≥0.85 且无数字/槽位/方向冲突 → 判重。 */
+  const BRIEF_WIRE = /^(?:财联社|新华社|路透社|格隆汇|金十数据|华尔街见闻|中新社|中新网|澎湃新闻|证券时报|第一财经|每日经济新闻|界面新闻|新浪财经|经济日报|人民日报|央视新闻|环球时报)[^，。\n]{0,16}?(?:电|讯|日|报)[，,：:\s]+/;
+  function briefLeadCore(s) {
+    const t = String(s || '').replace(BRIEF_WIRE, '');
+    const m = t.match(/^[^。！？；\n]{1,}/);
+    return m ? m[0].slice(0, 35) : '';
+  }
+  function sameBriefLeadEcho(a, b) {
+    if (!a || !b) return false;
+    const la = normTitle(briefLeadCore(a.brief)), lb = normTitle(briefLeadCore(b.brief));
+    const ta = normTitle(a.title), tb = normTitle(b.title);
+    const pairs = [];
+    if (la.length >= 16) { pairs.push([la, tb]); if (lb.length >= 16 && la !== lb) pairs.push([la, lb]); }
+    if (lb.length >= 16) pairs.push([lb, ta]);
+    for (const [x, y] of pairs) {
+      if (!x || !y || x.length < 8 || y.length < 8) continue;
+      if (numConflict(x, y) || slotConflict(x, y) || dirSignConflict(x, y)) continue;
+      if (x === y || ratio(x, y) >= 0.85) return true;
+    }
+    return false;
+  }
+
   function sameNews(t1, t2) {
     /* 主体闸（一个 return 管两类冲突，不新增早退分支 —— 去重棘轮锁上限 11）：
      *   ① 公司动作：主体不同（丰田 vs 本田）绝不合 —— 「丰田将回购…82亿美元」和
@@ -5885,7 +5944,8 @@
   /** 把 it 合并进 target：来源拼接、级别取高、正文取长、标的互补 */
   function mergeNews(target, it, sameOverride) {
     const macroPair = sameMacroRelease(target, it);
-    const same = sameOverride != null ? sameOverride : (sameNews(target.title, it.title) || macroPair);
+    const same = sameOverride != null ? sameOverride
+      : (sameNews(target.title, it.title) || macroPair || sameRelayCore(target.title, it.title) || sameBriefLeadEcho(target, it));
     const cur = String(target.src || '').split(' / ');
     String(it.src || '').split(' / ').forEach(x => { if (x && cur.indexOf(x) < 0) cur.push(x); });
     target.src = cur.join(' / ');
@@ -6118,6 +6178,11 @@
       return { dup: true, rule: 'sameRuleEffect' };
     }
 
+    /* v144【台账 #156·方案1】信源转述前缀剥离后的核心事实同事件（走既有相似度判重，不改阈值） */
+    if (dt <= win && sameRelayCore(A, B)) return { dup: true, rule: 'relayCore' };
+    /* v144【台账 #156·方案2】正文首句与对方标题/正文首句极高重合兜底（2 小时窗，≥0.85） */
+    if (dt <= DEDUP_CONFIG.WIN_LEAD_ECHO && sameBriefLeadEcho(a, b)) return { dup: true, rule: 'briefLeadEcho' };
+
     /* ① 标题类判据（字面 + 跨源改写 + 地缘 + 人事 + 整句包含） */
     if (dt <= win) {
       if (sameNews(A, B)) return { dup: true, rule: 'sameNews' };
@@ -6255,7 +6320,7 @@
             }
             if (macroBest >= 0) continue;   // 已有宏观槽位主条命中，不被其他较松判据改选
             dup = k;
-            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho' || v.rule === 'sameRuleEffect');
+            byBody = (v.rule === 'sameNewsBody' || v.rule === 'sameMoveBurst' || v.rule === 'sameAssetEcho' || v.rule === 'sameRuleEffect' || v.rule === 'relayCore' || v.rule === 'briefLeadEcho');
             break;
           }
           if (!dup) { kept.push(it); continue; }
