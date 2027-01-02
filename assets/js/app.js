@@ -2019,6 +2019,9 @@
      * 跳过 pin 锚点补偿。冷启动首屏（firstPaint）不清标记，等本轮 pollFlash 拉回
      * 最新数据渲染完成后再清。 */
     const _wantTopNow = _wantTopOnNextFeed;
+    /* v872 P0-1：停在列表顶部（scrollY<=8）时不走锚点保位——新稿插入顶部后仍保持
+     * scrollY=0（最新一条在视口顶端）；只有停在列表中段阅读（_atTop=false）才 pin。 */
+    const _atTop = (window.scrollY || 0) <= 8;
     const _seq = ++_feedRenderSeq;   // v785 P1-5：本轮令牌，旧 rAF _append 见令牌变化即退出
     const _feedT0 = (w.performance && performance.now) ? performance.now() : Date.now();
     /* v756 P0n：当前不在快讯页（feed 容器不可见）→ 跳过 16s 级全量重建，只标脏。
@@ -2037,7 +2040,7 @@
      * 同样的像素偏移就落到了不同内容上 —— 用户正在看第 30 条，页面「跳一下」。
      * 记住当前视口顶部那条卡的 data-id 与其位置，重建后把同一条卡对回原位。 */
     let anchorId = '', anchorTop = 0;
-    if (keepScroll !== false && !_wantTopNow) {
+    if (keepScroll !== false && !_wantTopNow && !_atTop) {
       try {
         const cs = list.querySelectorAll('.card[data-id]');
         for (let i = 0; i < cs.length; i++) {
@@ -2090,7 +2093,7 @@
           ${liveBadge(n)}
           ${spikeBadge(n)}
           <span class="c-tps">${tps.slice(0, 3).map(t => esc(w.TOPICS.label(t))).join(' · ')}</span>
-          <span class="c-time">${hhmm(n.ts)} · ${agoText(n.ts)}</span>
+          <span class="c-time" data-ts="${n.ts}">${hhmm(n.ts)} · ${agoText(n.ts)}</span>
         </div>
         <h3 class="c-title">${esc(plain(n.title))}</h3>
         <p class="c-brief"${n.brief ? '' : ' hidden'}>${briefHTML(n.brief)}</p>
@@ -2207,7 +2210,13 @@
     const renderKey = [
       S.grade, S.topic, S.srcFilter || '', limit,
       folded.length,
-      visible.map(v => v.lead.id + ':' + (v.lead.ts || 0) + ':' + (v.kids ? v.kids.length : 0)).join(','),
+      /* v872 P0-4：指纹补 title/brief/level/cat——同 id 原地更新这些关键字段时
+       * renderKey 必须变化，否则 changed 触发的 renderFeed 会被下方指纹早退拦下。 */
+      visible.map(v => {
+        const l = v.lead;
+        return l.id + ':' + (l.ts || 0) + ':' + (v.kids ? v.kids.length : 0)
+          + ':' + (l.level || '') + ':' + (l.cat || '') + ':' + (l.title || '') + ':' + (l.brief || '');
+      }).join(','),
     ].join('|');
     if (keepScroll !== false && renderFeed._key === renderKey) {
       QuoteHub.refresh(Array.from(new Set(quoteKeys)));
@@ -2269,7 +2278,7 @@
       _feedFinish();
     }
 
-    if (keepScroll !== false && !firstPaint && !_wantTopNow) {
+    if (keepScroll !== false && !firstPaint && !_wantTopNow && !_atTop) {
       /* 【首次渲染不补偿】首屏列表本就是空的（prevH≈0、无锚点卡），
        * 此时若走兜底 dh 补偿会把整页高度 scrollBy 到最底部 —— 这正是
        * 「一刷新就跳到底部、要往上滑才能看到最新」的根因。首屏没有
@@ -2307,8 +2316,8 @@
           } catch (e) {}
         });
       }
-    } else if (_wantTopNow) {
-      /* v783：进场定位最新——固定顶部（最新一条），不做锚点补偿/滚动恢复 */
+    } else if (_wantTopNow || _atTop) {
+      /* v783/v872：进场定位最新，或本来就在顶部——固定顶部（最新一条在首位），不做锚点补偿 */
       try { window.scrollTo(0, 0); } catch (eTop) {}
     } else if (sy > 4) {
       const maxY = Math.max(0, (d.documentElement.scrollHeight || 0) - (window.innerHeight || 0));
@@ -9169,6 +9178,18 @@
     markTask('快讯轮询pollFlash');
     const firstPoll = !pollFlash._inited;
     pollFlash._inited = true;
+    /* v872 P0-3：首轮或回前台 soft 抓取若返回 null/空，5 秒后只补抓 1 次。
+     * _emptyRetry 防重复补抓；拿到非空结果即复位，下次回前台仍可再兜一次。 */
+    const _armEmptyRetry = () => {
+      if (!(firstPoll || soft) || pollFlash._emptyRetry) return;
+      pollFlash._emptyRetry = true;
+      try {
+        setTimeout(() => {
+          if (document.hidden) { pollFlash._emptyRetry = false; return; }
+          pollFlash(true);
+        }, 5000);
+      } catch (eRetry) {}
+    };
     /* 冷启动（清过缓存/首次打开）先把状态置成「正在接入」，别让顶部显示「未接入」
      * 误导用户以为抓取坏了 —— 池子里本就有上次的内容在展示，只是源还在连。 */
     /* 【v201】只有「冷启动首次接入」才逐源刷状态区。
@@ -9238,6 +9259,7 @@
       /* 下拉抓取失败：保持现有「全部已连接」，别把顶栏打成「未接入」 */
       if (!soft) S.flashState = 'off';
       if (showStatus) { renderSNR(); renderSrcGrid(); }
+      _armEmptyRetry();
       return;
     }
     // 统计先落库：即使这轮一条都没抓到，逐源状态也得能显示「哪些源挂了、为什么」
@@ -9254,19 +9276,15 @@
       const anyOk = det.some(d => d.ok);
       S.flashState = anyOk ? 'live' : 'off';
       if (showStatus) { renderSNR(); renderSrcGrid(); }
-      /* v782【冷启动补抓】首轮真抓若因超时/源失败返回空（flashState='off'），
-       * 自动安排 1 次 5s 后的 soft 补抓（soft 清失败源缓存 + 6s 上限），
-       * 避免杀 APP 重开后首轮源冷醒失败就永久停在旧池、须手动下拉。 */
-      if (firstPoll && !soft && S.flashState === 'off') {
-        try {
-          setTimeout(() => { if (!document.hidden) pollFlash(true); }, 5000);
-        } catch (eRetry) {}
-      }
+      /* v782/v872 P0-3【冷启动/回前台补抓】首轮或 soft 抓取返回空 → 5 秒后补抓 1 次，
+       * 避免杀 APP 重开/回前台时源冷醒失败就永久停在旧池、须手动下拉。 */
+      _armEmptyRetry();
       return;
     }
+    pollFlash._emptyRetry = false;
     S.flashState = 'live';
 
-    let added = 0, newS = null, merged = 0;
+    let added = 0, newS = null, merged = 0, changed = 0;
     const freshItems = [];
     const LN = w.LiveNews;
     const _syncT = (n, f) => (typeof w.__mpSyncTimed === 'function' ? w.__mpSyncTimed(n, f) : f());
@@ -9303,6 +9321,10 @@
               /* 【关键】fromCache 必须一起保留。 */
               fromCache: (prev && prev.fromCache) || false
             });
+            /* v872 P0-4：同 id 原地更新若关键字段变了，也计入 changed 触发重绘 */
+            const _cur = S.news[idx];
+            if (prev && (prev.title !== _cur.title || prev.brief !== _cur.brief
+                || prev.level !== _cur.level || prev.cat !== _cur.cat)) changed++;
             continue;
           }
           if (liveIds.has(it.id)) continue;
@@ -9391,7 +9413,7 @@
       }
     } catch (eHeal2) {}
     desensPool();
-    if (added || merged) renderFeed();
+    if (added || merged || changed) renderFeed();
     _syncT('poll:merge', () => { poolSync(); });
     if (showStatus) { renderSNR(); renderSrcGrid(); }
     if (S.tab === 'set') renderSettings();
@@ -9761,6 +9783,11 @@
     $$('[data-age-ts]').forEach(el => {
       const ts = +el.getAttribute('data-age-ts') || 0;
       if (ts > 0) el.textContent = ageText(ts);
+    });
+    /* v872 P0-2：快讯卡相对时间自走（复用本 30s 定时器，不重建 DOM、不新增定时器） */
+    $$('.c-time[data-ts]').forEach(el => {
+      const ts = +el.getAttribute('data-ts') || 0;
+      if (ts > 0) el.textContent = hhmm(ts) + ' · ' + agoText(ts);
     });
     /* v825：72h 宏观日历倒计时实时走字；过期自动隐藏整行 */
     $$('[data-mcd-ts]').forEach(el => {
@@ -13262,11 +13289,10 @@
       } catch (e) { /* 分片清理异常不影响主流程 */ }
     }, 30000);
 
-    pollFlash();
-    /* v783【冷启动定位最新】置「进场定位」标记：首屏 hydrate 旧池渲染时保留
-     * （firstPaint 不清），本轮 pollFlash 拉回最新数据渲染后 renderFeed 固定顶部
-     * 并清标记。冷启动首屏本就在顶部（scrollY=0），无需额外 scrollTo。 */
+    /* v872 P0-3：先置「进场定位」标记，再立即首轮 pollFlash(true)（绕开 18s cache /
+     * 源级缓存），首屏 hydrate 旧池渲染保留标记、拉回最新后 renderFeed 固定顶部并清标记。 */
     _wantTopOnNextFeed = true;
+    pollFlash(true);
     /* v782【新闻轮询·回前台双保险唤醒 + 时间跳变兜底】
      * ① 25s 轮询记录上次 tick 时间戳，若本次距上次 >45s（刚从系统后台冻结
      *    醒来，Android WebView onPause 冻 setInterval、且可能不派发 visibilitychange），
@@ -13279,6 +13305,11 @@
       const _now = Date.now();
       if (_now - _lastPollTick > 45000) {
         _lastPollTick = _now;
+        /* v872 P0-3：后台冻结醒来若正停在快讯页，回顶并允许本轮 renderFeed 固定顶部 */
+        if (S.tab === 'feed') {
+          _wantTopOnNextFeed = true;
+          try { window.scrollTo(0, 0); } catch (eTopWakeTick) {}
+        }
         pollFlash(true);      // 时间跳变兜底：直接从后台冻结醒来 → 强制真抓
         return;
       }
@@ -13297,14 +13328,15 @@
       }
       pollFlash(true);
     }
+    /* v872 P0-3：预留 APK 壳 onResume 直调钩子（本轮纯 H5 先暴露，壳暂不改） */
+    w.__onAppResume = function () { try { _wakePoll(); } catch (e) {} };
     setInterval(_pollTickGuarded, 25000);
     try {
       document.addEventListener('visibilitychange', () => { if (!document.hidden) _wakePoll(); });
       window.addEventListener('focus', () => _wakePoll());
       window.addEventListener('pageshow', (ev) => { if (ev && ev.persisted) _wakePoll(); });
-      /* v783：用户主动触摸/向下滚动即清「进场定位」标记——绝不抢夺阅读，
-       * 之后停在新闻页恢复 pin() 锚点保位（来新新闻不自动上跳）。 */
-      document.addEventListener('touchstart', () => { _wantTopOnNextFeed = false; }, { passive: true });
+      /* v872 P0-3：不再在 touchstart 时无条件清「进场定位」标记——刚打开碰一下屏
+       * 不应丢掉回顶豁免；只保留用户真正向下滚动（scrollY>20）后清标记、恢复 pin。 */
       window.addEventListener('scroll', () => { if (window.scrollY > 20) _wantTopOnNextFeed = false; }, { passive: true });
     } catch (eWake) {}
     bindPullRefresh();   // v101：接管浏览器原生下拉（整页重载 → 只拉最新新闻）
