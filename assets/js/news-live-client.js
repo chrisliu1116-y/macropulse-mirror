@@ -6090,6 +6090,52 @@
     return target;
   }
 
+  /* v146【台账 #158】后台翻译完成后的补判重（通用结构修复，不新增词表/阈值）：
+   * v770 起英文快讯先以原文入库上屏，zhPass 异步翻译完成后才发 mp-zh-bg-done；
+   * 而 collect 的 dedupe 发生在翻译前——英文原文与中文源同一事件当时 claimRatio=0
+   *（同源中英双发尤甚），翻译后标题已可命中既有 sameNews 判据却没人再审，页面上
+   * 留下两张卡。这里对「刚被翻译更新的条目」用同一套 findDup/mergeNews 补判一次：
+   *   ① 按 updates 的 id 就地写回 title/brief/titleEn/briefEn；
+   *   ② 对每条被更新条目，拿其余条目跑 findDup（默认 6h，同轮/跨轮同一内核）；
+   *   ③ 命中则把该条并入已有条目（既有条目为主条）并从 list 移除；
+   * 调用方按 removedIds 清池，按 merged 决定是否重绘。 */
+  function reDedupeTranslated(list, updates, winMs) {
+    const out = { changed: 0, merged: 0, removedIds: [], keptIds: [] };
+    if (!Array.isArray(list) || !Array.isArray(updates) || !updates.length) return out;
+    const byId = new Map();
+    for (const u of updates) {
+      if (u && u.id != null) byId.set(String(u.id), u);
+    }
+    if (!byId.size) return out;
+    const touched = [];
+    for (const n of list) {
+      if (!n || n.id == null) continue;
+      const u = byId.get(String(n.id));
+      if (!u) continue;
+      if (u.title) n.title = u.title;
+      if (u.brief) n.brief = u.brief;
+      if (u.titleEn) n.titleEn = u.titleEn;
+      if (u.briefEn) n.briefEn = u.briefEn;
+      out.changed++;
+      touched.push(n);
+    }
+    const win = winMs || 6 * 3600 * 1000;
+    for (const n of touched) {
+      if (!n || list.indexOf(n) < 0) continue;
+      const others = list.filter(x => x && x !== n);
+      const dup = findDup(others, n, win);
+      if (!dup || dup === n) continue;
+      mergeNews(dup, n);
+      const i = list.indexOf(n);
+      if (i >= 0) list.splice(i, 1);
+      out.merged++;
+      if (n.id != null) out.removedIds.push(n.id);
+      if (dup.id != null) out.keptIds.push(dup.id);
+    }
+    if (out.merged) list.sort((a, b) => ((b && b.ts) || 0) - ((a && a.ts) || 0));
+    return out;
+  }
+
   /* 「人物 / 博主」订阅源（川普推文、口罩哥点评）不参与任何按标题的合并 ——
    * 用户口径（11-06）：「图二是川普的推文，所以可以不用合并，虽然是一个事情」。
    * 一条推文是一次原始发言，翻成中文后与格隆汇/同花顺的转述稿字面很接近，
@@ -8731,6 +8777,7 @@
     findDup: findDup,
     sameNews: sameNews,
     mergeNews: mergeNews,
+    reDedupeTranslated: reDedupeTranslated,
     normTitle: normTitle,
     /* 去重内窥：报「同一件事出现两条」时用来定位是哪一道闸放过了它 */
     _dedupe: dedupe,

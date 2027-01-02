@@ -4877,25 +4877,51 @@
     const ups = (e && e.detail && e.detail.updates) || [];
     if (!ups.length) return;
     try {
-      const byId = new Map();
-      ups.forEach(u => { if (u && u.id) byId.set(u.id, u); });
-      let changed = 0;
-      S.news.forEach(n => {
-        const u = byId.get(n && n.id);
-        if (!u) return;
-        if (u.title) n.title = u.title;
-        if (u.brief) n.brief = u.brief;
-        if (u.titleEn) n.titleEn = u.titleEn;
-        if (u.briefEn) n.briefEn = u.briefEn;
-        changed++;
-      });
-      if (changed) {
-        /* 只更新可见卡片的文本节点，避免整页 renderFeed 抖动/滚动跳变 */
-        ups.forEach(u => {
-          const el = d.querySelector(`.card[data-id="${cssq(u.id)}"]`);
-          if (!el) return;
-          if (u.title) { const t = el.querySelector('.ns-title, .card-title, h3'); if (t) t.textContent = u.title; }
+      const LN = w.LiveNews;
+      let changed = 0, merged = 0, res = null;
+      /* v146【台账 #158】后台翻译回填 + 补判重：英文快讯在 v770 非阻塞翻译下先以原文入库，
+       * dedupe 当时对中英同事件判重失败；翻译完成后先用统一内核 reDedupeTranslated 补一次
+       * 判重合并（命中则并入已有中文主条并移出被并条目），再决定重绘/清池。 */
+      if (LN && typeof LN.reDedupeTranslated === 'function') {
+        res = LN.reDedupeTranslated(S.news, ups, 6 * 3600 * 1000);
+        changed = res.changed || 0;
+        merged = res.merged || 0;
+        if (merged) {
+          if (Array.isArray(res.keptIds) && typeof fixApply === 'function') {
+            res.keptIds.forEach(id => {
+              const it = S.news.find(x => x && x.id === id);
+              if (it) { try { fixApply(it); } catch (eFx) {} }
+            });
+          }
+          try { if (w.NewsPool && typeof w.NewsPool.remove === 'function') w.NewsPool.remove(res.removedIds); } catch (eRm) {}
+        }
+      } else {
+        const byId = new Map();
+        ups.forEach(u => { if (u && u.id) byId.set(u.id, u); });
+        S.news.forEach(n => {
+          const u = byId.get(n && n.id);
+          if (!u) return;
+          if (u.title) n.title = u.title;
+          if (u.brief) n.brief = u.brief;
+          if (u.titleEn) n.titleEn = u.titleEn;
+          if (u.briefEn) n.briefEn = u.briefEn;
+          changed++;
         });
+      }
+      if (changed) {
+        if (merged) {
+          /* 合并改变了卡片集合：整表重绘一次，计数/池子同步刷新 */
+          try { renderFeed(); } catch (eRF) {}
+          try { renderSNR(); } catch (eSNR) {}
+          try { renderSrcGrid(); } catch (eSG) {}
+        } else {
+          /* 仅翻译文本变化：只更新可见卡片的文本节点，避免整页 renderFeed 抖动/滚动跳变 */
+          ups.forEach(u => {
+            const el = d.querySelector(`.card[data-id="${cssq(u.id)}"]`);
+            if (!el) return;
+            if (u.title) { const t = el.querySelector('.ns-title, .card-title, h3'); if (t) t.textContent = u.title; }
+          });
+        }
         try { poolSync(); } catch (eP) {}
       }
     } catch (eZh) {}
@@ -8894,6 +8920,28 @@
     /* 先把「已灌入的部分」落到 S.news —— 后面的处理即使出问题，
      * 首屏也绝不会是空的（这是「下拉后全屏空白」的最后一道兜底）。 */
     S.news = out;
+    /* v146【台账 #158】清理旧版本遗留的「英文已翻中文」重复卡：
+     * v770 非阻塞翻译在 dedupe 之后完成，旧池可能同时存了中文源稿与英文译文两条。
+     * 只对带 titleEn 的已翻译条目跑统一去重内核（findDup/mergeNews 同一套），
+     * 命中则合并进已有中文主条并移除被并条目；无 titleEn 的条目不动。 */
+    try {
+      const _LNT = w.LiveNews;
+      if (_LNT && typeof _LNT.reDedupeTranslated === 'function') {
+        const _tx = S.news.filter(x => x && x.titleEn).map(x => ({ id: x.id, title: x.title }));
+        if (_tx.length) {
+          const _rr = _LNT.reDedupeTranslated(S.news, _tx, 6 * 3600 * 1000);
+          if (_rr && _rr.merged) {
+            if (typeof fixApply === 'function') {
+              _rr.keptIds.forEach(id => {
+                const it = S.news.find(y => y && y.id === id);
+                if (it) { try { fixApply(it); } catch (eFx) {} }
+              });
+            }
+            try { if (w.NewsPool && typeof w.NewsPool.remove === 'function') w.NewsPool.remove(_rr.removedIds); } catch (eRm) {}
+          }
+        }
+      }
+    } catch (eTxDedupe) {}
     try { desensPool(); } catch (eDs) {}
 
     /* v630【后台分片重算】pending 里的条目 gv 与当前口径不符，需要重算更正分级，
