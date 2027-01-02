@@ -3532,14 +3532,24 @@
   function sessionKeyOf(k) {
     const a = U.get(k);
     if (!a) return 'other';
-    /* v257：VIX 的 sess='vix' 是「时段判定口径」（近 24/5），不是「行情分组」。
-     * 直接返回 a.sess 会让它落进 sessionOrder() 里不存在的 'vix' 组，
-     * 被 order.filter 丢掉 → 行情看板里 VIX 直接消失（搜索显示已添加但看不到）。
-     * 分组仍归美股，时段状态用 sessionOf() 走 judge('vix')。 */
-    if (a.sess === 'vix') return 'us';
-    if (a.sess) return a.sess;
     const g = U.GROUPS[a.grp];
-    return (g && g.session) || a.grp || 'other';
+    const grpSess = (g && g.session) || a.grp || 'other';
+    /* v257：品种自带的 sess 是「时段判定口径」（举 vix），不一定等于「行情分组」。
+     * 直接返回 a.sess 会落进 sessionOrder() 里不存在的组，被 order.filter 丢掉
+     * → 行情看板里该品种整条消失（搜索显示已添加但看不到）。
+     * v870【回归复发修复·台账根因 v782】：v782 给 BRENT 加 sess:'brent'、DXY 加
+     * sess:'dxy'、A50 加 sess:'a50' 后，三者再次落进不存在的展示组 → 默认「全部」列表
+     * 里 BRENT（原油·金属）与 DXY（外汇）直接消失（v807 只修了 sessionLive 的父分组
+     * 活跃判定，没修本函数的展示分组）。
+     * 通用规则：只有 a.sess 同时是某个 GROUPS 的显示会话键（即本身就是展示组，
+     * 如 hk/kr/jp/tw）才用于分组；否则回落到 grp 的显示会话
+     * （VIX→us、DXY→fx、BRENT→cmdty、A50→cmdty）。时段状态仍由 sessionOf() 用 judge(a.sess)。 */
+    if (a.sess) {
+      for (const gk in U.GROUPS) {
+        if (U.GROUPS[gk].session === a.sess) return a.sess;
+      }
+    }
+    return grpSess;
   }
 
   /* 浅色主题下的分组色：原调色板是给深色底配的荧光色（#ffd43b / #8ce99a / #63e6be），
